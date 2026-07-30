@@ -1,0 +1,45 @@
+networks:
+  pnet-vpn:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+
+services:
+  center:
+    image: pnet-vpn-test:local
+    hostname: center
+    networks:
+      pnet-vpn:
+        ipv4_address: 172.28.10.2
+    volumes:
+      - ./runtime:/etc/pnet:ro
+    command: ["-c", "/etc/pnet/center.yml"]
+
+  gateway:
+    image: pnet-vpn-test:local
+    hostname: gateway
+    networks:
+      pnet-vpn:
+        ipv4_address: 172.28.10.3
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./runtime:/etc/pnet:ro
+    command: ["-c", "/etc/pnet/gateway.yml"]
+
+  client:
+    image: pnet-vpn-test:local
+    hostname: client
+    networks:
+      pnet-vpn:
+        ipv4_address: 172.28.10.4
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./runtime:/etc/pnet:ro
+    command: ["-c", "/etc/pnet/client.yml"]

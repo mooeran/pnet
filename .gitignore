@@ -1,0 +1,45 @@
+# Build outputs
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+
+# Temporary local binaries
+/pnet
+/docker/pnet/pnet
+/test/pnet-e2e/pnet
+
+# Logs and coverage
+*.log
+coverage.out
+coverage.txt
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+credentials*.json
+
+# Editor settings
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local AI/editor state
+.claude/
+.cursor/.ai-guide-last-run
+
+# Generated test credentials and runtime files
+/test/pnet-e2e/*.crt
+/test/pnet-e2e/pnet
+/test/pnet-vpn-docker/pnet
+/test/pnet-vpn-docker/certs/
+/test/pnet-vpn-docker/runtime/

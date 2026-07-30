@@ -1,0 +1,23 @@
+p2p:
+  peername: node1
+  boot_addrs:
+    - __BOOT_ADDR__
+  ca_files:
+    - /etc/pnet/ca.crt
+  node_cert_file: /etc/pnet/node1.crt
+  node_key_file: /etc/pnet/node1.key
+  listen_addrs:
+    - /ip4/0.0.0.0/tcp/46102
+  obfs: false
+  policy: {}
+vpn:
+  enabled: true
+  role: gateway
+  interface: pnet0
+  mtu: 1420
+  network: 10.88.0.0/24
+  address: 10.88.0.1/24
+  nat: false
+resources: []
+log:
+  level: info

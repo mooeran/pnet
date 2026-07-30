@@ -1,0 +1,13 @@
+p2p:
+  peername: center
+  ca_files:
+    - /etc/pnet/ca.crt
+  node_cert_file: /etc/pnet/ca.crt
+  node_key_file: /etc/pnet/ca.key
+  listen_addrs:
+    - /ip4/0.0.0.0/tcp/46101
+  obfs: false
+  policy: {}
+resources: []
+log:
+  level: info
