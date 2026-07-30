@@ -1,0 +1,10 @@
+p2p:
+  peername: center
+  ca_files:
+    - test/pnet-e2e/ca.crt
+  node_cert_file: test/pnet-e2e/ca.crt
+  node_key_file: test/pnet-e2e/ca.key
+  listen_addrs:
+    - /ip4/127.0.0.1/tcp/46301/ws
+  policy: {}
+resources: []

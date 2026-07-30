@@ -1,0 +1,12 @@
+p2p:
+  peername: node1
+  boot_addrs:
+    - /ip4/127.0.0.1/tcp/46101/p2p/PLACEHOLDERPEERID
+  ca_files:
+    - test/pnet-e2e/ca.crt
+  node_cert_file: test/pnet-e2e/node1.crt
+  node_key_file: test/pnet-e2e/node1.key
+  listen_addrs:
+    - /ip4/127.0.0.1/tcp/46102
+  policy: {}
+resources: []

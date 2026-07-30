@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Optional: install with  git config core.hooksPath .githooks
+# Refreshes AGENTS.md code snapshot after each commit.
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+"$ROOT/script/gen-ai-guide.sh" >/dev/null 2>&1 || true

@@ -1,0 +1,16 @@
+---
+description: pnet 工程 AI 引导 — 先读 AGENTS.md，避免全仓扫描
+alwaysApply: true
+---
+
+# pnet AI 工作指引
+
+开始任何任务前：
+
+1. **阅读仓库根目录 `AGENTS.md`**（项目概述、包定位、开发约定、代码结构快照）。
+2. 用户向细节查 `doc/pnet.md`、`doc/vpn.md`，不要无目的地遍历全库。
+3. 按 AGENTS.md「改功能时优先定位的包」表打开相关文件即可。
+4. 修改 Go 代码后运行 `make test`；涉及 service 连通性时加 `make e2e`。
+5. 增删包或大规模移动文件后执行 `make ai-guide` 刷新结构快照。
+
+本仓库为 Go libp2p 隧道运行时；平台相关代码用 `*_linux.go` / `*_stub.go` 分文件。
