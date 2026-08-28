@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -225,6 +226,47 @@ func RunPeers(ctx *cli.Context) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	timeout := ctx.Duration("timeout")
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	peersCtx, cancel := context.WithTimeout(ctx.Context, timeout)
+	defer cancel()
+
+	// Query the running daemon first; only its runtime holds the real
+	// connected peers and (for roots) the in-memory registry.
+	ipcTimeout := peerStatusIPCTimeout
+	if deadline, ok := peersCtx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 && remaining < ipcTimeout {
+			ipcTimeout = remaining
+		}
+	}
+	ipcCtx, ipcCancel := context.WithTimeout(peersCtx, ipcTimeout)
+	snapshot, ipcErr := queryPeerStatusIPC(ipcCtx, configPath)
+	ipcCancel()
+	if ipcErr == nil {
+		return writePeerStatus(ctx.App.Writer, snapshot, ctx.Bool("json"))
+	}
+	if !errors.Is(ipcErr, errPeerStatusIPCUnavailable) {
+		// Authentication, version, malformed, non-loopback, or oversize
+		// errors must not be hidden behind fallback output.
+		return ipcErr
+	}
+	if len(cfg.P2P.BootAddrs) == 0 {
+		return fmt.Errorf("running pnet daemon status is unavailable for root config %s: start the daemon with this config (same user) so its registry can be queried", configPath)
+	}
+	snapshot, err = runPeersNetworkFallback(peersCtx, ctx, cfg)
+	if err != nil {
+		return err
+	}
+	return writePeerStatus(ctx.App.Writer, snapshot, ctx.Bool("json"))
+}
+
+// runPeersNetworkFallback reproduces the pre-IPC temporary-host query: create
+// a client host with the configured identity, run member sync, optionally
+// connect boot_addrs, wait, and snapshot that temporary runtime. It is only
+// reached when the daemon endpoint is unavailable and boot_addrs is non-empty.
+func runPeersNetworkFallback(peersCtx context.Context, ctx *cli.Context, cfg *config.Config) (peerStatusSnapshot, error) {
 	certFile := firstNonEmpty(ctx.String("cert-file"), cfg.P2P.NodeCertFile)
 	keyFile := firstNonEmpty(ctx.String("key-file"), cfg.P2P.NodeKeyFile)
 	verifyResult, err := pki.VerifyCertificate(pki.VerifyOptions{
@@ -234,15 +276,15 @@ func RunPeers(ctx *cli.Context) error {
 		KeyFile:  keyFile,
 	})
 	if err != nil {
-		return err
+		return peerStatusSnapshot{}, err
 	}
 	peerKey, err := pki.Libp2pPrivateKeyFromFile(keyFile)
 	if err != nil {
-		return err
+		return peerStatusSnapshot{}, err
 	}
 	host, verifiedPeers, err := newClientHost(cfg, peerKey)
 	if err != nil {
-		return err
+		return peerStatusSnapshot{}, err
 	}
 	defer host.Close()
 
@@ -251,31 +293,24 @@ func RunPeers(ctx *cli.Context) error {
 	if wait <= 0 {
 		wait = defaultPeersWait
 	}
-	timeout := ctx.Duration("timeout")
-	if timeout <= 0 {
-		timeout = 15 * time.Second
-	}
-	peersCtx, cancel := context.WithTimeout(ctx.Context, timeout)
-	defer cancel()
 
 	if err := runtime.ensureMemberSyncManager(peersCtx); err != nil {
-		return err
+		return peerStatusSnapshot{}, err
 	}
 	if len(cfg.P2P.BootAddrs) > 0 {
 		if err := runtime.connectBootAddrs(peersCtx, true); err != nil {
-			if !strings.Contains(err.Error(), errNoBootAddrConnected.Error()) {
-				return err
+			if !errors.Is(err, errNoBootAddrConnected) {
+				return peerStatusSnapshot{}, err
 			}
 		}
 	}
 	select {
 	case <-time.After(wait):
 	case <-peersCtx.Done():
-		return peersCtx.Err()
+		return peerStatusSnapshot{}, peersCtx.Err()
 	}
 
-	snapshot := runtime.collectPeerStatus()
-	return writePeerStatus(ctx.App.Writer, snapshot, ctx.Bool("json"))
+	return runtime.collectPeerStatus(), nil
 }
 
 func dumpPeerStatusToStderr(runtime *nodeRuntime) {

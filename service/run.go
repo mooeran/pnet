@@ -134,6 +134,20 @@ func Run(ctx *cli.Context) error {
 		return err
 	}
 
+	// Local-only status endpoint for `pnet peers`; keyed by the CLI config
+	// path. Failure is non-fatal: the data plane must keep running even when
+	// the user cache dir is absent or unwritable.
+	statusServer, err := startPeerStatusServer(configPath, runtime.collectPeerStatus)
+	if err != nil {
+		log.WithError(err).Warn("pnet peers daemon status endpoint unavailable; `pnet peers` cannot query this daemon")
+	} else {
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer closeCancel()
+			statusServer.Close(closeCtx) //nolint:errcheck // shutdown best-effort; must not block host teardown long
+		}()
+	}
+
 	// Start relay service if enabled.
 	if _, err := relaysvc.Start(host, cfg.P2P.RelayService); err != nil {
 		return fmt.Errorf("relay service: %w", err)

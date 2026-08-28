@@ -235,6 +235,8 @@ You can inspect the current registry from `node-b` or measure the name-resolutio
 (cd demo && ../bin/pnet ping -c node-b.yml --target node-a)
 ```
 
+`pnet peers` queries the running daemon that owns the same config file (same user account) over a local authenticated endpoint, so it reports the daemon's real connected peers and registry. If no daemon is reachable and the config has `boot_addrs`, it falls back to a direct member-sync query; a root config (no `boot_addrs`) without a running daemon returns an error instead of a self-only snapshot.
+
 Stop the processes with `Ctrl-C` when finished. The node private keys remain in `demo/`; delete the demo directory when it is no longer needed.
 
 ## Configuration Basics
@@ -329,8 +331,12 @@ pnet [options]                 Start a node (the default action)
   --print-identity              Print peer name and peer ID, then exit
 
 pnet ping -t PEERNAME -c FILE  Resolve a peer and measure round-trip time
-pnet peers -c FILE             Print connected peers and the registry snapshot
+pnet peers -c FILE             Print daemon connected peers and the registry snapshot
 pnet peers -c FILE --json      Print peer status as JSON
+
+`pnet peers` talks to the running daemon identified by the config file path
+(same user). Without a reachable daemon it falls back to member sync for
+configs with `boot_addrs`, and errors out for root configs.
 
 pnet cert --help               Show certificate tooling
 pnet cert gen-ca ...           Generate a trust-domain CA
