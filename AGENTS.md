@@ -141,10 +141,10 @@ config.VpnConfig.Validate
 
 | 项 | 值 |
 |----|-----|
-| 最后更新 | 2026-11-16 06:04:45 UTC |
-| Git HEAD | `db1f09d` |
+| 最后更新 | 2026-11-16 09:53:44 UTC |
+| Git HEAD | `93417b5` |
 | Go 版本 | 1.25.7 |
-| Go 源文件 | 140 |
+| Go 源文件 | 141 |
 
 ### 包目录
 
@@ -200,21 +200,8 @@ make vpn-docker-test                   # Docker VPN 集成
 ### 近期变更文件（git diff --name-only HEAD~1 HEAD 或工作区）
 
 ```
-README.md
-config/config.go
-doc/pnet.md
-main.go
-pki/pki.go
-security/bizidentity/identity.go
-security/biztls/transport.go
-service/member_sync.go
-service/member_sync_types.go
-service/node.go
-service/peers.go
-service/peers_ipc.go
-service/peers_ipc_test.go
-service/peers_run_test.go
-service/run.go
+cli/enroll.go
+cli/enroll_test.go
 ```
 
 ### 关键协议 ID
