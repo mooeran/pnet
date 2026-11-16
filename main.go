@@ -35,6 +35,8 @@ func main() {
 		Action: service.Run,
 		Commands: []*cli.Command{
 			ptcli.CertCommand(),
+			ptcli.JoinCommand(),
+			ptcli.EnrollCommand(),
 			{
 				Name:   "ping",
 				Usage:  "resolve a peername via center and ping the target node",

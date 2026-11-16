@@ -15,8 +15,9 @@
 | 虚拟端口 | `@name` 进程内寻址，配合 SSH 可无真实端口暴露 |
 | 中继 | circuit-relay v2，`relay_peernames` 自动预约 |
 | 系统 VPN | TUN 分流，`/pnet/vpn/1.0.0`，见 `doc/vpn.md` |
+| 自动入网 | `pnet join` + `enroll_server` 审批签发、自动续期、CRL gossip，见 `doc/enroll.md` |
 
-**用户文档**：`doc/pnet.md`（使用手册）、`doc/vpn.md`（VPN 设计与运维）。
+**用户文档**：`doc/pnet.md`（使用手册）、`doc/vpn.md`（VPN 设计与运维）、`doc/enroll.md`（入网/续期/吊销）。
 
 ## 入口与命令
 
@@ -51,7 +52,8 @@ make ai-guide          # 刷新本文「代码结构快照」段落
 | 配置字段 / 校验 | `config/`, `configmerge/` |
 | P2P 节点、注册、策略 | `service/node.go`, `service/member_sync.go` |
 | 隧道拨号与 ACL | `tunnel/tunnel.go` |
-| 证书与身份 | `pki/`, `security/bizidentity/`, `security/biztls/` |
+| 证书与身份 | `pki/`, `security/bizidentity/`, `security/biztls/`, `security/certholder/`（可热替换的本机证书） |
+| 入网 / 续期 / 吊销 | `enroll/`（server/client/join）, `service/enroll.go`, `service/crl.go`, `cli/enroll.go` |
 | 各类代理 | `service/ftun.go`, `socksproxy.go`, `httpproxy.go`, `sniproxy.go` |
 | SSH 服务 | `service/sshsrv.go`, `service/virtnet.go` |
 | 中继 | `relaysvc/`, `service/relay_tracker.go` |
@@ -105,7 +107,7 @@ config.VpnConfig.Validate
 4. **测试**：单元测试同包 `*_test.go`；端到端在 `service/e2e_*_test.go`，构建标签 `//go:build e2e`。
 5. **配置合并**：远程配置 `configmerge` 为 **local-wins** 语义，改同步逻辑先读 `configmerge/merge.go`。
 6. **最小改动**：匹配现有命名与错误处理；不扩 scope；注释只写非显而易见逻辑。
-7. **安全**：证书 CN = peername；peerID 写入 X.509 扩展；CRL / denied_peernames 在握手与注册层生效。
+7. **安全**：证书 CN = peername；peerID 写入 X.509 扩展；CRL / denied_peernames 在握手与注册层生效。本机证书经 `certholder.Holder` 读取（勿在 transport 中缓存 `tls.Certificate`）；运行期 CRL 走 `pki.CRLSet`。在线签发（enroll）不得写入 roles。
 8. **半关闭语义**：参与双向代理的连接（包括 `VirtConn`）必须支持或正确传播 `CloseWrite`；单向 EOF 不得关闭反向数据，否则会截断仍在返回的长响应。
 9. **代理内存边界**：代理连接的用户态缓冲必须有硬上限并向写端传播反压；禁止用无界 `bytes.Buffer` 解耦上下游速率。
 
@@ -139,27 +141,29 @@ config.VpnConfig.Validate
 
 | 项 | 值 |
 |----|-----|
-| 最后更新 | 2026-07-30 04:01:54 UTC |
-| Git HEAD | `unknown` |
+| 最后更新 | 2026-11-16 06:04:45 UTC |
+| Git HEAD | `db1f09d` |
 | Go 版本 | 1.25.7 |
-| Go 源文件 | 116 |
+| Go 源文件 | 140 |
 
 ### 包目录
 
 ```
 (root)/                       1 .go files
 build/                        1 .go files
-cli/                          1 .go files
-config/                       4 .go files
+cli/                          3 .go files
+config/                       5 .go files
 configmerge/                  1 .go files
+enroll/                       7 .go files
 httptun/                      6 .go files
 internal/idlepressure/        1 .go files
 internal/netdefgw/            4 .go files
-pki/                          2 .go files
+pki/                          3 .go files
 relaysvc/                     1 .go files
 security/bizidentity/         1 .go files
 security/biztls/              1 .go files
-service/                     28 .go files
+security/certholder/          1 .go files
+service/                     32 .go files
 tunnel/                       1 .go files
 vpn/                         21 .go files
 ```
@@ -191,6 +195,26 @@ make test                              # 单元测试
 make e2e                               # service 端到端（-tags e2e）
 go test ./vpn/...                      # VPN 包（无需 root）
 make vpn-docker-test                   # Docker VPN 集成
+```
+
+### 近期变更文件（git diff --name-only HEAD~1 HEAD 或工作区）
+
+```
+README.md
+config/config.go
+doc/pnet.md
+main.go
+pki/pki.go
+security/bizidentity/identity.go
+security/biztls/transport.go
+service/member_sync.go
+service/member_sync_types.go
+service/node.go
+service/peers.go
+service/peers_ipc.go
+service/peers_ipc_test.go
+service/peers_run_test.go
+service/run.go
 ```
 
 ### 关键协议 ID

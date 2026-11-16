@@ -60,6 +60,8 @@ type VerifyOptions struct {
 	KeyFile    string
 	RequireCA  bool
 	VerifyTime time.Time
+	// Revocations holds CRLs learned at runtime; checked in addition to CRLFiles.
+	Revocations *CRLSet
 }
 
 type VerifyResult struct {
@@ -591,6 +593,14 @@ func verifyCertificates(certs []*x509.Certificate, opts VerifyOptions) (*VerifyR
 		}
 		result.CRLChecked = true
 	}
+	if opts.Revocations != nil {
+		for _, cert := range certs {
+			if opts.Revocations.IsRevoked(cert) {
+				return nil, fmt.Errorf("certificate %s revoked", cert.SerialNumber)
+			}
+		}
+		result.CRLChecked = true
+	}
 	return result, nil
 }
 
@@ -745,22 +755,20 @@ func GenerateCRL(caCertFile, caKeyFile, outFile string, serials []string, nextUp
 	if err != nil {
 		return err
 	}
-	var revoked []pkix.RevokedCertificate
+	var revoked []RevokedSerial
 	now := time.Now().UTC()
 	for _, serialStr := range serials {
 		serialStr = strings.TrimSpace(serialStr)
 		if serialStr == "" {
 			continue
 		}
-		serial, ok := new(big.Int).SetString(serialStr, 10)
-		if !ok {
-			return fmt.Errorf("invalid revoked serial %q", serialStr)
-		}
-		revoked = append(revoked, pkix.RevokedCertificate{SerialNumber: serial, RevocationTime: now})
+		revoked = append(revoked, RevokedSerial{Serial: serialStr, RevokedAt: now})
 	}
-	der, err := caCerts[0].CreateCRL(rand.Reader, caKey, revoked, now, nextUpdate)
+	// A time-based CRL number keeps successive offline CRLs ordered so that
+	// member-sync gossip always prefers the newest one.
+	der, err := CreateCRLDER(caCerts[0], caKey, revoked, big.NewInt(now.UnixNano()), now, nextUpdate)
 	if err != nil {
-		return fmt.Errorf("create crl: %w", err)
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(outFile), 0o755); err != nil && filepath.Dir(outFile) != "." {
 		return fmt.Errorf("ensure crl directory: %w", err)

@@ -4,10 +4,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"os"
 	"sync"
 
 	"pnet/pki"
+	"pnet/security/certholder"
 
 	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
@@ -18,39 +18,25 @@ const alpn = "libp2p"
 
 type Identity struct {
 	localPeer  libp2ppeer.ID
-	localCert  tls.Certificate
+	localCert  *certholder.Holder
 	verifyOpts pki.VerifyOptions
 
 	verified sync.Map
 }
 
-func New(localPeer libp2ppeer.ID, certFile, keyFile string, caFiles, crlFiles []string) (*Identity, error) {
-	certPEM, err := os.ReadFile(certFile)
-	if err != nil {
-		return nil, fmt.Errorf("read node certificate %s: %w", certFile, err)
-	}
-	keyPEM, err := os.ReadFile(keyFile)
-	if err != nil {
-		return nil, fmt.Errorf("read node key %s: %w", keyFile, err)
-	}
-	localCert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("load tls key pair: %w", err)
-	}
-	certs, err := pki.ParseCertificates(certPEM)
-	if err != nil {
-		return nil, fmt.Errorf("parse node certificate: %w", err)
-	}
-	localCert.Leaf = certs[0]
-	if identity := pki.ExtractIdentity(certs[0]); identity.PeerID != "" && identity.PeerID != localPeer.String() {
-		return nil, fmt.Errorf("local cert peerid mismatch: cert=%s host=%s", identity.PeerID, localPeer)
+// New builds the QUIC identity. See biztls.New for the holder/revocations
+// semantics.
+func New(localPeer libp2ppeer.ID, localCert *certholder.Holder, caFiles, crlFiles []string, revocations *pki.CRLSet) (*Identity, error) {
+	if localCert == nil {
+		return nil, fmt.Errorf("bizidentity: local certificate holder is required")
 	}
 	return &Identity{
 		localPeer: localPeer,
 		localCert: localCert,
 		verifyOpts: pki.VerifyOptions{
-			CAFiles:  append([]string(nil), caFiles...),
-			CRLFiles: append([]string(nil), crlFiles...),
+			CAFiles:     append([]string(nil), caFiles...),
+			CRLFiles:    append([]string(nil), crlFiles...),
+			Revocations: revocations,
 		},
 	}, nil
 }
@@ -58,11 +44,12 @@ func New(localPeer libp2ppeer.ID, certFile, keyFile string, caFiles, crlFiles []
 func (i *Identity) ConfigForPeer(expected libp2ppeer.ID) (*tls.Config, <-chan libp2pcrypto.PubKey) {
 	keyCh := make(chan libp2pcrypto.PubKey, 1)
 	conf := &tls.Config{
-		Certificates:       []tls.Certificate{i.localCert},
-		ClientAuth:         tls.RequireAnyClientCert,
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{alpn},
+		GetCertificate:       i.localCert.GetCertificate,
+		GetClientCertificate: i.localCert.GetClientCertificate,
+		ClientAuth:           tls.RequireAnyClientCert,
+		InsecureSkipVerify:   true,
+		MinVersion:           tls.VersionTLS13,
+		NextProtos:           []string{alpn},
 	}
 	conf.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		defer close(keyCh)

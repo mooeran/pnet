@@ -16,6 +16,7 @@
 12. [命令参考](#命令参考)
 13. [Docker 部署](#docker-部署)
 14. [系统级 VPN (TUN)](vpn.md)
+15. [节点自动入网 (enroll)](enroll.md)
 
 ---
 
@@ -959,6 +960,8 @@ p2p:
 
 被吊销节点的 TLS 握手会被拒绝（`tls: bad certificate`），无需重启 center 立即生效（CRL 在每次连接时检查）。
 
+签发者在 `ca_files` 中的 CRL 还会通过 member-sync 自动同步到其他节点，并缓存到 `p2p.crl_cache_dir`。用 `enroll_server` 接入的节点可以直接执行 `pnet enroll revoke <peername>`，详见 [enroll.md](enroll.md#6-吊销)。
+
 ---
 
 ## 命令参考
@@ -975,6 +978,14 @@ pnet [options]                   # 启动节点（默认 action）
 pnet ping -t <peername>          # 解析 peername 并 ping 延迟
   -t, --target PEERNAME             # 目标节点名（必填）
   -c, --config FILE
+
+pnet join [--dir DIR] [--name NAME] [--authkey KEY] [--force-config] <token>   # 入网（见 enroll.md）
+pnet enroll list|nodes|token [-c FILE] [--json]
+pnet enroll approve [--group G]... [--force] <code|id>   # flag 须在参数前
+pnet enroll reject [--reason TEXT] <code|id>
+pnet enroll revoke <peername>
+pnet enroll authkey create [--group G]... [--reusable] [--ttl 24h] [--desc TEXT]
+pnet enroll authkey list | delete <id>
 ```
 
 ### cert 子命令

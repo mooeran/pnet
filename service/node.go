@@ -15,6 +15,7 @@ import (
 
 	"pnet/config"
 	"pnet/pki"
+	"pnet/security/certholder"
 	"pnet/tunnel"
 
 	libp2phost "github.com/libp2p/go-libp2p/core/host"
@@ -166,6 +167,11 @@ type nodeRuntime struct {
 	lastAppliedConfigHash [32]byte
 	// hostAlias maps host.pnet to the current default gateway IP for in-process dials.
 	hostAlias *hostAliasResolver
+	// localCerts is the renewable node certificate shared with the transports.
+	// Nil in tests that build a runtime without a host security bundle.
+	localCerts *certholder.Holder
+	// revocations holds CRLs learned from member-sync / the enroll server.
+	revocations *pki.CRLSet
 }
 
 type verifiedIdentityProvider interface {
@@ -765,6 +771,10 @@ func (r *nodeRuntime) authorizePeerIdentity(identity pki.Identity) error {
 	if r.isPeerDenied(identity) {
 		return fmt.Errorf("peer %s is denied by policy", identity.PeerName)
 	}
+	// Cached identities predate CRLs learned later; recheck the serial.
+	if r.revocations.IsSerialRevoked(identity.Serial) {
+		return fmt.Errorf("peer %s certificate %s is revoked", identity.PeerName, identity.Serial)
+	}
 	if !hasSharedGroup(r.identity.Groups, identity.Groups) {
 		return fmt.Errorf("peer %s does not share a group with local peer %s", identity.PeerName, r.identity.PeerName)
 	}
@@ -869,9 +879,10 @@ func (r *nodeRuntime) verifyPeerIdentityFromConn(conn network.Conn, remotePeer l
 		}
 	}
 	verifyResult, err := pki.VerifyCertificateChain(certs, pki.VerifyOptions{
-		CAFiles:    r.caFiles,
-		CRLFiles:   r.crlFiles,
-		VerifyTime: time.Now(),
+		CAFiles:     r.caFiles,
+		CRLFiles:    r.crlFiles,
+		VerifyTime:  time.Now(),
+		Revocations: r.revocations,
 	})
 	if err != nil {
 		return nil, err

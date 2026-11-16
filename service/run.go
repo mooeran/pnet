@@ -17,10 +17,12 @@ import (
 	"time"
 
 	"pnet/config"
+	"pnet/enroll"
 	"pnet/pki"
 	"pnet/relaysvc"
 	"pnet/security/bizidentity"
 	"pnet/security/biztls"
+	"pnet/security/certholder"
 	"pnet/tunnel"
 	"pnet/vpn"
 
@@ -88,7 +90,11 @@ func Run(ctx *cli.Context) error {
 		_, err = fmt.Fprintf(ctx.App.Writer, "peername=%s\npeerid=%s\n", verifyResult.Identity.PeerName, peerID)
 		return err
 	}
-	host, verifiedPeers, err := newHost(cfg, peerKey)
+	sec, err := newHostSecurity(cfg, peerKey)
+	if err != nil {
+		return err
+	}
+	host, verifiedPeers, err := newHostWithSecurity(cfg, peerKey, sec)
 	if err != nil {
 		return err
 	}
@@ -105,6 +111,8 @@ func Run(ctx *cli.Context) error {
 	}).Debug("pnet host identity and topology")
 
 	runtime := newNodeRuntime(cfg, host, verifyResult.Identity, verifiedPeers)
+	runtime.localCerts = sec.certs
+	runtime.revocations = sec.revocations
 	// Attach proxyMgr before runtime.start() so an early member-sync config apply
 	// can immediately reload services instead of being dropped while proxyMgr is nil.
 	proxyMgr := newProxyManager(ctx.Context, runtime, keyFile)
@@ -146,6 +154,21 @@ func Run(ctx *cli.Context) error {
 			defer closeCancel()
 			statusServer.Close(closeCtx) //nolint:errcheck // shutdown best-effort; must not block host teardown long
 		}()
+	}
+
+	if cfg.EnrollServer.Enabled {
+		enrollSrv, err := startEnrollServer(ctx.Context, runtime)
+		if err != nil {
+			return err
+		}
+		if statusServer != nil {
+			statusServer.Handle(enroll.AdminPathPrefix, enrollSrv.AdminHandler())
+		} else {
+			log.Warn("enroll: admin commands unavailable because the local status endpoint failed to start")
+		}
+	}
+	if cfg.Enroll.AutoRenewEnabled() {
+		go runtime.certRenewLoop(ctx.Context)
 	}
 
 	// Start relay service if enabled.
@@ -209,8 +232,37 @@ func RunPing(ctx *cli.Context) error {
 	return err
 }
 
+// hostSecurity is the mutable security state shared by the transports and the
+// runtime: the renewable local certificate and runtime-learned CRLs.
+type hostSecurity struct {
+	certs       *certholder.Holder
+	revocations *pki.CRLSet
+}
+
+func newHostSecurity(cfg *config.Config, privKey libp2pcrypto.PrivKey) (*hostSecurity, error) {
+	peerID, err := libp2ppeer.IDFromPrivateKey(privKey)
+	if err != nil {
+		return nil, fmt.Errorf("derive local peerid: %w", err)
+	}
+	certs, err := certholder.Load(cfg.P2P.NodeCertFile, cfg.P2P.NodeKeyFile, peerID.String())
+	if err != nil {
+		return nil, err
+	}
+	revocations := pki.NewCRLSet()
+	loadInitialCRLs(cfg, revocations)
+	return &hostSecurity{certs: certs, revocations: revocations}, nil
+}
+
 func newHost(cfg *config.Config, privKey libp2pcrypto.PrivKey) (libp2phost.Host, verifiedIdentityProvider, error) {
-	options, verifiedPeers, err := hostOptions(cfg, privKey, false)
+	sec, err := newHostSecurity(cfg, privKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	return newHostWithSecurity(cfg, privKey, sec)
+}
+
+func newHostWithSecurity(cfg *config.Config, privKey libp2pcrypto.PrivKey, sec *hostSecurity) (libp2phost.Host, verifiedIdentityProvider, error) {
+	options, verifiedPeers, err := hostOptions(cfg, privKey, false, sec)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -235,7 +287,11 @@ func newHost(cfg *config.Config, privKey libp2pcrypto.PrivKey) (libp2phost.Host,
 }
 
 func newClientHost(cfg *config.Config, privKey libp2pcrypto.PrivKey) (libp2phost.Host, verifiedIdentityProvider, error) {
-	options, verifiedPeers, err := hostOptions(cfg, privKey, true)
+	sec, err := newHostSecurity(cfg, privKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	options, verifiedPeers, err := hostOptions(cfg, privKey, true, sec)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -243,7 +299,7 @@ func newClientHost(cfg *config.Config, privKey libp2pcrypto.PrivKey) (libp2phost
 	return host, verifiedPeers, err
 }
 
-func hostOptions(cfg *config.Config, privKey libp2pcrypto.PrivKey, clientOnly bool) ([]libp2p.Option, verifiedIdentityProvider, error) {
+func hostOptions(cfg *config.Config, privKey libp2pcrypto.PrivKey, clientOnly bool, sec *hostSecurity) ([]libp2p.Option, verifiedIdentityProvider, error) {
 	idlePolicy, err := cfg.P2P.TunnelIdlePolicy()
 	if err != nil {
 		return nil, nil, err
@@ -271,11 +327,11 @@ func hostOptions(cfg *config.Config, privKey libp2pcrypto.PrivKey, clientOnly bo
 	if err != nil {
 		return nil, nil, fmt.Errorf("derive local peerid: %w", err)
 	}
-	quicIdentity, err := bizidentity.New(peerID, cfg.P2P.NodeCertFile, cfg.P2P.NodeKeyFile, cfg.P2P.CAFiles, cfg.P2P.Policy.CRLFiles)
+	quicIdentity, err := bizidentity.New(peerID, sec.certs, cfg.P2P.CAFiles, cfg.P2P.Policy.CRLFiles, sec.revocations)
 	if err != nil {
 		return nil, nil, err
 	}
-	securityTransport, err := biztls.New(peerID, privKey, cfg.P2P.NodeCertFile, cfg.P2P.NodeKeyFile, cfg.P2P.CAFiles, cfg.P2P.Policy.CRLFiles)
+	securityTransport, err := biztls.New(peerID, sec.certs, cfg.P2P.CAFiles, cfg.P2P.Policy.CRLFiles, sec.revocations)
 	if err != nil {
 		return nil, nil, err
 	}

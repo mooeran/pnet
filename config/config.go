@@ -24,6 +24,8 @@ type Config struct {
 	HttpTun        HttpTunConfig        `yaml:"httptun,omitempty"`
 	VirtualNetwork VirtualNetworkConfig `yaml:"virtual_network,omitempty"`
 	Vpn            VpnConfig            `yaml:"vpn,omitempty"`
+	Enroll         EnrollConfig         `yaml:"enroll,omitempty"`
+	EnrollServer   EnrollServerConfig   `yaml:"enroll_server,omitempty"`
 	Log            LogConfig            `yaml:"log,omitempty"`
 }
 
@@ -227,6 +229,9 @@ type P2PConfig struct {
 	// When a peer requests config, this node looks for <ConfigDir>/<peername>.yml
 	// and distributes the resources/proxy settings merged with the global policy.
 	ConfigDir string `yaml:"config_dir,omitempty"`
+	// CRLCacheDir persists CRLs learned via member-sync so revocations survive
+	// restarts. Defaults to <dir of node_cert_file>/crl-cache.
+	CRLCacheDir string `yaml:"crl_cache_dir,omitempty"`
 	// ResolveProxyUpstream controls whether this node will proxy resolve requests
 	// to its own boot_addrs when the requested peername is not found locally.
 	// Disabled by default; only enable on intermediate nodes that bridge
@@ -577,6 +582,12 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.HttpTun.Validate(); err != nil {
+		return err
+	}
+	if err := c.Enroll.Validate(); err != nil {
+		return err
+	}
+	if err := c.EnrollServer.Validate(); err != nil {
 		return err
 	}
 	for idx, user := range c.SshService.Users {
