@@ -7,10 +7,10 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
-	"os"
 	"sync"
 
 	"pnet/pki"
+	"pnet/security/certholder"
 
 	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -31,7 +31,7 @@ type SecureTransport interface {
 type Transport struct {
 	protocolID protocol.ID
 	localPeer  libp2ppeer.ID
-	localCert  tls.Certificate
+	localCert  *certholder.Holder
 	verifyOpts pki.VerifyOptions
 
 	verified sync.Map
@@ -49,34 +49,21 @@ type conn struct {
 var _ sec.SecureTransport = (*Transport)(nil)
 var _ sec.SecureConn = (*conn)(nil)
 
-func New(localPeer libp2ppeer.ID, localKey libp2pcrypto.PrivKey, certFile, keyFile string, caFiles, crlFiles []string) (*Transport, error) {
-	certPEM, err := os.ReadFile(certFile)
-	if err != nil {
-		return nil, fmt.Errorf("read node certificate %s: %w", certFile, err)
-	}
-	keyPEM, err := os.ReadFile(keyFile)
-	if err != nil {
-		return nil, fmt.Errorf("read node key %s: %w", keyFile, err)
-	}
-	localCert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("load tls key pair: %w", err)
-	}
-	certs, err := pki.ParseCertificates(certPEM)
-	if err != nil {
-		return nil, fmt.Errorf("parse node certificate: %w", err)
-	}
-	localCert.Leaf = certs[0]
-	if localIdentity := pki.ExtractIdentity(certs[0]); localIdentity.PeerID != "" && localIdentity.PeerID != localPeer.String() {
-		return nil, fmt.Errorf("local cert peerid mismatch: cert=%s host=%s", localIdentity.PeerID, localPeer)
+// New builds the transport. The local certificate is read through localCert
+// on every handshake so renewals apply to new connections; revocations is
+// consulted alongside crlFiles and may be nil.
+func New(localPeer libp2ppeer.ID, localCert *certholder.Holder, caFiles, crlFiles []string, revocations *pki.CRLSet) (*Transport, error) {
+	if localCert == nil {
+		return nil, fmt.Errorf("biztls: local certificate holder is required")
 	}
 	return &Transport{
 		protocolID: ID,
 		localPeer:  localPeer,
 		localCert:  localCert,
 		verifyOpts: pki.VerifyOptions{
-			CAFiles:  append([]string(nil), caFiles...),
-			CRLFiles: append([]string(nil), crlFiles...),
+			CAFiles:     append([]string(nil), caFiles...),
+			CRLFiles:    append([]string(nil), crlFiles...),
+			Revocations: revocations,
 		},
 	}, nil
 }
@@ -108,16 +95,16 @@ func (t *Transport) DeleteVerifiedIdentity(remote libp2ppeer.ID) {
 
 func (t *Transport) WebsocketServerTLSConfig() *tls.Config {
 	return &tls.Config{
-		Certificates: []tls.Certificate{t.localCert},
-		MinVersion:   tls.VersionTLS13,
+		GetCertificate: t.localCert.GetCertificate,
+		MinVersion:     tls.VersionTLS13,
 	}
 }
 
 func (t *Transport) WebsocketClientTLSConfig() *tls.Config {
 	return &tls.Config{
-		Certificates:       []tls.Certificate{t.localCert},
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS13,
+		GetClientCertificate: t.localCert.GetClientCertificate,
+		InsecureSkipVerify:   true,
+		MinVersion:           tls.VersionTLS13,
 	}
 }
 
@@ -138,7 +125,8 @@ func (t *Transport) secure(ctx context.Context, insecure net.Conn, expected libp
 	}
 
 	config := &tls.Config{
-		Certificates:          []tls.Certificate{t.localCert},
+		GetCertificate:        t.localCert.GetCertificate,
+		GetClientCertificate:  t.localCert.GetClientCertificate,
 		ClientAuth:            tls.RequireAnyClientCert,
 		InsecureSkipVerify:    true,
 		MinVersion:            tls.VersionTLS13,

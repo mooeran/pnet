@@ -61,6 +61,7 @@ type peerStatusIPCResponse struct {
 type peerStatusServer struct {
 	listener  net.Listener
 	httpSrv   *http.Server
+	mux       *http.ServeMux
 	token     string
 	statePath string
 	record    peerStatusEndpoint
@@ -317,16 +318,14 @@ func startPeerStatusServer(configPath string, collect func() peerStatusSnapshot)
 		},
 	}
 	mux := http.NewServeMux()
+	s.mux = mux
 	mux.HandleFunc(peerStatusIPCPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		auth := r.Header.Get("Authorization")
-		const prefix = "Bearer "
-		if !strings.HasPrefix(auth, prefix) ||
-			subtle.ConstantTimeCompare([]byte(auth[len(prefix):]), []byte(s.token)) != 1 {
+		if !s.authorized(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -369,6 +368,25 @@ func startPeerStatusServer(configPath string, collect func() peerStatusSnapshot)
 		}
 	}()
 	return s, nil
+}
+
+func (s *peerStatusServer) authorized(r *http.Request) bool {
+	auth := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	return strings.HasPrefix(auth, prefix) &&
+		subtle.ConstantTimeCompare([]byte(auth[len(prefix):]), []byte(s.token)) == 1
+}
+
+// Handle mounts an additional daemon-local handler behind the same bearer
+// token (used by `pnet enroll ...` admin commands).
+func (s *peerStatusServer) Handle(pattern string, handler http.Handler) {
+	s.mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
 }
 
 // publish atomically installs the state record. A reachable, authenticated

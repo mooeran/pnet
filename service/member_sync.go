@@ -77,6 +77,7 @@ type memberFetchTask struct {
 	peerID         libp2ppeer.ID
 	registryDigest *RegistryDigest
 	configDigest   *ConfigDigest
+	crlDigest      *CRLDigest
 }
 
 // memberSyncManager owns the member-sync state and all related caches.
@@ -198,6 +199,7 @@ func (gm *memberSyncManager) start(ctx context.Context) {
 		gm.runtime.host.SetStreamHandler(ProtoMemberSyncPush, gm.handleMemberSyncPushStream)
 		gm.runtime.host.SetStreamHandler(ProtoRegistryFetch, gm.handleRegistryFetchStream)
 		gm.runtime.host.SetStreamHandler(ProtoConfigFetch, gm.handleConfigFetchStream)
+		gm.runtime.host.SetStreamHandler(ProtoCRLFetch, gm.handleCRLFetchStream)
 
 		// On new connection: exchange summaries and fetch any missing objects.
 		gm.runtime.host.Network().Notify(&network.NotifyBundle{
@@ -308,6 +310,10 @@ func (gm *memberSyncManager) processFetchTask(ctx context.Context, task memberFe
 	}
 	if task.configDigest != nil {
 		gm.processConfigFetchTask(ctx, task.peerID, *task.configDigest, now)
+		return
+	}
+	if task.crlDigest != nil {
+		gm.processCRLFetchTask(ctx, task.peerID, *task.crlDigest)
 	}
 }
 
@@ -442,7 +448,7 @@ func (gm *memberSyncManager) memberSummarySnapshot() MemberSummary {
 		}
 		return configs[i].TargetPeerName < configs[j].TargetPeerName
 	})
-	return MemberSummary{Registry: registry, Configs: configs}
+	return MemberSummary{Registry: registry, Configs: configs, CRLs: gm.crlDigests()}
 }
 
 func (gm *memberSyncManager) memberSummarySnapshotForPeer(peerID libp2ppeer.ID) MemberSummary {
@@ -458,7 +464,7 @@ func (gm *memberSyncManager) memberSummarySnapshotForPeer(peerID libp2ppeer.ID) 
 		}
 		return configs[i].TargetPeerName < configs[j].TargetPeerName
 	})
-	return MemberSummary{Registry: registry, Configs: configs}
+	return MemberSummary{Registry: registry, Configs: configs, CRLs: gm.crlDigests()}
 }
 
 func memberSummaryHash(snapshot MemberSummary) [32]byte {
@@ -768,6 +774,11 @@ func (gm *memberSyncManager) reconcileMemberSummary(ctx context.Context, peerID 
 			}
 		}
 	}
+	for _, digest := range snapshot.CRLs {
+		if gm.needsCRLFetch(digest) {
+			gm.enqueueCRLFetch(peerID, digest)
+		}
+	}
 }
 
 func (gm *memberSyncManager) needsRegistryFetch(remote RegistryDigest) bool {
@@ -866,7 +877,7 @@ func (gm *memberSyncManager) announceSelf(ctx context.Context, force bool) {
 	sig := ed25519.Sign(gm.privKey, recBytes)
 	signed := SignedRegistryRecord{
 		Record:    rec,
-		CertPEM:   gm.certPEM,
+		CertPEM:   gm.localCertPEM(),
 		Signature: sig,
 	}
 	if err := gm.publishOwnRegistryRecord(ctx, signed, force); err != nil {
@@ -1511,7 +1522,18 @@ func (gm *memberSyncManager) parseTrustedCert(certPEM []byte) (*x509.Certificate
 	}); err != nil {
 		return nil, fmt.Errorf("cert not trusted: %w", err)
 	}
+	if gm.runtime != nil && gm.runtime.revocations.IsRevoked(certs[0]) {
+		return nil, fmt.Errorf("cert %s revoked", certs[0].SerialNumber)
+	}
 	return certs[0], nil
+}
+
+// localCertPEM returns the current (possibly renewed) node certificate.
+func (gm *memberSyncManager) localCertPEM() []byte {
+	if gm.runtime != nil && gm.runtime.localCerts != nil {
+		return gm.runtime.localCerts.CertPEM()
+	}
+	return gm.certPEM
 }
 
 // verifyEnvelopeSignature verifies an Ed25519 signature over message using the
@@ -1574,7 +1596,7 @@ func (gm *memberSyncManager) PublishConfig(ctx context.Context, targetPeerName s
 		IssuerPeerName: gm.runtime.identity.PeerName,
 		EncryptedBlob:  blob,
 		Timestamp:      gm.nextConfigTimestamp(targetPeerName, time.Now()),
-		IssuerCertPEM:  gm.certPEM,
+		IssuerCertPEM:  gm.localCertPEM(),
 	}
 	env.Signature = ed25519.Sign(gm.privKey, configEnvelopeSignable(env))
 

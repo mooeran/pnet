@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,30 +160,35 @@ func TestReconcileMemberSummarySchedulesConfigRetryOnFetchError(t *testing.T) {
 	digest := ConfigDigest{TargetPeerName: "node-a", IssuerPeerName: "center", Timestamp: 3, Hash: []byte("cfg-hash")}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	var attempted atomic.Int32
 	gm := &memberSyncManager{
 		cfgCache:       map[string]*ConfigEnvelope{},
 		pendingCfg:     make(map[string]pendingConfigFetch),
 		fetchTaskQueue: make(chan memberFetchTask, 8),
 		fetchTaskSeen:  make(map[string]struct{}),
 		fetchConfig: func(_ context.Context, _ libp2ppeer.ID, _ ConfigDigest) (*ConfigEnvelope, error) {
-			attempted.Store(1)
 			return nil, errors.New("boom")
 		},
 	}
 	go gm.fetchTaskWorkerLoop(ctx)
 
 	gm.reconcileMemberSummary(t.Context(), libp2ppeer.ID("peer-upstream"), MemberSummary{Configs: []ConfigDigest{digest}})
+	key := pendingConfigKey("peer-upstream", digest)
 	deadline := time.Now().Add(time.Second)
-	for attempted.Load() == 0 && time.Now().Before(deadline) {
+	var pending pendingConfigFetch
+	for {
+		gm.pendingMu.Lock()
+		var ok bool
+		pending, ok = gm.pendingCfg[key]
+		gm.pendingMu.Unlock()
+		if ok {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("pending config retry %q not scheduled", key)
+		}
 		time.Sleep(time.Millisecond)
 	}
-
-	key := pendingConfigKey("peer-upstream", digest)
-	if _, ok := gm.pendingCfg[key]; !ok {
-		t.Fatalf("pending config retry %q not scheduled", key)
-	}
-	if got := gm.pendingCfg[key].digest; got.TargetPeerName != digest.TargetPeerName || got.IssuerPeerName != digest.IssuerPeerName || got.Timestamp != digest.Timestamp {
+	if got := pending.digest; got.TargetPeerName != digest.TargetPeerName || got.IssuerPeerName != digest.IssuerPeerName || got.Timestamp != digest.Timestamp {
 		t.Fatalf("pending config digest = %+v, want %+v", got, digest)
 	}
 }

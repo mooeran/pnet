@@ -8,6 +8,7 @@ const (
 	ProtoMemberSyncPush = "/pnet/digest-push/v1"
 	ProtoRegistryFetch  = "/pnet/registry-fetch/v1"
 	ProtoConfigFetch    = "/pnet/config-fetch/v1"
+	ProtoCRLFetch       = "/pnet/crl-fetch/v1"
 )
 
 // RegistryRecord carries the announced addresses and X25519 public key for a
@@ -62,6 +63,27 @@ type ConfigDigest struct {
 type MemberSummary struct {
 	Registry []RegistryDigest `json:"registry,omitempty"`
 	Configs  []ConfigDigest   `json:"configs,omitempty"`
+	CRLs     []CRLDigest      `json:"crls,omitempty"`
+}
+
+// CRLDigest summarises the newest CRL held for one issuer. CRLs are signed by
+// the CA itself, so any member may relay them.
+type CRLDigest struct {
+	Issuer string `json:"issuer"` // pki.CRLIssuerKey
+	Number string `json:"number"` // base10 CRL number
+	Hash   []byte `json:"hash,omitempty"`
+}
+
+// CRLFetchRequest asks a peer for its newest CRL from issuer.
+type CRLFetchRequest struct {
+	Issuer string `json:"issuer"`
+}
+
+// CRLFetchResponse returns the CRL DER plus its issuer chain (issuer first).
+type CRLFetchResponse struct {
+	Found       bool     `json:"found"`
+	CRL         []byte   `json:"crl,omitempty"`
+	IssuerChain [][]byte `json:"issuer_chain,omitempty"`
 }
 
 // MemberSyncRequest asks a peer for its current member summary.
