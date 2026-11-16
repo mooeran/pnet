@@ -278,7 +278,8 @@ func adminCall(ctx *cli.Context, method, op string, body, out any) error {
 func oneArg(ctx *cli.Context) (string, error) {
 	if ctx.NArg() != 1 {
 		// urfave/cli stops parsing flags at the first positional argument.
-		for _, arg := range ctx.Args().Slice()[1:] {
+		// Tail() (not Slice()[1:]) so that a missing argument does not panic.
+		for _, arg := range ctx.Args().Tail() {
 			if strings.HasPrefix(arg, "-") {
 				return "", fmt.Errorf("flags must come before the argument, e.g. pnet enroll %s [flags] <arg>", ctx.Command.Name)
 			}
