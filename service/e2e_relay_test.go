@@ -37,7 +37,7 @@ func TestRelayCircuit(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("center.crt"),
 			NodeKeyFile:  e2eCertPath("center.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46701"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 			RelayService: config.RelayServiceConfig{Enabled: true},
 		},
 	}
@@ -52,7 +52,7 @@ func TestRelayCircuit(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("node1.crt"),
 			NodeKeyFile:  e2eCertPath("node1.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46702"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 		Resources: []config.ResourceConfig{
 			{Name: "echo", Type: "tcp", Target: echoAddr},
@@ -63,12 +63,13 @@ func TestRelayCircuit(t *testing.T) {
 	node1.mustStart(t, ctx)
 	node1.mustStartTunnel(t)
 
-	// Get center's peer ID directly from the host.
+	// Get center's peer ID and the port the kernel actually bound.
 	centerPeerID := center.libp2pHost.ID()
-	centerMA, err := ma.NewMultiaddr("/ip4/127.0.0.1/tcp/46701")
-	if err != nil {
-		t.Fatalf("parse center maddr: %v", err)
+	centerAddrs := center.libp2pHost.Addrs()
+	if len(centerAddrs) == 0 {
+		t.Fatal("center host has no listen address")
 	}
+	centerMA := centerAddrs[0]
 	centerAddrInfo := libp2ppeer.AddrInfo{ID: centerPeerID, Addrs: []ma.Multiaddr{centerMA}}
 
 	// Node1 requests a relay reservation from center.
@@ -86,7 +87,7 @@ func TestRelayCircuit(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("node2.crt"),
 			NodeKeyFile:  e2eCertPath("node2.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46703"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node2 := buildNodeHandle(t, node2Cfg, root)
@@ -94,9 +95,9 @@ func TestRelayCircuit(t *testing.T) {
 	node2.mustStart(t, ctx)
 
 	// Build the circuit relay multiaddr for node1.
-	// Format: /ip4/127.0.0.1/tcp/46701/p2p/<centerID>/p2p-circuit
+	// Format: <center-listen>/p2p/<centerID>/p2p-circuit
 	circuitMA, err := ma.NewMultiaddr(
-		fmt.Sprintf("/ip4/127.0.0.1/tcp/46701/p2p/%s/p2p-circuit", centerPeerID),
+		fmt.Sprintf("%s/p2p/%s/p2p-circuit", centerMA, centerPeerID),
 	)
 	if err != nil {
 		t.Fatalf("build circuit maddr: %v", err)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,29 +242,37 @@ func TestRetryPendingFetchesRetriesFailedConfigDigest(t *testing.T) {
 		},
 	}
 	go gm.fetchTaskWorkerLoop(ctx)
-	attempts := 0
+	var attempts atomic.Int32
 	gm.fetchConfig = func(_ context.Context, _ libp2ppeer.ID, got ConfigDigest) (*ConfigEnvelope, error) {
-		attempts++
+		attempts.Add(1)
 		if got.TargetPeerName != digest.TargetPeerName || got.IssuerPeerName != digest.IssuerPeerName || got.Timestamp != digest.Timestamp {
-			t.Fatalf("unexpected digest: %+v", got)
+			t.Errorf("unexpected digest: %+v", got)
 		}
 		return env, nil
 	}
 
 	gm.retryPendingFetches(t.Context(), time.Unix(1700000001, 0))
 	deadline := time.Now().Add(time.Second)
-	for attempts == 0 && time.Now().Before(deadline) {
+	key := pendingConfigKey("peer-upstream", digest)
+	var got *ConfigEnvelope
+	var stillPending bool
+	for {
+		gm.cfgMu.RLock()
+		got = gm.cfgCache[env.TargetPeerName]
+		gm.cfgMu.RUnlock()
+		gm.pendingMu.Lock()
+		_, stillPending = gm.pendingCfg[key]
+		gm.pendingMu.Unlock()
+		if got != nil && got.IssuerPeerName == env.IssuerPeerName && got.Timestamp == env.Timestamp && !stillPending {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("retried config not applied: envelope=%v pending=%v attempts=%d", got, stillPending, attempts.Load())
+		}
 		time.Sleep(time.Millisecond)
 	}
-
-	if attempts != 1 {
-		t.Fatalf("fetchConfig attempts = %d, want 1", attempts)
-	}
-	if got := gm.cfgCache[env.TargetPeerName]; got == nil || got.IssuerPeerName != env.IssuerPeerName || got.Timestamp != env.Timestamp {
-		t.Fatalf("cfgCache missing retried envelope: %+v", got)
-	}
-	if _, ok := gm.pendingCfg[pendingConfigKey("peer-upstream", digest)]; ok {
-		t.Fatal("pending config retry not cleared after successful retry")
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("fetchConfig attempts = %d, want 1", got)
 	}
 }
 
@@ -496,10 +505,19 @@ func TestReconcileMemberSummaryFetchesNewerRegistryAndConfig(t *testing.T) {
 	})
 	wg.Wait()
 	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		_, hasRegistry := gm.regCache["node-a"]
-		gotConfig := gm.cfgCache["node-b"]
+	var hasRegistry bool
+	var gotConfig *ConfigEnvelope
+	for {
+		gm.regMu.RLock()
+		_, hasRegistry = gm.regCache["node-a"]
+		gm.regMu.RUnlock()
+		gm.cfgMu.RLock()
+		gotConfig = gm.cfgCache["node-a"]
+		gm.cfgMu.RUnlock()
 		if hasRegistry && gotConfig != nil && gotConfig.IssuerPeerName == "node-a" && gotConfig.Timestamp == 9 {
+			break
+		}
+		if !time.Now().Before(deadline) {
 			break
 		}
 		time.Sleep(time.Millisecond)
@@ -511,11 +529,11 @@ func TestReconcileMemberSummaryFetchesNewerRegistryAndConfig(t *testing.T) {
 	if fetchedConfig != 1 {
 		t.Fatalf("fetchConfig called %d times, want 1", fetchedConfig)
 	}
-	if _, ok := gm.regCache["node-a"]; !ok {
+	if !hasRegistry {
 		t.Fatal("regCache missing fetched registry record")
 	}
-	if got := gm.cfgCache["node-a"]; got == nil || got.IssuerPeerName != "node-a" || got.Timestamp != 9 {
-		t.Fatalf("cfgCache missing fetched config envelope: %+v", got)
+	if gotConfig == nil || gotConfig.IssuerPeerName != "node-a" || gotConfig.Timestamp != 9 {
+		t.Fatalf("cfgCache missing fetched config envelope: %+v", gotConfig)
 	}
 }
 

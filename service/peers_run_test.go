@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -147,6 +148,17 @@ func TestRunPeersTruncatedBodyNoFallback(t *testing.T) {
 			return
 		}
 		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		// Finish reading the request before answering. Closing early races
+		// the client's write and surfaces a connection error instead of the
+		// truncated-body read error this test is looking for.
+		reader := bufio.NewReader(conn)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil || line == "\r\n" {
+				break
+			}
+		}
 		fmt.Fprint(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"version\":1,")
 	}()
 	statePath := mustStatePath(t, configPath)

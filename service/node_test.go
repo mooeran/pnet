@@ -120,13 +120,14 @@ func TestRuntimeStartDoesNotBlockProxyStartupWhenInitialBootUnreachable(t *testi
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runtime := newNodeRuntime(cfg, host, pki.Identity{PeerName: "node-a", Groups: []string{"test"}}, verifiedPeers)
-	if err := runtime.start(ctx); err != nil {
-		t.Fatalf("runtime.start should continue after unreachable boot_addr: %v", err)
-	}
-
+	// Attach before start, matching service.Run. announceLoop reads proxyMgr
+	// as soon as member-sync starts.
 	pm := newProxyManager(ctx, runtime, nodeKey)
 	runtime.proxyMgr = pm
 	defer pm.Close()
+	if err := runtime.start(ctx); err != nil {
+		t.Fatalf("runtime.start should continue after unreachable boot_addr: %v", err)
+	}
 	if err := pm.Update(runtime.mergedCfg); err != nil {
 		t.Fatalf("proxy manager should start after boot failure: %v", err)
 	}

@@ -5,6 +5,6 @@ p2p:
   node_cert_file: test/pnet-e2e/ca.crt
   node_key_file: test/pnet-e2e/ca.key
   listen_addrs:
-    - /ip4/127.0.0.1/udp/46201/quic-v1
+    - /ip4/127.0.0.1/udp/0/quic-v1
   policy: {}
 resources: []

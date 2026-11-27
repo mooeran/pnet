@@ -43,7 +43,7 @@ func TestRelayTrackerPublishesCircuitAddr(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("center.crt"),
 			NodeKeyFile:  e2eCertPath("center.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46901"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 			// Center advertises itself as a relay so clients learn to use it.
 			RelayPeerNames: []string{"center"},
 			RelayService:   config.RelayServiceConfig{Enabled: true},
@@ -64,7 +64,7 @@ func TestRelayTrackerPublishesCircuitAddr(t *testing.T) {
 			CAFiles:        []string{e2eCertPath("ca.crt")},
 			NodeCertFile:   e2eCertPath("node1.crt"),
 			NodeKeyFile:    e2eCertPath("node1.key"),
-			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/46902"},
+			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/0"},
 			RelayPeerNames: []string{"center"},
 		},
 		Resources: []config.ResourceConfig{
@@ -116,7 +116,7 @@ func TestRelayTrackerPublishesCircuitAddr(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("node2.crt"),
 			NodeKeyFile:  e2eCertPath("node2.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46903"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node2 := buildNodeHandle(t, node2Cfg, root)

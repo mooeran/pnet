@@ -47,7 +47,7 @@ func TestMemberSyncPropagatesConfigAcrossThreeNodes(t *testing.T) {
 			CAFiles:      []string{caCert},
 			NodeCertFile: centerCert,
 			NodeKeyFile:  centerKey,
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/47101"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 			ConfigDir:    configDir,
 		},
 	}
@@ -60,7 +60,7 @@ func TestMemberSyncPropagatesConfigAcrossThreeNodes(t *testing.T) {
 			CAFiles:      []string{caCert},
 			NodeCertFile: bridgeCert,
 			NodeKeyFile:  bridgeKey,
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/47102"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	bridge := buildNodeHandle(t, bridgeCfg, root)
@@ -73,7 +73,7 @@ func TestMemberSyncPropagatesConfigAcrossThreeNodes(t *testing.T) {
 			CAFiles:        []string{caCert},
 			NodeCertFile:   targetCert,
 			NodeKeyFile:    targetKey,
-			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/47103"},
+			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	target := buildNodeHandle(t, targetCfg, root)

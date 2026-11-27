@@ -7,6 +7,6 @@ p2p:
   node_cert_file: test/pnet-e2e/node1.crt
   node_key_file: test/pnet-e2e/node1.key
   listen_addrs:
-    - /ip4/127.0.0.1/tcp/46402/tls/ws
+    - /ip4/127.0.0.1/tcp/0/tls/ws
   policy: {}
 resources: []
