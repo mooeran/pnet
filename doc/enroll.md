@@ -8,7 +8,7 @@
 新节点                                     控制节点（pnet daemon + enroll_server）
   │ pnet join <token>                             │
   │ ① 本地生成 ed25519 私钥（私钥不离开本机）       │
-  │ ② CSR ──── HTTPS（按 token 固定 CA）POST /v1/enroll ──▶ pending，返回 id + 校验码
+  │ ② CSR ──── HTTP POST /v1/enroll ──▶ pending，返回 id + 校验码
   │    显示「verification code: 7F3K-Q9WD」          │
   │ ③ 长轮询 GET /v1/enroll/{id} ◀───────────────── │ pnet enroll approve --group ops 7F3K-Q9WD
   │                                               │  → 中间 CA 签发证书
@@ -16,7 +16,7 @@
   │ ④ 收到证书链 + CA + CRL + 引导配置 ◀────────────┘
   │ ⑤ 写入 node.key / node.crt / ca.crt / pnet.yml
   │ ⑥ pnet -c pnet.yml 启动；业务配置由 member-sync 下发
-  │ ⑦ 证书用掉 2/3 寿命后，用当前证书做 mTLS，POST /v1/renew 自动续期
+  │ ⑦ 证书用掉 2/3 寿命后，用当前私钥对 POST /v1/renew 签名，自动续期
   │ ⑧ 吊销：CRL 由 CA 签名，通过 member-sync gossip 同步到全网
 ```
 
@@ -24,8 +24,9 @@
 
 | 风险 | 措施 |
 |------|------|
-| 首次连接被中间人攻击 | join token 带 `ca=sha256:<根证书指纹>`；服务端在 TLS 链中附上根证书，客户端只信任指纹匹配的根，不靠首次信任（TOFU） |
-| 其他成员节点冒充入网服务 | token 带 `peer=<服务端 peername>`；客户端校验服务端证书的 peername |
+| 首次连接被中间人攻击 | 入网走 HTTP。成功响应和 bundle 都由在线中间 CA 签名；join token 带 `ca=sha256:<根证书指纹>`，客户端只接受能追溯到这个根的签发 CA（`IsCA` 且 `KeyUsageCertSign`）的签名，不看传输层证书。bundle 里多出来的 CA 只当中间证书，不能当信任锚 |
+| 其他成员节点冒充入网服务 | token 带 `peer=<服务端 peername>`；这个名字写在被签名的响应里，对不上就拒绝。普通成员证书没有签发权，签不出客户端会接受的响应 |
+| 重放入网响应或旧证书 | 每次 `pnet join` 自选 nonce，入网和轮询响应的签名必须带回这个 nonce；续期签名带回本次请求的时间戳。续期只安装比当前叶子更晚过期、且不在本地 CRL 里的证书 |
 | 抢注同名申请 | 两端都显示由 peerID 推导的**校验码**，管理员批准前核对；同名但不同密钥的申请会标记 `conflict`，必须加 `--force` 才能批准 |
 | 冒用离线签发节点的 peername | 入网服务同时查询 member-sync 注册表：若该名已由其他 peerID 公告，预授权 key 直接拒绝，人工审批也标记 `conflict` 并要求 `--force`（强制接管后需离线吊销旧证书） |
 | 通过 CSR 夹带权限 | 服务端忽略 CSR 里的 subject 和扩展，peername、groups 由服务端决定；**在线签发永远不写 roles**，`config-admin` / `policy-admin` 只能离线签发 |
@@ -65,8 +66,9 @@ p2p:
 
 enroll_server:
   enabled: true
-  listen: 0.0.0.0:8443            # 独立端口
+  listen: 0.0.0.0:8443              # HTTP
   public_addr: ctl.example.com:8443 # 写进 join token 的地址
+  # public_tls: true                # 前面有 TLS 终结（Cloudflare 等）时打开；服务端仍是 HTTP
   ca_cert_file: /etc/pnet/issuer.crt
   ca_key_file: /etc/pnet/issuer.key
   state_file: /var/lib/pnet/enroll.json
@@ -81,23 +83,18 @@ enroll_server:
 
 `enroll_server` 不支持热重载，修改后需重启 daemon。
 
-### 与 443 端口复用
+### 前面加 TLS（Cloudflare 等）
 
-入网服务单独监听端口。如需与其他服务共用 443，在前面加一条 `sni_proxy` **透传**路由。此时 `public_addr` 必须写域名，客户端要靠 SNI 被路由到这里：
+入网服务只提供 HTTP。认证在响应签名里，不依赖外层证书。要经过 Cloudflare 时，橙色云代理的源站协议选 HTTP，指到 `listen`；客户端访问的是 Cloudflare 的 HTTPS 地址，所以打开 `public_tls`。客户端会连 `https://`，并且不校验外层证书。
 
 ```yaml
-sni_proxy:
-  enabled: true
-  listen: 0.0.0.0:443
-  routes:
-    - sni: ctl.example.com
-      backend: 127.0.0.1:8443   # 透传，不要设 plain_backend / tls_bridge
 enroll_server:
   listen: 127.0.0.1:8443
   public_addr: ctl.example.com:443
+  public_tls: true
 ```
 
-经 sniproxy 透传后，服务端看到的来源 IP 是 sniproxy 的地址，因此按 IP 限流会退化为全局限流。
+join token 里会多一个 `tls=1`。源站到 Cloudflare 这一段如果是明文，预授权 key、轮询 token 和引导配置里的 `obfs_key` 在这一段可见；中间人仍然换不了证书和配置。经代理后，服务端看到的来源 IP 是代理地址，按 IP 限流会退化为全局限流。
 
 ### 引导配置
 
@@ -172,10 +169,13 @@ pnet enroll authkey delete -c center.yml <id>
 enroll:
   server: ctl.example.com:8443
   server_peername: center
+  # tls: true           # 仅当前面有 TLS 终结时由 join 写入
   # auto_renew: false   # 关闭自动续期
 ```
 
-daemon 会在证书用掉 2/3 寿命时续期（30 天证书大约在第 20 天），失败按 5 分钟到 1 小时指数退避重试。新证书原子写回 `node_cert_file`，并热替换进 TCP/WS/QUIC 握手和 member-sync 公告，不需要重启。已建立的连接不受影响，新连接使用新证书。
+daemon 会在证书用掉 2/3 寿命时续期（30 天证书大约在第 20 天）。续期请求用当前私钥签名，并带上当前证书；服务端核对签名、证书链和吊销状态后再签发。失败按 5 分钟到 1 小时指数退避重试。新证书原子写回 `node_cert_file`，并热替换进 TCP/WS/QUIC 握手和 member-sync 公告，不需要重启。已建立的连接不受影响，新连接使用新证书。
+
+`pnet join` 在前面有 TLS 终结时会把 `enroll.tls: true` 写进配置，续期沿用同样的拨号方式。
 
 - 带 roles 的证书不参与自动续期（服务端也会拒绝），需要离线续签；
 - 如果管理员修改了节点 groups，续期时会写进新证书，但本节点的本地身份要重启后才会更新（日志会提示）；

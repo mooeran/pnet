@@ -21,9 +21,13 @@ const (
 type EnrollConfig struct {
 	// Server is the enroll server address host:port.
 	Server string `yaml:"server,omitempty"`
-	// ServerPeerName is the peername the enroll server's TLS certificate must
-	// carry; prevents another member node from impersonating the server.
+	// ServerPeerName is the member node that runs the enroll server. Renewal
+	// rejects a response signed for a different peername.
 	ServerPeerName string `yaml:"server_peername,omitempty"`
+	// TLS dials the enroll server with HTTPS and does not verify the outer
+	// certificate. The server still speaks HTTP; set this when a TLS
+	// terminator (Cloudflare, stunnel) sits in front of it.
+	TLS bool `yaml:"tls,omitempty"`
 	// AutoRenew renews the node certificate after 2/3 of its lifetime.
 	// Nil means enabled when Server is set.
 	AutoRenew *bool `yaml:"auto_renew,omitempty"`
@@ -51,12 +55,15 @@ func (c EnrollConfig) Validate() error {
 // pre-auth key) and hands out a bootstrap config.
 type EnrollServerConfig struct {
 	Enabled bool `yaml:"enabled"`
-	// Listen is the dedicated TLS listen address, e.g. 0.0.0.0:8443. Put an
-	// sni_proxy route in front of it to share port 443.
+	// Listen is the HTTP listen address, e.g. 0.0.0.0:8443.
 	Listen string `yaml:"listen,omitempty"`
 	// PublicAddr is the host:port clients dial; embedded in join tokens.
 	// Defaults to Listen.
 	PublicAddr string `yaml:"public_addr,omitempty"`
+	// PublicTLS makes join tokens dial HTTPS without verifying the outer
+	// certificate. Use it when Cloudflare or another TLS terminator proxies
+	// to Listen. This server still speaks HTTP.
+	PublicTLS bool `yaml:"public_tls,omitempty"`
 	// CACertFile / CAKeyFile hold the online issuing CA (an intermediate with
 	// pathlen 0 is recommended; keep the root offline).
 	CACertFile string `yaml:"ca_cert_file,omitempty"`

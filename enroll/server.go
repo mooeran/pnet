@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
@@ -59,8 +59,10 @@ type ServerOptions struct {
 	NamePattern    string
 	DefaultGroups  []string
 	ServerPeerName string
-	// TLSCertificate returns the hosting node's current certificate chain.
-	TLSCertificate func() *tls.Certificate
+	// PublicTLS tells join tokens to dial HTTPS without verifying the outer
+	// certificate. The server itself always speaks HTTP; this is for a TLS
+	// terminator in front (Cloudflare, stunnel).
+	PublicTLS bool
 	// Revocations is consulted when authenticating renewals.
 	Revocations *pki.CRLSet
 	// ClientConfig renders the bootstrap config YAML for a new node.
@@ -77,14 +79,15 @@ type ServerOptions struct {
 }
 
 type Server struct {
-	opts        ServerOptions
-	issuer      *x509.Certificate
-	issuerChain []*x509.Certificate // issuer first; self-signed roots excluded
-	issuerKey   crypto.PrivateKey
-	caFilesPEM  []string
-	roots       *x509.CertPool
-	pinnedRoot  *x509.Certificate
-	namePattern *regexp.Regexp
+	opts          ServerOptions
+	issuer        *x509.Certificate
+	issuerChain   []*x509.Certificate // issuer first; self-signed roots excluded
+	issuerKey     crypto.PrivateKey
+	caFilesPEM    []string
+	roots         *x509.CertPool
+	pinnedRoot    *x509.Certificate
+	signerCertPEM string
+	namePattern   *regexp.Regexp
 
 	mu         sync.Mutex
 	state      *State
@@ -96,9 +99,6 @@ type Server struct {
 }
 
 func NewServer(opts ServerOptions) (*Server, error) {
-	if opts.TLSCertificate == nil {
-		return nil, fmt.Errorf("enroll: TLSCertificate is required")
-	}
 	if opts.CertValidity <= 0 {
 		return nil, fmt.Errorf("enroll: certificate validity must be positive")
 	}
@@ -118,10 +118,11 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if !issuer.IsCA {
 		return nil, fmt.Errorf("enroll: issuer certificate is not a CA")
 	}
-	signer, ok := issuerKey.(crypto.Signer)
+	edKey, ok := issuerKey.(ed25519.PrivateKey)
 	if !ok {
-		return nil, fmt.Errorf("enroll: issuer key %T cannot sign", issuerKey)
+		return nil, fmt.Errorf("enroll: issuer key must be ed25519, got %T", issuerKey)
 	}
+	signer := crypto.Signer(edKey)
 	if pub, ok := signer.Public().(interface{ Equal(crypto.PublicKey) bool }); !ok || !pub.Equal(issuer.PublicKey) {
 		return nil, fmt.Errorf("enroll: issuer key does not match issuer certificate")
 	}
@@ -160,18 +161,23 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	signerCerts := append([]*x509.Certificate{}, chain...)
+	if len(signerCerts) == 0 || !signerCerts[len(signerCerts)-1].Equal(rootCerts[0]) {
+		signerCerts = append(signerCerts, rootCerts[0])
+	}
 	return &Server{
-		opts:        opts,
-		issuer:      issuer,
-		issuerChain: chain,
-		issuerKey:   issuerKey,
-		caFilesPEM:  caFilesPEM,
-		roots:       roots,
-		pinnedRoot:  rootCerts[0],
-		namePattern: pattern,
-		state:       st,
-		waiters:     make(map[string]chan struct{}),
-		limiter:     newIPLimiter(enrollRatePerMin, time.Minute),
+		opts:          opts,
+		issuer:        issuer,
+		issuerChain:   chain,
+		issuerKey:     issuerKey,
+		caFilesPEM:    caFilesPEM,
+		roots:         roots,
+		pinnedRoot:    rootCerts[0],
+		signerCertPEM: string(pki.EncodeCertsPEM(signerCerts...)),
+		namePattern:   pattern,
+		state:         st,
+		waiters:       make(map[string]chan struct{}),
+		limiter:       newIPLimiter(enrollRatePerMin, time.Minute),
 	}, nil
 }
 
@@ -188,7 +194,7 @@ func (s *Server) Start(ctx context.Context) error {
 	return s.Serve(ctx, ln)
 }
 
-// Serve serves on ln (wrapped in TLS) until ctx is done.
+// Serve serves plain HTTP on ln until ctx is done.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	s.publishInitialCRL()
 	mux := http.NewServeMux()
@@ -204,15 +210,8 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		MaxHeaderBytes:    8 << 10,
 		ErrorLog:          nil,
 	}
-	tlsLn := tls.NewListener(ln, &tls.Config{
-		MinVersion:     tls.VersionTLS13,
-		GetCertificate: s.serverCertificate,
-		// Renewals authenticate with the node certificate; enroll requests
-		// carry none, so the certificate is requested but not required.
-		ClientAuth: tls.RequestClientCert,
-	})
 	go func() {
-		if err := s.httpSrv.Serve(tlsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := s.httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.WithError(err).Warn("enroll: server stopped unexpectedly")
 		}
 	}()
@@ -231,24 +230,6 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	return nil
 }
 
-// serverCertificate serves the node chain plus the pinned root so joining
-// clients can match the token fingerprint inside the handshake.
-func (s *Server) serverCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	base := s.opts.TLSCertificate()
-	if base == nil {
-		return nil, fmt.Errorf("enroll: no server certificate")
-	}
-	out := *base
-	out.Certificate = append([][]byte(nil), base.Certificate...)
-	for _, der := range out.Certificate {
-		if bytes.Equal(der, s.pinnedRoot.Raw) {
-			return &out, nil
-		}
-	}
-	out.Certificate = append(out.Certificate, s.pinnedRoot.Raw)
-	return &out, nil
-}
-
 // JoinToken renders a join token for this server; authKey may be empty.
 func (s *Server) JoinToken(authKey string) string {
 	return Token{
@@ -256,6 +237,7 @@ func (s *Server) JoinToken(authKey string) string {
 		CAFingerprint:  CAFingerprint(s.pinnedRoot),
 		ServerPeerName: s.opts.ServerPeerName,
 		AuthKey:        authKey,
+		TLS:            s.opts.PublicTLS,
 	}.String()
 }
 
@@ -292,7 +274,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	if approved != nil && s.opts.OnApproved != nil {
 		s.opts.OnApproved(*approved)
 	}
-	writeJSON(w, status, resp)
+	s.writeEnroll(w, status, req.Nonce, resp)
 }
 
 func (s *Server) parseEnrollCSR(csrPEM string) (*x509.CertificateRequest, string, string, error) {
@@ -324,6 +306,9 @@ func (s *Server) parseEnrollCSR(csrPEM string) (*x509.CertificateRequest, string
 
 // enroll decides between immediate issuance and a pending request.
 func (s *Server) enroll(req EnrollRequest, csr *x509.CertificateRequest, peerName, peerID, remoteIP string) (*EnrollResponse, int, *NodeRecord, error) {
+	if req.Nonce == 0 {
+		return nil, http.StatusBadRequest, nil, fmt.Errorf("enroll nonce is required")
+	}
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -425,6 +410,7 @@ func (s *Server) enroll(req EnrollRequest, csr *x509.CertificateRequest, peerNam
 		RemoteAddr:    remoteIP,
 		CSRPEM:        req.CSRPEM,
 		PollTokenHash: hashSecret(pollToken),
+		Nonce:         req.Nonce,
 		Status:        StatusPending,
 		CreatedAt:     now,
 		ExpiresAt:     now.Add(s.opts.PendingTTL),
@@ -466,9 +452,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if p.Status != StatusPending || !time.Now().Before(deadline) {
-			resp := EnrollResponse{Status: p.Status, ID: p.ID, Code: p.Code, Message: p.Message, Bundle: p.Bundle}
+			resp := &EnrollResponse{Status: p.Status, ID: p.ID, Code: p.Code, Message: p.Message, Bundle: p.Bundle}
+			nonce := p.Nonce
 			s.mu.Unlock()
-			writeJSON(w, http.StatusOK, resp)
+			s.writeEnroll(w, http.StatusOK, nonce, resp)
 			return
 		}
 		ch := s.waiterLocked(id)
@@ -490,18 +477,27 @@ func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		writeError(w, http.StatusUnauthorized, "client certificate required")
-		return
-	}
-	identity, err := s.verifyClientCert(r.TLS.PeerCertificates)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, err.Error())
-		return
-	}
 	var req RenewRequest
 	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.ServerPeerName != s.opts.ServerPeerName {
+		writeError(w, http.StatusUnauthorized, "server peername mismatch")
+		return
+	}
+	certs, err := pki.ParseCertificates([]byte(req.CertPEM))
+	if err != nil || len(certs) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid certificate")
+		return
+	}
+	if err := verifyRenewRequest(req, certs[0], time.Now()); err != nil {
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	identity, err := s.verifyClientCert(certs)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
 	csr, err := pki.ParseCSRPEM([]byte(req.CSRPEM))
@@ -534,7 +530,7 @@ func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.WithFields(log.Fields{"peername": record.PeerName, "not_after": bundle.NotAfter}).Info("enroll: certificate renewed")
-	writeJSON(w, http.StatusOK, RenewResponse{Bundle: bundle})
+	s.writeSigned(w, http.StatusOK, purposeRenew, req.Timestamp, RenewResponse{Bundle: bundle})
 }
 
 func (s *Server) verifyClientCert(certs []*x509.Certificate) (pki.Identity, error) {
@@ -649,6 +645,14 @@ func (s *Server) issueLocked(csr *x509.CertificateRequest, peerName, peerID stri
 		}}
 	}
 	bundle.ConfigYAML = string(clientConfig)
+	payload, err := bundlePayload(bundle)
+	if err != nil {
+		return nil, err
+	}
+	bundle.Signature, err = signBytes(s.issuerKey.(ed25519.PrivateKey), payload)
+	if err != nil {
+		return nil, err
+	}
 	return bundle, nil
 }
 
@@ -1120,6 +1124,28 @@ func decodeBody(w http.ResponseWriter, r *http.Request, out any) error {
 
 type errorResponse struct {
 	Error string `json:"error"`
+}
+
+func (s *Server) writeEnroll(w http.ResponseWriter, status int, nonce int64, resp *EnrollResponse) {
+	resp.ServerPeerName = s.opts.ServerPeerName
+	s.writeSigned(w, status, purposeEnroll, nonce, resp)
+}
+
+func (s *Server) writeSigned(w http.ResponseWriter, status int, purpose string, nonce int64, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "encode response")
+		return
+	}
+	sig, err := signBytes(s.issuerKey.(ed25519.PrivateKey), responsePayload(purpose, nonce, body))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "sign response")
+		return
+	}
+	writeJSON(w, status, signedResponse{
+		Purpose: purpose, Nonce: nonce, Body: body,
+		SignerCertPEM: s.signerCertPEM, Signature: sig,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

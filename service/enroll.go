@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"crypto"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -34,9 +35,6 @@ const (
 )
 
 func startEnrollServer(ctx context.Context, r *nodeRuntime) (*enroll.Server, error) {
-	if r.localCerts == nil {
-		return nil, fmt.Errorf("enroll: node certificate holder unavailable")
-	}
 	sc := r.cfg.EnrollServer
 	if host, _, _ := net.SplitHostPort(sc.PublicAddrValue()); host == "" || net.ParseIP(host).IsUnspecified() {
 		log.WithField("public_addr", sc.PublicAddrValue()).Warn("enroll: set enroll_server.public_addr; join tokens embed this address")
@@ -54,7 +52,7 @@ func startEnrollServer(ctx context.Context, r *nodeRuntime) (*enroll.Server, err
 		NamePattern:    sc.NamePatternValue(),
 		DefaultGroups:  sc.DefaultGroups,
 		ServerPeerName: r.identity.PeerName,
-		TLSCertificate: r.localCerts.Certificate,
+		PublicTLS:      sc.PublicTLS,
 		Revocations:    r.revocations,
 		ClientConfig:   r.enrollClientConfig,
 		PeerNameInUse:  r.peerNameInUse,
@@ -259,17 +257,35 @@ func (r *nodeRuntime) renewCertificate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	client := enroll.NewRenewClient(r.cfg.Enroll.Server, r.cfg.Enroll.ServerPeerName, caCerts, r.localCerts.Certificate)
-	reqCtx, cancel := context.WithTimeout(ctx, renewTimeout)
-	defer cancel()
-	bundle, err := client.Renew(reqCtx, csr)
+	rawKey, err := pki.LoadPrivateKeyFile(r.cfg.P2P.NodeKeyFile)
 	if err != nil {
 		return err
 	}
-	// Verify against our own trust anchors, not the ones in the bundle.
-	result, err := pki.VerifyCertificatePEM([]byte(bundle.CertPEM), pki.VerifyOptions{CAFiles: r.caFiles})
+	signer, ok := rawKey.(crypto.Signer)
+	if !ok {
+		return fmt.Errorf("node key %T cannot sign", rawKey)
+	}
+	req, err := enroll.SignRenewRequest(signer, r.localCerts.CertPEM(), csr, r.cfg.Enroll.ServerPeerName, time.Now())
+	if err != nil {
+		return err
+	}
+	client := enroll.NewRenewClient(r.cfg.Enroll.Server, r.cfg.Enroll.ServerPeerName, caCerts, r.cfg.Enroll.TLS)
+	reqCtx, cancel := context.WithTimeout(ctx, renewTimeout)
+	defer cancel()
+	bundle, err := client.Renew(reqCtx, req)
+	if err != nil {
+		return err
+	}
+	// Verify against our own trust anchors and CRLs, not the bundle's CA list.
+	result, err := pki.VerifyCertificatePEM([]byte(bundle.CertPEM), pki.VerifyOptions{
+		CAFiles:     r.caFiles,
+		Revocations: r.revocations,
+	})
 	if err != nil {
 		return fmt.Errorf("renewed certificate: %w", err)
+	}
+	if current := r.localCerts.Leaf(); current != nil && !result.Identity.NotAfter.After(current.NotAfter) {
+		return fmt.Errorf("renewed certificate does not extend the current one")
 	}
 	if result.Identity.PeerName != r.identity.PeerName || result.Identity.PeerID != peerID {
 		return fmt.Errorf("renewed certificate identity %s/%s does not match %s/%s", result.Identity.PeerName, result.Identity.PeerID, r.identity.PeerName, peerID)
