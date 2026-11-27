@@ -25,7 +25,7 @@ func TestPolicyDenyPeerNameAtRegistration(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("center.crt"),
 			NodeKeyFile:  e2eCertPath("center.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46801"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 			Policy: config.PolicyConfig{
 				DeniedPeerNames: []string{"node1"},
 			},
@@ -42,7 +42,7 @@ func TestPolicyDenyPeerNameAtRegistration(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("node1.crt"),
 			NodeKeyFile:  e2eCertPath("node1.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46802"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node1 := buildNodeHandle(t, node1Cfg, root)
@@ -96,7 +96,7 @@ func TestCRLRevocationBlocksConnection(t *testing.T) {
 			CAFiles:      []string{node1CAPath},
 			NodeCertFile: node1CAPath, // center uses CA cert
 			NodeKeyFile:  node1CAKeyPath,
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46811"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 			Policy: config.PolicyConfig{
 				CRLFiles: []string{crlPath},
 			},
@@ -113,7 +113,7 @@ func TestCRLRevocationBlocksConnection(t *testing.T) {
 			CAFiles:      []string{node1CAPath},
 			NodeCertFile: node1CertPath,
 			NodeKeyFile:  e2eCertPath("node1.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46812"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node1 := buildNodeHandle(t, node1Cfg, root)

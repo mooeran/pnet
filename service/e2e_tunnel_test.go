@@ -65,7 +65,7 @@ func TestTunnelResourceAccess(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("center.crt"),
 			NodeKeyFile:  e2eCertPath("center.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46601"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	center := buildNodeHandle(t, centerCfg, root)
@@ -79,7 +79,7 @@ func TestTunnelResourceAccess(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("node1.crt"),
 			NodeKeyFile:  e2eCertPath("node1.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46602"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 		Resources: []config.ResourceConfig{
 			{Name: "echo", Type: "tcp", Target: echoAddr},
@@ -97,7 +97,7 @@ func TestTunnelResourceAccess(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("node2.crt"),
 			NodeKeyFile:  e2eCertPath("node2.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46603"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node2 := buildNodeHandle(t, node2Cfg, root)
@@ -145,7 +145,7 @@ func TestTunnelACLDenyByPeerName(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("center.crt"),
 			NodeKeyFile:  e2eCertPath("center.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46611"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	center := buildNodeHandle(t, centerCfg, root)
@@ -159,7 +159,7 @@ func TestTunnelACLDenyByPeerName(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("node1.crt"),
 			NodeKeyFile:  e2eCertPath("node1.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46612"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 		Resources: []config.ResourceConfig{
 			{Name: "echo", Type: "tcp", Target: echoAddr, DenyPeerNames: []string{"node2"}},
@@ -177,7 +177,7 @@ func TestTunnelACLDenyByPeerName(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("node2.crt"),
 			NodeKeyFile:  e2eCertPath("node2.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46613"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node2 := buildNodeHandle(t, node2Cfg, root)
@@ -269,7 +269,7 @@ func TestFtunP2PTunnel(t *testing.T) {
 			CAFiles:      []string{caCert},
 			NodeCertFile: centerCert,
 			NodeKeyFile:  centerKey,
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46621"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	center := buildNodeHandle(t, centerCfg, root)
@@ -283,7 +283,7 @@ func TestFtunP2PTunnel(t *testing.T) {
 			CAFiles:      []string{caCert},
 			NodeCertFile: node1Cert,
 			NodeKeyFile:  node1Key,
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46622"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 		Resources: []config.ResourceConfig{
 			{Name: "echo", Type: "tcp", Target: echoAddr},
@@ -303,7 +303,7 @@ func TestFtunP2PTunnel(t *testing.T) {
 			CAFiles:      []string{caCert},
 			NodeCertFile: node2Cert,
 			NodeKeyFile:  node2Key,
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/46623"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node2 := buildNodeHandle(t, node2Cfg, root)

@@ -257,7 +257,7 @@ func TestCenterPushesProxyConfigToNode(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("center.crt"),
 			NodeKeyFile:  e2eCertPath("center.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/47001"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 			ConfigDir:    configDir,
 		},
 	}
@@ -273,7 +273,7 @@ func TestCenterPushesProxyConfigToNode(t *testing.T) {
 			CAFiles:        []string{e2eCertPath("ca.crt")},
 			NodeCertFile:   e2eCertPath("node1.crt"),
 			NodeKeyFile:    e2eCertPath("node1.key"),
-			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/47002"},
+			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node1 := buildNodeHandle(t, node1Cfg, root)
@@ -354,7 +354,7 @@ func TestCenterPushSocks5ThenReload(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("center.crt"),
 			NodeKeyFile:  e2eCertPath("center.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/47011"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 			ConfigDir:    configDir,
 		},
 	}
@@ -369,7 +369,7 @@ func TestCenterPushSocks5ThenReload(t *testing.T) {
 			CAFiles:        []string{e2eCertPath("ca.crt")},
 			NodeCertFile:   e2eCertPath("node1.crt"),
 			NodeKeyFile:    e2eCertPath("node1.key"),
-			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/47012"},
+			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node1 := buildNodeHandle(t, node1Cfg, root)
@@ -449,7 +449,7 @@ func TestCenterPushHttpTunThenReload(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("center.crt"),
 			NodeKeyFile:  e2eCertPath("center.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/47031"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 			ConfigDir:    configDir,
 		},
 	}
@@ -464,7 +464,7 @@ func TestCenterPushHttpTunThenReload(t *testing.T) {
 			CAFiles:        []string{e2eCertPath("ca.crt")},
 			NodeCertFile:   e2eCertPath("node1.crt"),
 			NodeKeyFile:    e2eCertPath("node1.key"),
-			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/47032"},
+			ListenAddrs:    []string{"/ip4/127.0.0.1/tcp/0"},
 		},
 	}
 	node1 := buildNodeHandle(t, node1Cfg, root)
@@ -546,7 +546,7 @@ func TestConfigAdminAppliesOwnConfigDirChanges(t *testing.T) {
 			CAFiles:      []string{e2eCertPath("ca.crt")},
 			NodeCertFile: e2eCertPath("center.crt"),
 			NodeKeyFile:  e2eCertPath("center.key"),
-			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/47021"},
+			ListenAddrs:  []string{"/ip4/127.0.0.1/tcp/0"},
 			ConfigDir:    configDir,
 		},
 	}
