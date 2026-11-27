@@ -25,19 +25,6 @@ func newEnrolledRuntime(t *testing.T, ctx context.Context) (*nodeRuntime, *hostS
 	if _, err := pki.GenerateIntermediateCA(interCert, interKey, "issuer", []string{"ops"}, rootCert, rootKey, 365, 0); err != nil {
 		t.Fatal(err)
 	}
-	centerCert, centerKey := filepath.Join(dir, "center.crt"), filepath.Join(dir, "center.key")
-	if _, err := pki.IssueNodeCert(centerKey, centerCert, "center", []string{"ops"}, rootCert, rootKey, 30, nil); err != nil {
-		t.Fatal(err)
-	}
-	centerCfg := &config.Config{P2P: config.P2PConfig{CAFiles: []string{rootCert}, NodeCertFile: centerCert, NodeKeyFile: centerKey}}
-	centerKeyPriv, err := pki.Libp2pPrivateKeyFromFile(centerKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	centerSec, err := newHostSecurity(centerCfg, centerKeyPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -48,8 +35,8 @@ func newEnrolledRuntime(t *testing.T, ctx context.Context) (*nodeRuntime, *hostS
 		CAFiles: []string{rootCert}, StateFile: filepath.Join(dir, "enroll.json"),
 		CertValidity: 24 * time.Hour, PendingTTL: time.Hour, MaxPending: 10,
 		NamePattern: config.DefaultEnrollNamePattern, DefaultGroups: []string{"ops"},
-		ServerPeerName: "center", TLSCertificate: centerSec.certs.Certificate,
-		ClientConfig: func(string, []string) ([]byte, error) { return []byte("p2p: {}\n"), nil },
+		ServerPeerName: "center",
+		ClientConfig:   func(string, []string) ([]byte, error) { return []byte("p2p: {}\n"), nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -111,6 +98,9 @@ func TestRenewCertificateHotSwapsLocalCert(t *testing.T) {
 
 	oldSerial := sec.certs.Leaf().SerialNumber
 	oldPEM := string(sec.certs.CertPEM())
+	// Certificates store NotAfter at second resolution. Wait so the renewal,
+	// which uses the same validity, lands strictly later than the leaf just issued.
+	time.Sleep(1100 * time.Millisecond)
 	if err := runtime.renewCertificate(ctx); err != nil {
 		t.Fatalf("renew: %v", err)
 	}

@@ -22,6 +22,7 @@ func submitLocal(t *testing.T, s *Server, name, authKey string) *EnrollResponse 
 	}
 	req := enrollRequestFor(t, keyFile, name)
 	req.AuthKey = authKey
+	req.Nonce = 1
 	csr, peerName, peerID, err := s.parseEnrollCSR(req.CSRPEM)
 	if err != nil {
 		t.Fatal(err)
@@ -143,6 +144,7 @@ func TestAuthKeySaveFailureDoesNotEnrollNode(t *testing.T) {
 	}
 	req := enrollRequestFor(t, keyFile, "node1")
 	req.AuthKey = plain
+	req.Nonce = 1
 	csr, name, peerID, err := s.parseEnrollCSR(req.CSRPEM)
 	if err != nil {
 		t.Fatal(err)
@@ -182,6 +184,7 @@ func TestExternalPeerNameConflict(t *testing.T) {
 	}
 	req := enrollRequestFor(t, keyFile, "db")
 	req.AuthKey = plain
+	req.Nonce = 1
 	csr, name, peerID, err := s.parseEnrollCSR(req.CSRPEM)
 	if err != nil {
 		t.Fatal(err)

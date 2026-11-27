@@ -1,8 +1,9 @@
-// Package enroll implements node enrollment: a new node submits a CSR to the
-// enroll server over a CA-pinned TLS channel, an admin approves it (or a
-// pre-auth key does), and the server returns a signed certificate plus a
-// bootstrap config. Enrolled nodes renew over the same channel using their
-// current certificate as TLS client auth.
+// Package enroll implements node enrollment over HTTP. A new node submits a
+// CSR, an admin approves it (or a pre-auth key does), and the server returns
+// a certificate plus a bootstrap config. Every successful response and the
+// bundle itself are signed by the issuing CA; clients trust that signature
+// and the CA fingerprint in the join token, not the transport. Renewals prove
+// possession of the current private key with a signed request.
 package enroll
 
 import (
@@ -36,6 +37,9 @@ type EnrollRequest struct {
 	Hostname string `json:"hostname,omitempty"`
 	OS       string `json:"os,omitempty"`
 	AuthKey  string `json:"authkey,omitempty"`
+	// Nonce is chosen by the client and echoed in every signed enroll and poll
+	// response for this attempt, so a captured approval cannot be replayed.
+	Nonce int64 `json:"nonce"`
 }
 
 type EnrollResponse struct {
@@ -45,10 +49,19 @@ type EnrollResponse struct {
 	PollToken string  `json:"poll_token,omitempty"`
 	Message   string  `json:"message,omitempty"`
 	Bundle    *Bundle `json:"bundle,omitempty"`
+	// ServerPeerName is covered by the response signature so the client can
+	// confirm which member node issued it before waiting for approval.
+	ServerPeerName string `json:"server_peername,omitempty"`
 }
 
+// RenewRequest asks for a new certificate. The node signs it with its current
+// private key; there is no TLS client certificate.
 type RenewRequest struct {
-	CSRPEM string `json:"csr"`
+	CSRPEM         string `json:"csr"`
+	CertPEM        string `json:"cert"`
+	ServerPeerName string `json:"server_peername"`
+	Timestamp      int64  `json:"timestamp"`
+	Signature      string `json:"signature"`
 }
 
 type RenewResponse struct {
@@ -71,6 +84,8 @@ type Bundle struct {
 	ConfigYAML string `json:"config,omitempty"`
 	// ServerPeerName is the enroll server identity used for renewals.
 	ServerPeerName string `json:"server_peername,omitempty"`
+	// Signature is the issuing CA's signature over the bundle contents.
+	Signature string `json:"signature,omitempty"`
 }
 
 // CRLBlob carries a CRL with its issuer chain (issuer first) so receivers can

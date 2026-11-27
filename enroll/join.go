@@ -187,7 +187,7 @@ func install(dir, keyFile, peerID string, opts JoinOptions, b *Bundle) (*JoinRes
 	cfg.P2P.CAFiles = caFiles
 	cfg.P2P.NodeCertFile = certFile
 	cfg.P2P.NodeKeyFile = keyFile
-	cfg.Enroll = config.EnrollConfig{Server: opts.Token.Server, ServerPeerName: b.ServerPeerName}
+	cfg.Enroll = config.EnrollConfig{Server: opts.Token.Server, ServerPeerName: b.ServerPeerName, TLS: opts.Token.TLS}
 	data, err := yaml.Marshal(&cfg)
 	if err != nil {
 		return nil, fmt.Errorf("encode config: %w", err)

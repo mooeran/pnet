@@ -60,6 +60,7 @@ type PendingRequest struct {
 	RemoteAddr    string    `json:"remote_addr,omitempty"`
 	CSRPEM        string    `json:"csr"`
 	PollTokenHash string    `json:"poll_token_hash"`
+	Nonce         int64     `json:"nonce"`
 	Status        Status    `json:"status"`
 	Message       string    `json:"message,omitempty"`
 	Bundle        *Bundle   `json:"bundle,omitempty"`

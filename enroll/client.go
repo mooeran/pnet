@@ -3,8 +3,10 @@ package enroll
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,99 +19,78 @@ import (
 
 const maxResponseBody = 4 << 20
 
-// Client talks to an enroll server. Trust is pinned either to a CA
-// fingerprint (first contact) or to the node's ca_files (renewal); in both
-// cases the server certificate must carry the expected server peername.
+// Client talks to an enroll server over HTTP. Trust is the issuing CA's
+// signature on each response: a join token pins that CA by fingerprint, and
+// renewal pins it via the node's ca_files. useTLS dials HTTPS and does not
+// verify the outer certificate, for a TLS terminator in front of the server.
 type Client struct {
-	base string
-	http *http.Client
+	base           string
+	http           *http.Client
+	pin            string
+	roots          []*x509.Certificate
+	serverPeerName string
+	nonce          int64
 }
 
 // NewJoinClient trusts only the CA whose fingerprint is in tok.
+// Each client draws one nonce and requires every enroll and poll response to
+// echo it, so a captured approval cannot be installed by a later join.
 func NewJoinClient(tok Token) *Client {
-	verify := func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-		return verifyServerChain(rawCerts, tok.CAFingerprint, nil, tok.ServerPeerName)
-	}
-	return newClient(tok.Server, verify, nil)
+	c := newClient(tok.Server, tok.TLS, tok.CAFingerprint, nil, tok.ServerPeerName)
+	c.nonce = newEnrollNonce()
+	return c
 }
 
-// NewRenewClient trusts roots and authenticates with clientCert.
-func NewRenewClient(server, serverPeerName string, roots []*x509.Certificate, clientCert func() *tls.Certificate) *Client {
-	verify := func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-		return verifyServerChain(rawCerts, "", roots, serverPeerName)
-	}
-	return newClient(server, verify, func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		return clientCert(), nil
-	})
+// NewRenewClient trusts roots. The renewal request itself carries proof of
+// possession of the current private key.
+func NewRenewClient(server, serverPeerName string, roots []*x509.Certificate, useTLS bool) *Client {
+	return newClient(server, useTLS, "", roots, serverPeerName)
 }
 
-func newClient(server string, verify func([][]byte, [][]*x509.Certificate) error, getClientCert func(*tls.CertificateRequestInfo) (*tls.Certificate, error)) *Client {
-	tlsConf := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		// Hostname verification is replaced by the pinned chain + peername
-		// check in VerifyPeerCertificate.
-		InsecureSkipVerify:    true,
-		VerifyPeerCertificate: verify,
-		GetClientCertificate:  getClientCert,
+func newEnrollNonce() int64 {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		n := time.Now().UnixNano()
+		if n == 0 {
+			return 1
+		}
+		return n
+	}
+	n := int64(binary.BigEndian.Uint64(buf[:]) & (1<<63 - 1))
+	if n == 0 {
+		return 1
+	}
+	return n
+}
+
+func newClient(server string, useTLS bool, pin string, roots []*x509.Certificate, serverPeerName string) *Client {
+	scheme := "http"
+	var transport http.RoundTripper = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if useTLS {
+		scheme = "https"
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			// The outer certificate is not a trust anchor. Authenticity is the
+			// CA signature on the response body.
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true},
+		}
 	}
 	return &Client{
-		base: "https://" + server,
-		http: &http.Client{
-			Timeout: maxPollWait + 30*time.Second,
-			Transport: &http.Transport{
-				Proxy:               http.ProxyFromEnvironment,
-				TLSClientConfig:     tlsConf,
-				TLSHandshakeTimeout: 10 * time.Second,
-			},
-		},
+		base:           scheme + "://" + server,
+		http:           &http.Client{Timeout: maxPollWait + 30*time.Second, Transport: transport},
+		pin:            pin,
+		roots:          roots,
+		serverPeerName: serverPeerName,
 	}
-}
-
-func verifyServerChain(rawCerts [][]byte, pin string, roots []*x509.Certificate, serverPeerName string) error {
-	certs, err := pki.ParseCertificateDERs(rawCerts)
-	if err != nil {
-		return fmt.Errorf("parse server certificate: %w", err)
-	}
-	if len(certs) == 0 {
-		return fmt.Errorf("server sent no certificate")
-	}
-	pool := x509.NewCertPool()
-	if pin != "" {
-		found := false
-		for _, cert := range certs {
-			if CAFingerprint(cert) == pin {
-				pool.AddCert(cert)
-				found = true
-			}
-		}
-		if !found {
-			return fmt.Errorf("server chain does not contain the CA pinned by the join token")
-		}
-	} else {
-		for _, root := range roots {
-			pool.AddCert(root)
-		}
-	}
-	intermediates := x509.NewCertPool()
-	for _, cert := range certs[1:] {
-		intermediates.AddCert(cert)
-	}
-	if _, err := certs[0].Verify(x509.VerifyOptions{
-		Roots:         pool,
-		Intermediates: intermediates,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}); err != nil {
-		return fmt.Errorf("verify server certificate: %w", err)
-	}
-	if got := pki.ExtractIdentity(certs[0]).PeerName; got != serverPeerName {
-		return fmt.Errorf("server peername %q != expected %q", got, serverPeerName)
-	}
-	return nil
 }
 
 func (c *Client) Enroll(ctx context.Context, req EnrollRequest) (*EnrollResponse, error) {
+	req.Nonce = c.nonce
 	var resp EnrollResponse
-	if err := c.do(ctx, http.MethodPost, PathEnroll, "", req, &resp); err != nil {
+	if err := c.do(ctx, http.MethodPost, PathEnroll, "", req, purposeEnroll, c.nonce, &resp); err != nil {
+		return nil, err
+	}
+	if err := c.checkServerPeer(resp.ServerPeerName); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -118,19 +99,35 @@ func (c *Client) Enroll(ctx context.Context, req EnrollRequest) (*EnrollResponse
 func (c *Client) Poll(ctx context.Context, id, pollToken string, wait time.Duration) (*EnrollResponse, error) {
 	path := PathEnrollStatus + url.PathEscape(id) + "?wait=" + url.QueryEscape(wait.String())
 	var resp EnrollResponse
-	if err := c.do(ctx, http.MethodGet, path, pollToken, nil, &resp); err != nil {
+	if err := c.do(ctx, http.MethodGet, path, pollToken, nil, purposeEnroll, c.nonce, &resp); err != nil {
+		return nil, err
+	}
+	if err := c.checkServerPeer(resp.ServerPeerName); err != nil {
 		return nil, err
 	}
 	return &resp, nil
 }
 
-func (c *Client) Renew(ctx context.Context, csrPEM []byte) (*Bundle, error) {
+func (c *Client) checkServerPeer(got string) error {
+	if got != c.serverPeerName {
+		return fmt.Errorf("server peername %q != expected %q", got, c.serverPeerName)
+	}
+	return nil
+}
+
+func (c *Client) Renew(ctx context.Context, req RenewRequest) (*Bundle, error) {
 	var resp RenewResponse
-	if err := c.do(ctx, http.MethodPost, PathRenew, "", RenewRequest{CSRPEM: string(csrPEM)}, &resp); err != nil {
+	if err := c.do(ctx, http.MethodPost, PathRenew, "", req, purposeRenew, req.Timestamp, &resp); err != nil {
 		return nil, err
 	}
 	if resp.Bundle == nil {
 		return nil, fmt.Errorf("renew response has no bundle")
+	}
+	if resp.Bundle.ServerPeerName != c.serverPeerName {
+		return nil, fmt.Errorf("server peername %q != expected %q", resp.Bundle.ServerPeerName, c.serverPeerName)
+	}
+	if err := verifyBundleSignature(resp.Bundle, c.roots); err != nil {
+		return nil, err
 	}
 	return resp.Bundle, nil
 }
@@ -145,7 +142,7 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("enroll server: %s (HTTP %d)", e.Message, e.Status)
 }
 
-func (c *Client) do(ctx context.Context, method, path, bearer string, body, out any) error {
+func (c *Client) do(ctx context.Context, method, path, bearer string, body any, purpose string, nonce int64, out any) error {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -180,14 +177,26 @@ func (c *Client) do(ctx context.Context, method, path, bearer string, body, out 
 		}
 		return &HTTPError{Status: resp.StatusCode, Message: e.Error}
 	}
-	if err := json.Unmarshal(data, out); err != nil {
+	var env signedResponse
+	if err := json.Unmarshal(data, &env); err != nil {
+		return fmt.Errorf("decode enroll response: %w", err)
+	}
+	if err := verifyResponseSignature(env.SignerCertPEM, responsePayload(env.Purpose, env.Nonce, env.Body), env.Signature, c.pin, c.roots); err != nil {
+		return err
+	}
+	if env.Purpose != purpose || env.Nonce != nonce {
+		return fmt.Errorf("enroll response purpose/nonce mismatch")
+	}
+	if err := json.Unmarshal(env.Body, out); err != nil {
 		return fmt.Errorf("decode enroll response: %w", err)
 	}
 	return nil
 }
 
 // VerifyBundle checks that the bundle certificate is for publicKeyPeerID and
-// chains to the bundled CA files; when pin is set, one CA must match it.
+// chains to the pinned CA. When pin is set, only the certificate with that
+// fingerprint is a trust anchor; other PEMs in ca_files are intermediates.
+// The bundle signature must come from an issuing CA that chains to that anchor.
 // Returns the parsed CA certificates.
 func VerifyBundle(b *Bundle, peerID, pin string) ([]*x509.Certificate, error) {
 	certs, err := pki.ParseCertificates([]byte(b.CertPEM))
@@ -201,27 +210,33 @@ func VerifyBundle(b *Bundle, peerID, pin string) ([]*x509.Certificate, error) {
 	if got != peerID {
 		return nil, fmt.Errorf("bundle certificate is for key %s, not ours (%s)", got, peerID)
 	}
-	roots := x509.NewCertPool()
-	var caCerts []*x509.Certificate
-	pinned := pin == ""
+	var caCerts, anchors, extras []*x509.Certificate
 	for _, data := range b.CAFiles {
 		parsed, err := pki.ParseCertificates([]byte(data))
 		if err != nil {
 			return nil, fmt.Errorf("bundle ca file: %w", err)
 		}
 		for _, cert := range parsed {
-			roots.AddCert(cert)
 			caCerts = append(caCerts, cert)
-			if CAFingerprint(cert) == pin {
-				pinned = true
+			if pin == "" || CAFingerprint(cert) == pin {
+				anchors = append(anchors, cert)
+			} else {
+				extras = append(extras, cert)
 			}
 		}
 	}
-	if !pinned {
+	if len(anchors) == 0 {
 		return nil, fmt.Errorf("bundle CA files do not include the pinned CA")
+	}
+	roots := x509.NewCertPool()
+	for _, cert := range anchors {
+		roots.AddCert(cert)
 	}
 	intermediates := x509.NewCertPool()
 	for _, cert := range certs[1:] {
+		intermediates.AddCert(cert)
+	}
+	for _, cert := range extras {
 		intermediates.AddCert(cert)
 	}
 	if _, err := certs[0].Verify(x509.VerifyOptions{
@@ -230,6 +245,9 @@ func VerifyBundle(b *Bundle, peerID, pin string) ([]*x509.Certificate, error) {
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}); err != nil {
 		return nil, fmt.Errorf("verify bundle certificate: %w", err)
+	}
+	if err := verifyBundleSignature(b, anchors); err != nil {
+		return nil, err
 	}
 	return caCerts, nil
 }

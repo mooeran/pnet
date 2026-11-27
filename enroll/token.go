@@ -14,15 +14,17 @@ const tokenScheme = "pnetjoin"
 
 // Token is the join credential handed to a new node:
 //
-//	pnetjoin://<host:port>?ca=sha256:<hex>&peer=<server peername>[&key=<authkey>]
+//	pnetjoin://<host:port>?ca=sha256:<hex>&peer=<server peername>[&key=<authkey>][&tls=1]
 //
-// The CA fingerprint pins the trust anchor so the first contact needs no TOFU;
-// peer pins which member node is allowed to act as the enroll server.
+// The CA fingerprint pins the issuing CA. Responses are signed by that CA, so
+// the transport certificate is not consulted. tls=1 dials HTTPS without
+// verifying the outer certificate (a TLS terminator in front of the HTTP server).
 type Token struct {
 	Server         string
 	CAFingerprint  string
 	ServerPeerName string
 	AuthKey        string
+	TLS            bool
 }
 
 // CAFingerprint returns "sha256:<hex>" of the certificate DER.
@@ -48,6 +50,7 @@ func ParseToken(raw string) (Token, error) {
 		CAFingerprint:  strings.ToLower(q.Get("ca")),
 		ServerPeerName: q.Get("peer"),
 		AuthKey:        q.Get("key"),
+		TLS:            q.Get("tls") == "1",
 	}
 	if !strings.HasPrefix(tok.CAFingerprint, "sha256:") || len(tok.CAFingerprint) != len("sha256:")+64 {
 		return Token{}, fmt.Errorf("join token ca must be sha256:<64 hex>")
@@ -67,6 +70,9 @@ func (t Token) String() string {
 	q.Set("peer", t.ServerPeerName)
 	if t.AuthKey != "" {
 		q.Set("key", t.AuthKey)
+	}
+	if t.TLS {
+		q.Set("tls", "1")
 	}
 	return (&url.URL{Scheme: tokenScheme, Host: t.Server, RawQuery: q.Encode()}).String()
 }
