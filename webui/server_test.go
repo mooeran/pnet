@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -333,13 +334,37 @@ func loginCookie(t *testing.T, srv *Server, cred string) []*http.Cookie {
 func TestStaticAssetsAndSecurityHeaders(t *testing.T) {
 	srv, _, _, _ := newTestServer(t)
 
+	// HTML shell must never be cached and must reference content-hashed CSS/JS assets.
+	htmlRR := doReq(t, srv.Handler(), http.MethodGet, "/", nil, nil, nil)
+	if htmlRR.Code != http.StatusOK {
+		t.Fatalf("/ status=%d", htmlRR.Code)
+	}
+	if !strings.Contains(htmlRR.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("/ content-type=%q", htmlRR.Header().Get("Content-Type"))
+	}
+	if htmlRR.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("/ Cache-Control=%q, want no-store", htmlRR.Header().Get("Cache-Control"))
+	}
+	htmlBody := htmlRR.Body.String()
+	cssRe := regexp.MustCompile(`href="(/assets/style\.[0-9a-f]{12}\.css)"`)
+	jsRe := regexp.MustCompile(`src="(/assets/app\.[0-9a-f]{12}\.js)"`)
+	cssMatch := cssRe.FindStringSubmatch(htmlBody)
+	jsMatch := jsRe.FindStringSubmatch(htmlBody)
+	if len(cssMatch) != 2 || len(jsMatch) != 2 {
+		t.Fatalf("expected versioned asset URLs in index.html, css=%v js=%v", cssMatch, jsMatch)
+	}
+
 	for _, tc := range []struct {
 		path string
 		ct   string
+		cc   string
 	}{
-		{"/", "text/html"},
-		{"/style.css", "text/css"},
-		{"/app.js", "application/javascript"},
+		{"/", "text/html", "no-store"},
+		{"/index.html", "text/html", "no-store"},
+		{cssMatch[1], "text/css", "public, max-age=31536000, immutable"},
+		{jsMatch[1], "application/javascript", "public, max-age=31536000, immutable"},
+		{"/style.css", "text/css", "no-store"},
+		{"/app.js", "application/javascript", "no-store"},
 	} {
 		rr := doReq(t, srv.Handler(), http.MethodGet, tc.path, nil, nil, nil)
 		if rr.Code != http.StatusOK {
@@ -357,14 +382,25 @@ func TestStaticAssetsAndSecurityHeaders(t *testing.T) {
 		if !strings.Contains(rr.Header().Get("Content-Security-Policy"), "script-src 'self'") {
 			t.Fatalf("unexpected CSP: %q", rr.Header().Get("Content-Security-Policy"))
 		}
-		if rr.Header().Get("Cache-Control") != "no-cache" {
-			t.Fatalf("%s Cache-Control=%q, want no-cache", tc.path, rr.Header().Get("Cache-Control"))
+		if rr.Header().Get("Cache-Control") != tc.cc {
+			t.Fatalf("%s Cache-Control=%q, want %q", tc.path, rr.Header().Get("Cache-Control"), tc.cc)
 		}
 	}
 
-	rr := doReq(t, srv.Handler(), http.MethodGet, "/nonexistent.js", nil, nil, nil)
-	if rr.Code != http.StatusNotFound {
-		t.Fatalf("expected 404, got %d", rr.Code)
+	headRR := doReq(t, srv.Handler(), http.MethodHead, cssMatch[1], nil, nil, nil)
+	if headRR.Code != http.StatusOK || headRR.Body.Len() != 0 || headRR.Header().Get("Content-Length") == "" {
+		t.Fatalf("HEAD %s status=%d bodyLen=%d cl=%q", cssMatch[1], headRR.Code, headRR.Body.Len(), headRR.Header().Get("Content-Length"))
+	}
+
+	for _, missing := range []string{
+		"/nonexistent.js",
+		"/assets/style.000000000000.css",
+		"/assets/app.000000000000.js",
+	} {
+		rr := doReq(t, srv.Handler(), http.MethodGet, missing, nil, nil, nil)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("%s expected 404, got %d", missing, rr.Code)
+		}
 	}
 }
 
