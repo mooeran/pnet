@@ -137,7 +137,7 @@ web_ui:
 	if err := json.NewDecoder(respNodes.Body).Decode(&nodesResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(nodesResp.Nodes) != 2 || !nodesResp.Nodes[0].IsLocal || nodesResp.Nodes[1].PeerName != "web-01" || !nodesResp.Nodes[1].HasConfig {
+	if len(nodesResp.Nodes) != 2 || !nodesResp.Nodes[0].IsLocal || nodesResp.Nodes[0].Version == "" || nodesResp.Nodes[1].PeerName != "web-01" || !nodesResp.Nodes[1].HasConfig {
 		t.Fatalf("unexpected nodes response: %+v", nodesResp.Nodes)
 	}
 

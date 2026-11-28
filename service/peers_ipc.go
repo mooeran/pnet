@@ -152,6 +152,10 @@ func (s *peerStatusJSONSizer) addConnections(peers []peerConnSnapshot) {
 			s.add(len(`,"peername":`))
 			s.addString(peer.PeerName)
 		}
+		if peer.Version != "" {
+			s.add(len(`,"version":`))
+			s.addString(peer.Version)
+		}
 		if len(peer.Groups) > 0 {
 			s.add(len(`,"groups":`))
 			s.addStrings(peer.Groups)
@@ -224,6 +228,10 @@ func peerStatusResponseFitsLimit(snapshot peerStatusSnapshot, limit int) bool {
 	s.addString(snapshot.LocalPeerName)
 	s.add(len(`,"local_peerid":`))
 	s.addString(snapshot.LocalPeerID)
+	if snapshot.LocalVersion != "" {
+		s.add(len(`,"local_version":`))
+		s.addString(snapshot.LocalVersion)
+	}
 	if len(snapshot.LocalGroups) > 0 {
 		s.add(len(`,"local_groups":`))
 		s.addStrings(snapshot.LocalGroups)

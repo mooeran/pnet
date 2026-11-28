@@ -99,6 +99,7 @@
               <tr>
                 <th>节点名</th>
                 <th>状态</th>
+                <th>版本</th>
                 <th>分组</th>
                 <th>连接路径</th>
                 <th>证书到期</th>
@@ -240,10 +241,13 @@
           </div>
           <div class="editor-body">
             <div class="editor-gutter" id="editor-gutter">1</div>
-            <textarea class="yaml-textarea" id="yaml-textarea" spellcheck="false"></textarea>
+            <div class="editor-stage">
+              <pre class="yaml-highlight" id="yaml-highlight" aria-hidden="true"></pre>
+              <textarea class="yaml-textarea" id="yaml-textarea" spellcheck="false" wrap="off" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>
+            </div>
           </div>
           <div class="editor-footer">
-            <div class="validate-status idle" id="validate-status">就绪 · Ctrl/Cmd+S 保存</div>
+            <div class="validate-status idle" id="validate-status">就绪 · Ctrl/Cmd+S 保存 · Ctrl/Cmd+/ 注释</div>
             <span class="mono" style="color:var(--ink-3)" id="editor-metrics">0 行 · 0 B</span>
           </div>
         </div>

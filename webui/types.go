@@ -104,6 +104,7 @@ type NodeConn struct {
 type NodeItem struct {
 	PeerName    string     `json:"peername"`
 	PeerID      string     `json:"peerid"`
+	Version     string     `json:"version,omitempty"`
 	Status      string     `json:"status"` // online | offline | revoked
 	IsLocal     bool       `json:"is_local"`
 	Groups      []string   `json:"groups"`
