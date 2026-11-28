@@ -26,6 +26,7 @@ type Config struct {
 	Vpn            VpnConfig            `yaml:"vpn,omitempty"`
 	Enroll         EnrollConfig         `yaml:"enroll,omitempty"`
 	EnrollServer   EnrollServerConfig   `yaml:"enroll_server,omitempty"`
+	WebUI          WebUIConfig          `yaml:"web_ui,omitempty"`
 	Log            LogConfig            `yaml:"log,omitempty"`
 }
 
@@ -548,8 +549,39 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
-	seenFtun := make(map[string]int, len(c.Ftun))
-	for idx, entry := range c.Ftun {
+	if err := validateFtun(c.Ftun); err != nil {
+		return err
+	}
+	if err := c.Vpn.Validate(); err != nil {
+		return err
+	}
+	if err := c.HttpTun.Validate(); err != nil {
+		return err
+	}
+	if err := c.Enroll.Validate(); err != nil {
+		return err
+	}
+	if err := c.EnrollServer.Validate(); err != nil {
+		return err
+	}
+	if err := c.WebUI.Validate(); err != nil {
+		return err
+	}
+	for idx, user := range c.SshService.Users {
+		if strings.TrimSpace(user.Password) == "" {
+			continue
+		}
+		cost, err := bcrypt.Cost([]byte(user.Password))
+		if err != nil || cost < bcrypt.DefaultCost {
+			return fmt.Errorf("ssh_service.users[%d].password must be a valid bcrypt hash with cost >= %d", idx, bcrypt.DefaultCost)
+		}
+	}
+	return nil
+}
+
+func validateFtun(entries []FtunConfig) error {
+	seenFtun := make(map[string]int, len(entries))
+	for idx, entry := range entries {
 		listen := strings.TrimSpace(entry.Listen)
 		if listen == "" {
 			return fmt.Errorf("ftun entry %d: listen is required", idx+1)
@@ -577,27 +609,6 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate ftun listen address %q at entries %d and %d", listen, prev+1, idx+1)
 		}
 		seenFtun[listen] = idx
-	}
-	if err := c.Vpn.Validate(); err != nil {
-		return err
-	}
-	if err := c.HttpTun.Validate(); err != nil {
-		return err
-	}
-	if err := c.Enroll.Validate(); err != nil {
-		return err
-	}
-	if err := c.EnrollServer.Validate(); err != nil {
-		return err
-	}
-	for idx, user := range c.SshService.Users {
-		if strings.TrimSpace(user.Password) == "" {
-			continue
-		}
-		cost, err := bcrypt.Cost([]byte(user.Password))
-		if err != nil || cost < bcrypt.DefaultCost {
-			return fmt.Errorf("ssh_service.users[%d].password must be a valid bcrypt hash with cost >= %d", idx, bcrypt.DefaultCost)
-		}
 	}
 	return nil
 }

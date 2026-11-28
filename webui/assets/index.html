@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>pnet Control</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+
+<!-- ======================== LOGIN GATE ======================== -->
+<div id="login-gate" class="login-gate hidden">
+  <div class="login-card">
+    <div class="login-brand">
+      <span class="brand-mark">p</span>
+      <h1 class="login-title">pnet Control</h1>
+    </div>
+    <p class="login-sub" id="login-sub">请输入管理员凭据以访问控制面板</p>
+    <div id="login-error" class="login-error hidden"></div>
+    <form id="login-form">
+      <div class="field">
+        <label for="login-credential" id="login-label">密码或访问令牌</label>
+        <input class="input mono" id="login-credential" type="password" autocomplete="current-password" placeholder="输入密码或静态 Token" required />
+      </div>
+      <button type="submit" class="btn btn-primary login-submit" id="btn-login-submit">登录</button>
+    </form>
+    <div class="login-foot">
+      <span>Authenticated Session</span>
+      <button type="button" class="icon-btn" id="login-theme-toggle" title="切换浅色/深色">◐ 主题</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== APP SHELL ======================== -->
+<div id="app-shell" class="hidden">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-row">
+        <div class="brand">
+          <span class="brand-mark">p</span>
+          <span>pnet</span>
+          <span class="brand-sep">/</span>
+          <span class="brand-node" id="brand-peername">-</span>
+        </div>
+        <div class="topbar-right">
+          <span class="cap-pill" id="cap-config-admin">config-admin</span>
+          <span class="cap-pill" id="cap-enroll">enroll_server</span>
+          <span class="cap-pill" id="crl-pill">CRL #0</span>
+          <button type="button" class="icon-btn" id="btn-refresh-all" title="刷新数据">↻ 刷新</button>
+          <button type="button" class="icon-btn" id="theme-toggle" title="切换浅色/深色">◐ 主题</button>
+          <button type="button" class="icon-btn" id="btn-logout" title="退出登录">退出</button>
+        </div>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="nodes">节点 Nodes</button>
+        <button type="button" class="tab-btn" data-tab="enroll">
+          入网与密钥 Enroll
+          <span class="tab-badge zero" id="pending-badge">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="configs">配置编辑 Configs</button>
+        <button type="button" class="tab-btn" data-tab="settings">设置 Settings</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+
+    <!-- ======================== VIEW 1: NODES ======================== -->
+    <section id="view-nodes" class="view active">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">节点</h1>
+          <p class="page-sub">查看在线状态、证书有效期与配置同步；点击节点名看连接详情，或直接进入 YAML 编辑。</p>
+        </div>
+        <button type="button" class="btn btn-primary" id="btn-open-join">+ 接入新节点</button>
+      </div>
+
+      <div class="stats-grid" id="stats-grid"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="toolbar">
+            <input class="input input-search" id="node-search" placeholder="搜索节点名、PeerID、IP、主机名..." />
+            <select class="select" id="node-group-filter">
+              <option value="">全部分组</option>
+            </select>
+            <select class="select" id="node-status-filter">
+              <option value="">全部状态</option>
+              <option value="online">在线</option>
+              <option value="offline">离线</option>
+              <option value="revoked">已吊销</option>
+            </select>
+          </div>
+          <span class="mono" style="font-size:12px;color:var(--ink-3)" id="node-count-label"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>节点名</th>
+                <th>状态</th>
+                <th>分组</th>
+                <th>连接路径</th>
+                <th>证书到期</th>
+                <th>配置</th>
+                <th style="text-align:right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="nodes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================== VIEW 2: ENROLL ======================== -->
+    <section id="view-enroll" class="view">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">入网与密钥</h1>
+          <p class="page-sub">核对终端校验码批准入网、签发预授权密钥，或管理已吊销证书（CRL Gossip）。</p>
+        </div>
+        <div class="toolbar" id="enroll-head-actions">
+          <button type="button" class="btn" id="btn-open-join-2">获取 join 命令</button>
+          <button type="button" class="btn btn-primary" id="btn-open-authkey">+ 生成预授权密钥</button>
+        </div>
+      </div>
+
+      <div id="enroll-disabled-banner" class="notice-banner amber hidden">
+        当前节点未启用 <span class="mono">enroll_server</span>。如需在线入网审批、预授权密钥和 CRL 吊销管理，请在配置文件中启用 <span class="mono">enroll_server.enabled: true</span> 并重启 daemon。
+      </div>
+
+      <div id="enroll-content">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">待审批队列 <span class="tab-badge zero" id="pending-count-inline">0</span></h2>
+            <span style="font-size:12px;color:var(--ink-3)">批准后自动签发证书并从 _groups/&lt;group&gt;.yml 初始化配置</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>校验码</th>
+                  <th>申请节点名</th>
+                  <th>主机 / 系统</th>
+                  <th>来源地址</th>
+                  <th>等待</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="pending-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">预授权密钥 (Pre-Auth Keys)</h2>
+            <span style="font-size:12px;color:var(--ink-3)">服务端仅存哈希，明文只在创建时展示一次</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>分组</th>
+                  <th>类型</th>
+                  <th>使用次数</th>
+                  <th>过期时间</th>
+                  <th>备注</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="authkeys-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">已吊销证书 &amp; CRL <span class="tag" id="crl-num-tag">CRL #0</span></h2>
+            <span style="font-size:12px;color:var(--ink-3)">吊销后立即断开活跃连接，并经 member-sync 全网广播</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>节点名</th>
+                  <th>证书序列号</th>
+                  <th>吊销时间</th>
+                  <th>原有效期至</th>
+                </tr>
+              </thead>
+              <tbody id="revoked-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================== VIEW 3: CONFIGS (YAML ONLY) ======================== -->
+    <section id="view-configs" class="view">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">配置编辑 (YAML)</h1>
+          <p class="page-sub">直接编辑 <span class="mono">config_dir</span> 下的节点配置与分组模板；保存前自动校验并推送给目标节点。</p>
+        </div>
+        <div class="toolbar">
+          <button type="button" class="btn hidden" id="btn-apply-template">同步到组内节点</button>
+          <button type="button" class="btn" id="btn-validate-yaml">校验 YAML</button>
+          <button type="button" class="btn btn-primary" id="btn-save-yaml">保存并推送</button>
+        </div>
+      </div>
+
+      <div id="configs-notice-banner" class="notice-banner amber hidden"></div>
+
+      <div class="yaml-workspace">
+        <aside class="file-tree" id="file-tree"></aside>
+        <div class="editor-pane">
+          <div class="editor-header">
+            <div class="editor-path">
+              <span id="editor-filename">-</span>
+              <span class="tag" id="editor-state-tag">-</span>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="btn btn-sm btn-ghost hidden" id="btn-reset-yaml">放弃修改</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-copy-yaml">复制</button>
+              <button type="button" class="btn btn-sm btn-danger hidden" id="btn-delete-yaml">删除</button>
+            </div>
+          </div>
+          <div class="snippet-bar" id="snippet-bar">
+            <div class="snippet-list">
+              <span class="snippet-label">插入片段:</span>
+              <button type="button" class="snippet-pill" data-snippet="resource">+ resource</button>
+              <button type="button" class="snippet-pill" data-snippet="ftun">+ ftun</button>
+              <button type="button" class="snippet-pill" data-snippet="socks5">+ socks5</button>
+              <button type="button" class="snippet-pill" data-snippet="vpn-client">+ vpn client</button>
+              <button type="button" class="snippet-pill" data-snippet="sni">+ sni_proxy</button>
+            </div>
+            <span class="local-wins-hint">合并语义: local-wins（节点本地已启用项优先）</span>
+          </div>
+          <div class="editor-body">
+            <div class="editor-gutter" id="editor-gutter">1</div>
+            <textarea class="yaml-textarea" id="yaml-textarea" spellcheck="false"></textarea>
+          </div>
+          <div class="editor-footer">
+            <div class="validate-status idle" id="validate-status">就绪 · Ctrl/Cmd+S 保存</div>
+            <span class="mono" style="color:var(--ink-3)" id="editor-metrics">0 行 · 0 B</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================== VIEW 4: SETTINGS ======================== -->
+    <section id="view-settings" class="view">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">控制节点设置</h1>
+          <p class="page-sub">当前运行态参数只读展示；修改监听地址或入网参数需重启 daemon。</p>
+        </div>
+        <button type="button" class="btn" id="btn-view-center-yaml">在编辑器查看主配置 →</button>
+      </div>
+
+      <div class="settings-grid" id="settings-grid"></div>
+    </section>
+
+  </main>
+</div>
+
+<!-- ======================== SLIDE-OVER: NODE DETAIL ======================== -->
+<div class="backdrop drawer-mode" id="node-drawer-backdrop">
+  <div class="drawer">
+    <div class="dialog-head">
+      <h3 class="dialog-title" id="drawer-node-title">-</h3>
+      <button type="button" class="btn btn-sm btn-ghost" data-close="node-drawer-backdrop">✕</button>
+    </div>
+    <div class="dialog-body" id="drawer-node-body"></div>
+    <div class="dialog-foot" id="drawer-node-foot"></div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: JOIN COMMAND ======================== -->
+<div class="backdrop" id="join-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title">接入新节点</h3>
+      <button type="button" class="btn btn-sm btn-ghost" data-close="join-modal-backdrop">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="join-name-input">指定节点名（留空默认取目标主机名）</label>
+        <input class="input mono" id="join-name-input" placeholder="例如 web-04" />
+      </div>
+      <div class="field">
+        <label for="join-dir-input">目标配置目录 (--dir)</label>
+        <input class="input mono" id="join-dir-input" value="/etc/pnet" />
+      </div>
+      <div class="field">
+        <label>在目标机器上执行（需人工审批；或前往「入网与密钥」生成预授权密钥）</label>
+        <div class="code-box" id="join-cmd-preview"></div>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close="join-modal-backdrop">关闭</button>
+      <button type="button" class="btn btn-primary" id="btn-copy-join-cmd">复制命令</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: APPROVE PENDING ======================== -->
+<div class="backdrop" id="approve-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title" id="approve-modal-title">批准入网</h3>
+      <button type="button" class="btn btn-sm btn-ghost" data-close="approve-modal-backdrop">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div id="approve-conflict-box" class="notice-banner amber hidden" style="margin-bottom:14px"></div>
+      <div class="field">
+        <label>分配分组 (groups)</label>
+        <div class="group-chips" id="approve-group-chips"></div>
+      </div>
+      <div class="field">
+        <label for="approve-extra-groups">额外分组（逗号分隔，可选）</label>
+        <input class="input mono" id="approve-extra-groups" placeholder="例如 ops,db" />
+      </div>
+      <div id="approve-template-hint" style="font-size:12.5px;color:var(--ink-2);margin-bottom:10px"></div>
+      <label class="check-row hidden" id="approve-force-wrap">
+        <input type="checkbox" id="approve-force-check" />
+        <span>强制覆盖同名节点（<span class="mono">--force</span>，并吊销旧证书）</span>
+      </label>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close="approve-modal-backdrop">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-confirm-approve">确认批准并签发</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: CREATE AUTHKEY ======================== -->
+<div class="backdrop" id="authkey-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title">生成预授权密钥</h3>
+      <button type="button" class="btn btn-sm btn-ghost" data-close="authkey-modal-backdrop">✕</button>
+    </div>
+    <div class="dialog-body" id="authkey-form-body">
+      <div class="field">
+        <label>授予分组</label>
+        <div class="group-chips" id="authkey-group-chips"></div>
+      </div>
+      <div class="field">
+        <label for="authkey-extra-groups">额外分组（逗号分隔，可选）</label>
+        <input class="input mono" id="authkey-extra-groups" placeholder="例如 ci" />
+      </div>
+      <div class="field">
+        <label for="authkey-ttl">有效期 (TTL)</label>
+        <select class="select" id="authkey-ttl">
+          <option value="1h">1 小时 (1h)</option>
+          <option value="24h" selected>24 小时 (24h)</option>
+          <option value="168h">7 天 (168h)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="authkey-desc">备注 (description)</label>
+        <input class="input" id="authkey-desc" placeholder="例如 ci-runner 扩容" />
+      </div>
+      <label class="check-row">
+        <input type="checkbox" id="authkey-reusable" checked />
+        <span>允许多个节点复用 (reusable)</span>
+      </label>
+    </div>
+    <div class="dialog-body hidden" id="authkey-result-body">
+      <p style="margin:0 0 10px;font-size:13px;color:var(--amber)">明文密钥仅显示这一次，请立即复制保存。</p>
+      <div class="field">
+        <label>带密钥的 Join 命令</label>
+        <div class="code-box" id="authkey-result-cmd"></div>
+      </div>
+      <div class="field">
+        <label>原始密钥 (Key)</label>
+        <div class="code-box" id="authkey-result-key"></div>
+      </div>
+    </div>
+    <div class="dialog-foot" id="authkey-modal-foot">
+      <button type="button" class="btn" data-close="authkey-modal-backdrop">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-create-authkey">生成密钥</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: NEW FILE ======================== -->
+<div class="backdrop" id="newfile-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title" id="newfile-title">新建配置文件</h3>
+      <button type="button" class="btn btn-sm btn-ghost" data-close="newfile-modal-backdrop">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="newfile-name" id="newfile-label">名称（无需 .yml 后缀）</label>
+        <input class="input mono" id="newfile-name" placeholder="例如 web-04" />
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close="newfile-modal-backdrop">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-confirm-newfile">创建并编辑</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: REVOKE CONFIRM ======================== -->
+<div class="backdrop" id="revoke-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title">吊销节点证书</h3>
+      <button type="button" class="btn btn-sm btn-ghost" data-close="revoke-modal-backdrop">✕</button>
+    </div>
+    <div class="dialog-body">
+      <p style="margin:0;font-size:13.5px" id="revoke-modal-msg"></p>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close="revoke-modal-backdrop">取消</button>
+      <button type="button" class="btn btn-danger" id="btn-confirm-revoke">确认吊销并广播 CRL</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: APPLY GROUP TEMPLATE ======================== -->
+<div class="backdrop" id="apply-group-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title" id="apply-group-title">同步分组模板</h3>
+      <button type="button" class="btn btn-sm btn-ghost" data-close="apply-group-modal-backdrop">✕</button>
+    </div>
+    <div class="dialog-body">
+      <p style="margin:0 0 10px;font-size:13px;color:var(--ink-2)" id="apply-group-desc"></p>
+      <div class="code-box" id="apply-group-targets"></div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close="apply-group-modal-backdrop">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-confirm-apply-group">确认覆盖并推送</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: DELETE FILE CONFIRM ======================== -->
+<div class="backdrop" id="delete-file-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title">删除配置文件</h3>
+      <button type="button" class="btn btn-sm btn-ghost" data-close="delete-file-modal-backdrop">✕</button>
+    </div>
+    <div class="dialog-body">
+      <p style="margin:0;font-size:13.5px" id="delete-file-msg"></p>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close="delete-file-modal-backdrop">取消</button>
+      <button type="button" class="btn btn-danger" id="btn-confirm-delete-file">确认删除</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
