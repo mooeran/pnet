@@ -85,6 +85,18 @@ func (m *proxyManager) RefreshVPNExcludes() {
 	}
 }
 
+func (m *proxyManager) EnforceVPNAuthorizer() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	vpnSvc := m.vpn
+	m.mu.Unlock()
+	if vpnSvc != nil {
+		vpnSvc.enforceAuthorizer()
+	}
+}
+
 func (m *proxyManager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()

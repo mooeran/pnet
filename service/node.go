@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
+	relayv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	libp2pping "github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/quic-go/quic-go"
@@ -38,6 +41,8 @@ const (
 	// registryRecordTTL is the local freshness window for member-sync derived
 	// registry entries.
 	registryRecordTTL = 20 * time.Minute
+	aclFileName       = "_acl.yml"
+	maxACLFileBytes   = 1 << 20
 )
 
 var errPeerCertificateUnavailable = errors.New("peer certificate unavailable from connection security")
@@ -134,9 +139,12 @@ type nodeRuntime struct {
 	// mergedCfg holds the local config merged with any remote supplement.
 	// Starts as a copy of cfg; updated after config envelopes are applied.
 	mergedCfg *config.Config
-	// policy is a live-updated snapshot used by gater/verifier.
+	// applyMu serializes config applies, lastAppliedConfigHash updates, and initial ACL loading.
+	applyMu sync.Mutex
+	// policy and acl are live-updated snapshots used by gater/verifier and stream authorizers.
 	policyMu sync.RWMutex
 	policy   config.PolicyConfig
+	acl      *config.ACLConfig
 	// relayAddrs holds the circuit-relay multiaddrs obtained via active
 	// reservations. Included in member-sync registry announcements so other peers
 	// can reach us via relay.
@@ -197,6 +205,7 @@ func newNodeRuntime(cfg *config.Config, host libp2phost.Host, identity pki.Ident
 		verifiedPeers:  verifiedPeers,
 		mergedCfg:      cfg,
 		policy:         cfg.P2P.Policy,
+		acl:            cfg.P2P.ACL.Clone(),
 		relayRefreshCh: make(chan struct{}, 1),
 		bootRefreshCh:  make(chan bootRefreshReason, 4),
 		hostAlias:      newHostAliasResolver(),
@@ -205,10 +214,57 @@ func newNodeRuntime(cfg *config.Config, host libp2phost.Host, identity pki.Ident
 	// only triggers service reloads when the supplement actually changes
 	// something.
 	r.lastAppliedConfigHash = configHash(cfg)
+	// Best-effort eager load so gater callbacks wired before start() see _acl.yml;
+	// start() re-checks and returns any error to fail closed on corrupt/invalid _acl.yml.
+	_ = r.loadInitialACLFromConfigDir()
 	return r
 }
 
+func (r *nodeRuntime) loadInitialACLFromConfigDir() error {
+	if r == nil || r.cfg == nil || r.cfg.P2P.ACL != nil || strings.TrimSpace(r.cfg.P2P.ConfigDir) == "" {
+		return nil
+	}
+	if !r.identity.HasRole("config-admin") &&
+		!(r.cfg.P2P.ConfigSyncPeer != "" && strings.EqualFold(r.cfg.P2P.ConfigSyncPeer, r.identity.PeerName)) {
+		return nil
+	}
+	aclCfg, err := loadACLFile(r.cfg.P2P.ConfigDir)
+	if err != nil {
+		log.WithError(err).WithField("file", aclFileName).Warn("pnet load initial acl config failed")
+		return fmt.Errorf("load initial acl %s: %w", aclFileName, err)
+	}
+	if aclCfg == nil {
+		return nil
+	}
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	r.policyMu.Lock()
+	if r.acl == nil {
+		r.acl = aclCfg.Clone()
+		if r.mergedCfg != nil {
+			mergedCopy := *r.mergedCfg
+			mergedCopy.P2P.ACL = aclCfg.Clone()
+			r.mergedCfg = &mergedCopy
+		}
+	}
+	r.policyMu.Unlock()
+	return nil
+}
+
+func (r *nodeRuntime) currentMergedConfig() *config.Config {
+	if r == nil {
+		return nil
+	}
+	r.policyMu.RLock()
+	cfg := r.mergedCfg
+	r.policyMu.RUnlock()
+	return cfg
+}
+
 func (r *nodeRuntime) start(ctx context.Context) error {
+	if err := r.loadInitialACLFromConfigDir(); err != nil {
+		return err
+	}
 	if r.hostAlias != nil {
 		r.hostAlias.start(ctx)
 	}
@@ -220,6 +276,9 @@ func (r *nodeRuntime) start(ctx context.Context) error {
 	// by memberSyncManager.
 	r.registry.upsert(r.selfRecord())
 	r.host.SetStreamHandler(resolveProtocolID, r.handleResolveStream)
+	// Sweep any peer connection established during early host initialization
+	// before Notify/gater callbacks were wired.
+	r.enforcePolicy(ctx)
 
 	if len(r.cfg.P2P.BootAddrs) == 0 {
 		// Root node: no upstream, just serve requests.
@@ -410,15 +469,30 @@ func drainBootRefreshCh(ch <-chan bootRefreshReason) {
 // the config has changed, reloads all dependent services.  source is an
 // informational label used in log messages only.
 func (r *nodeRuntime) applyMergedConfig(ctx context.Context, merged *config.Config, source string) {
-	newHash := configHash(merged)
-	oldExternalAddrs := append([]string(nil), r.mergedCfg.P2P.ExternalAddrs...)
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
 
-	// Always refresh the in-memory policy snapshot – this is cheap and
-	// security-sensitive (blacklist/CRL changes must take effect immediately).
+	newHash := configHash(merged)
+	var oldExternalAddrs []string
+
+	// Always refresh the in-memory policy and ACL snapshots – this is cheap and
+	// security-sensitive (blacklist/CRL/ACL changes must take effect immediately).
 	r.policyMu.Lock()
+	if r.mergedCfg != nil {
+		oldExternalAddrs = append([]string(nil), r.mergedCfg.P2P.ExternalAddrs...)
+	}
+	oldPolicy := r.policy
+	oldACL := r.acl
 	r.mergedCfg = merged
 	r.policy = merged.P2P.Policy
+	r.acl = merged.P2P.ACL.Clone()
+	policyChanged := !reflect.DeepEqual(oldPolicy, r.policy)
+	aclChanged := !reflect.DeepEqual(oldACL, r.acl)
 	r.policyMu.Unlock()
+
+	if policyChanged || aclChanged {
+		r.enforcePolicy(ctx)
+	}
 
 	if newHash == r.lastAppliedConfigHash {
 		log.WithField("source", source).Debug("pnet remote config unchanged, skipping service reload")
@@ -458,22 +532,39 @@ func (r *nodeRuntime) applyMergedConfig(ctx context.Context, merged *config.Conf
 	}
 }
 
-// configHash returns the SHA-256 digest of cfg serialised as JSON.
-// Used for cheap change-detection before triggering service reloads.
+// configHash returns the SHA-256 digest of cfg's service/proxy/resource fields
+// serialised as JSON. Policy and ACL are excluded because they are hot-applied
+// in memory via enforcePolicy without restarting proxies or VPN interfaces.
 func configHash(cfg *config.Config) [32]byte {
-	b, _ := json.Marshal(cfg)
+	if cfg == nil {
+		return sha256.Sum256(nil)
+	}
+	copied := *cfg
+	copied.P2P.ACL = nil
+	copied.P2P.Policy = config.PolicyConfig{}
+	b, _ := json.Marshal(&copied)
 	return sha256.Sum256(b)
 }
 
 // buildConfigSupplement assembles the config supplement for peerName.
-// When ConfigDir is set, it loads <ConfigDir>/<peerName>.yml and returns only
-// config-sync payloads such as external_addrs, resources, ftun, httptun,
-// relay_peernames and proxy settings. Policy is intentionally excluded and
-// remains local-only.
-func (r *nodeRuntime) buildConfigSupplement(peerName string) *config.Config {
-	policyFree := &config.Config{}
+// When ConfigDir is set, it loads <ConfigDir>/_acl.yml (if present) and
+// <ConfigDir>/<peerName>.yml and returns config-sync payloads such as acl,
+// external_addrs, resources, ftun, httptun, relay_peernames and proxy settings.
+// Policy is intentionally excluded and remains local-only.
+// If _acl.yml exists but fails to read, parse, or validate, buildConfigSupplement
+// returns a non-nil error (fail-closed) rather than silently clearing ACLs.
+func (r *nodeRuntime) buildConfigSupplement(peerName string) (*config.Config, error) {
+	supplement := &config.Config{}
 	if r.cfg.P2P.ConfigDir == "" || peerName == "" {
-		return policyFree
+		return supplement, nil
+	}
+	aclCfg, err := loadACLFile(r.cfg.P2P.ConfigDir)
+	if err != nil {
+		log.WithError(err).WithField("file", aclFileName).Warn("pnet load central acl config failed")
+		return nil, fmt.Errorf("load central acl %s: %w", aclFileName, err)
+	}
+	if aclCfg != nil {
+		supplement.P2P.ACL = aclCfg.Clone()
 	}
 	cfgPath := filepath.Join(r.cfg.P2P.ConfigDir, peerName+".yml")
 	peerCfg, err := config.Load(cfgPath)
@@ -481,22 +572,92 @@ func (r *nodeRuntime) buildConfigSupplement(peerName string) *config.Config {
 		if !errors.Is(err, os.ErrNotExist) {
 			log.WithError(err).WithField("peername", peerName).Warn("pnet load peername config failed")
 		}
-		return policyFree
+		return supplement, nil
 	}
-	return &config.Config{
-		P2P: config.P2PConfig{
-			ExternalAddrs:  append([]string(nil), peerCfg.P2P.ExternalAddrs...),
-			RelayPeerNames: append([]string(nil), peerCfg.P2P.RelayPeerNames...),
-		},
-		Resources: append([]config.ResourceConfig(nil), peerCfg.Resources...),
-		Ftun:      append([]config.FtunConfig(nil), peerCfg.Ftun...),
-		HttpTun:   peerCfg.HttpTun,
-		Socks5:    peerCfg.Socks5,
-		Http:      peerCfg.Http,
-		Reverse:   peerCfg.Reverse,
-		Sni:       peerCfg.Sni,
-		Vpn:       peerCfg.Vpn,
+	supplement.P2P.ExternalAddrs = append([]string(nil), peerCfg.P2P.ExternalAddrs...)
+	supplement.P2P.RelayPeerNames = append([]string(nil), peerCfg.P2P.RelayPeerNames...)
+	if supplement.P2P.ACL == nil && peerCfg.P2P.ACL != nil {
+		if err := peerCfg.P2P.ACL.Validate(); err != nil {
+			log.WithError(err).WithField("peername", peerName).Warn("pnet invalid fallback peer acl config")
+			return nil, fmt.Errorf("invalid acl in %s.yml: %w", peerName, err)
+		}
+		supplement.P2P.ACL = peerCfg.P2P.ACL.Clone()
 	}
+	supplement.Resources = append([]config.ResourceConfig(nil), peerCfg.Resources...)
+	supplement.Ftun = append([]config.FtunConfig(nil), peerCfg.Ftun...)
+	supplement.HttpTun = peerCfg.HttpTun
+	supplement.Socks5 = peerCfg.Socks5
+	supplement.Http = peerCfg.Http
+	supplement.Reverse = peerCfg.Reverse
+	supplement.Sni = peerCfg.Sni
+	supplement.Vpn = peerCfg.Vpn
+	return supplement, nil
+}
+
+func loadACLFile(configDir string) (*config.ACLConfig, error) {
+	if strings.TrimSpace(configDir) == "" {
+		return nil, nil
+	}
+	baseAbs, err := filepath.Abs(configDir)
+	if err != nil {
+		return nil, err
+	}
+	dirInfo, err := os.Lstat(baseAbs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("config_dir must not be a symlink")
+	}
+	if !dirInfo.IsDir() {
+		return nil, fmt.Errorf("config_dir is not a directory")
+	}
+	root, err := os.OpenRoot(baseAbs)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(aclFileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s must not be a symlink", aclFileName)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", aclFileName)
+	}
+	f, err := root.Open(aclFileName)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxACLFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxACLFileBytes {
+		return nil, fmt.Errorf("%s exceeds maximum size of %d bytes", aclFileName, maxACLFileBytes)
+	}
+	return config.ParseACLFile(data)
+}
+
+// currentACL returns the live ACL snapshot (thread-safe; nil means same-group fallback).
+func (r *nodeRuntime) currentACL() *config.ACLConfig {
+	if r == nil {
+		return nil
+	}
+	r.policyMu.RLock()
+	acl := r.acl
+	r.policyMu.RUnlock()
+	return acl
 }
 
 // currentPolicy returns a snapshot of the live policy (thread-safe).
@@ -528,23 +689,37 @@ func (r *nodeRuntime) isPeerDenied(identity pki.Identity) bool {
 	return false
 }
 
-// enforcePolicy disconnects any connected peers that are now denied by the
-// current (possibly just-refreshed) policy.  Safe to call from a goroutine.
+// enforcePolicy disconnects any connected peers and resets active tunnel/VPN
+// streams that are now denied by the current (possibly just-refreshed) policy
+// or receiver-side ACL. Safe to call from a goroutine.
 func (r *nodeRuntime) enforcePolicy(ctx context.Context) {
-	if r.host == nil {
-		return
+	if r.host != nil && r.verifiedPeers != nil {
+		for _, conn := range r.host.Network().Conns() {
+			remotePeer := conn.RemotePeer()
+			identity, ok := r.verifiedPeers.VerifiedIdentity(remotePeer)
+			if !ok {
+				continue
+			}
+			if err := r.authorizePeerBase(identity); err != nil {
+				log.WithError(err).WithFields(log.Fields{"peername": identity.PeerName, "peerid": remotePeer}).
+					Warn("pnet disconnecting peer due to policy")
+				_ = conn.Close()
+				continue
+			}
+			if conn.Stat().Direction == network.DirInbound {
+				if err := r.authorizeInboundConnection(identity); err != nil {
+					log.WithError(err).WithFields(log.Fields{"peername": identity.PeerName, "peerid": remotePeer}).
+						Warn("pnet disconnecting inbound peer due to acl")
+					_ = conn.Close()
+				}
+			}
+		}
 	}
-	for _, conn := range r.host.Network().Conns() {
-		remotePeer := conn.RemotePeer()
-		identity, ok := r.verifiedPeers.VerifiedIdentity(remotePeer)
-		if !ok {
-			continue
-		}
-		if r.isPeerDenied(identity) {
-			log.WithFields(log.Fields{"peername": identity.PeerName, "peerid": remotePeer}).
-				Warn("pnet disconnecting peer due to policy")
-			_ = conn.Close()
-		}
+	if r.tunnelSvc != nil {
+		r.tunnelSvc.EnforceAuthorizer()
+	}
+	if r.proxyMgr != nil {
+		r.proxyMgr.EnforceVPNAuthorizer()
 	}
 }
 
@@ -740,7 +915,7 @@ func (r *nodeRuntime) verifyConnectedPeerIdentity(conn network.Conn, remotePeer 
 	if conn != nil {
 		verifyResult, err := r.verifyPeerIdentityFromConn(conn, remotePeer)
 		if err == nil {
-			if err := r.authorizePeerIdentity(verifyResult.Identity); err != nil {
+			if err := r.authorizeConnIdentity(conn, verifyResult.Identity); err != nil {
 				return nil, "", err
 			}
 			return verifyResult, "transport-cert", nil
@@ -751,7 +926,7 @@ func (r *nodeRuntime) verifyConnectedPeerIdentity(conn network.Conn, remotePeer 
 	}
 	if r.verifiedPeers != nil {
 		if identity, ok := r.verifiedPeers.VerifiedIdentity(remotePeer); ok {
-			if err := r.authorizePeerIdentity(identity); err != nil {
+			if err := r.authorizeConnIdentity(conn, identity); err != nil {
 				return nil, "", err
 			}
 			return &pki.VerifyResult{
@@ -767,7 +942,21 @@ func (r *nodeRuntime) verifyConnectedPeerIdentity(conn network.Conn, remotePeer 
 	return nil, "", fmt.Errorf("connect-cert mode requires a verified identity from transport security")
 }
 
-func (r *nodeRuntime) authorizePeerIdentity(identity pki.Identity) error {
+func aclPeerFromIdentity(identity pki.Identity) config.ACLPeer {
+	return config.ACLPeer{
+		PeerName: identity.PeerName,
+		Groups:   identity.Groups,
+	}
+}
+
+func (r *nodeRuntime) authorizeConnIdentity(conn network.Conn, identity pki.Identity) error {
+	if conn != nil && conn.Stat().Direction == network.DirOutbound {
+		return r.authorizePeerBase(identity)
+	}
+	return r.authorizeInboundConnection(identity)
+}
+
+func (r *nodeRuntime) authorizePeerBase(identity pki.Identity) error {
 	if r.isPeerDenied(identity) {
 		return fmt.Errorf("peer %s is denied by policy", identity.PeerName)
 	}
@@ -775,10 +964,127 @@ func (r *nodeRuntime) authorizePeerIdentity(identity pki.Identity) error {
 	if r.revocations.IsSerialRevoked(identity.Serial) {
 		return fmt.Errorf("peer %s certificate %s is revoked", identity.PeerName, identity.Serial)
 	}
-	if !hasSharedGroup(r.identity.Groups, identity.Groups) {
-		return fmt.Errorf("peer %s does not share a group with local peer %s", identity.PeerName, r.identity.PeerName)
+	return nil
+}
+
+func (r *nodeRuntime) authorizeInboundConnection(identity pki.Identity) error {
+	if err := r.authorizePeerBase(identity); err != nil {
+		return err
+	}
+	acl := r.currentACL()
+	if !acl.AllowInboundConn(aclPeerFromIdentity(identity), aclPeerFromIdentity(r.identity)) {
+		if acl == nil {
+			return fmt.Errorf("peer %s does not share a group with local peer %s", identity.PeerName, r.identity.PeerName)
+		}
+		return fmt.Errorf("peer %s is not allowed to connect to local peer %s by acl", identity.PeerName, r.identity.PeerName)
 	}
 	return nil
+}
+
+func (r *nodeRuntime) authorizeInboundCapability(identity pki.Identity, cap string) error {
+	if err := r.authorizePeerBase(identity); err != nil {
+		return err
+	}
+	acl := r.currentACL()
+	if !acl.AllowCapability(aclPeerFromIdentity(identity), aclPeerFromIdentity(r.identity), cap) {
+		if acl == nil {
+			return fmt.Errorf("peer %s does not share a group with local peer %s", identity.PeerName, r.identity.PeerName)
+		}
+		return fmt.Errorf("peer %s is not allowed capability %q on local peer %s by acl", identity.PeerName, cap, r.identity.PeerName)
+	}
+	return nil
+}
+
+func (r *nodeRuntime) authorizeInboundResource(identity pki.Identity, resourceName string) error {
+	return r.authorizeInboundCapability(identity, resourceName)
+}
+
+func (r *nodeRuntime) authorizeInboundVPN(identity pki.Identity) error {
+	return r.authorizeInboundCapability(identity, config.ACLCapVPN)
+}
+
+func (r *nodeRuntime) allowUpgradedInboundConn(conn network.Conn) bool {
+	if r == nil || conn == nil {
+		return true
+	}
+	if _, _, err := r.verifyConnectedPeerIdentity(conn, conn.RemotePeer()); err != nil {
+		r.peerLogEntry(conn.RemotePeer()).WithError(err).Warn("pnet gater: rejecting inbound peer connection")
+		return false
+	}
+	return true
+}
+
+func (r *nodeRuntime) isBootstrapControlPeer(remotePeer libp2ppeer.ID, identity pki.Identity) bool {
+	if r == nil || r.cfg == nil {
+		return false
+	}
+	if syncPeer := strings.TrimSpace(r.cfg.P2P.ConfigSyncPeer); syncPeer != "" && strings.EqualFold(syncPeer, identity.PeerName) {
+		return true
+	}
+	if remotePeer != "" && len(r.cfg.P2P.BootAddrs) > 0 {
+		if bootInfos, err := parseBootAddrs(r.cfg.P2P.BootAddrs); err == nil {
+			for _, info := range bootInfos {
+				if info.ID == remotePeer {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// authorizeControlStream enforces receiver-side ACLCapControl on control-plane
+// streams (member-sync, resolve, CRL fetch). For client-initiated outbound
+// connections to configured boot_addrs / config_sync_peer, reverse control
+// streams are permitted so fresh nodes can bootstrap _acl.yml before having it.
+func (r *nodeRuntime) authorizeControlStream(stream network.Stream) error {
+	if r == nil || stream == nil {
+		return fmt.Errorf("control stream runtime not initialized")
+	}
+	conn := stream.Conn()
+	if conn == nil {
+		return fmt.Errorf("control stream connection unavailable")
+	}
+	remotePeer := conn.RemotePeer()
+	verifyResult, _, err := r.verifyConnectedPeerIdentity(conn, remotePeer)
+	if err != nil {
+		return err
+	}
+	identity := verifyResult.Identity
+	if err := r.authorizeInboundCapability(identity, config.ACLCapControl); err == nil {
+		return nil
+	} else if conn.Stat().Direction == network.DirOutbound && r.isBootstrapControlPeer(remotePeer, identity) {
+		return nil
+	} else {
+		return err
+	}
+}
+
+type runtimeRelayACLFilter struct {
+	runtime *nodeRuntime
+}
+
+func (r *nodeRuntime) relayACLFilter() relayv2.ACLFilter {
+	return runtimeRelayACLFilter{runtime: r}
+}
+
+func (f runtimeRelayACLFilter) AllowReserve(p libp2ppeer.ID, _ ma.Multiaddr) bool {
+	return f.allowControlPeer(p)
+}
+
+func (f runtimeRelayACLFilter) AllowConnect(src libp2ppeer.ID, _ ma.Multiaddr, dest libp2ppeer.ID) bool {
+	return f.allowControlPeer(src) && f.allowControlPeer(dest)
+}
+
+func (f runtimeRelayACLFilter) allowControlPeer(p libp2ppeer.ID) bool {
+	if f.runtime == nil || f.runtime.verifiedPeers == nil {
+		return false
+	}
+	identity, ok := f.runtime.verifiedPeers.VerifiedIdentity(p)
+	if !ok {
+		return false
+	}
+	return f.runtime.authorizeInboundCapability(identity, config.ACLCapControl) == nil
 }
 
 func hasSharedGroup(localGroups, remoteGroups []string) bool {
@@ -919,6 +1225,11 @@ func peerCertificatesFromConn(conn network.Conn) ([]*x509.Certificate, error) {
 
 func (r *nodeRuntime) handleResolveStream(stream network.Stream) {
 	defer stream.Close()
+	if err := r.authorizeControlStream(stream); err != nil {
+		log.WithError(err).Debug("pnet resolve: rejecting unauthorized peer")
+		writeJSON(stream, resolveResponse{Found: false, Error: "unauthorized"})
+		return
+	}
 	var request resolveRequest
 	if err := json.NewDecoder(stream).Decode(&request); err != nil {
 		writeJSON(stream, resolveResponse{Found: false, Error: fmt.Sprintf("decode request: %v", err)})

@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -113,6 +114,7 @@ func Run(ctx *cli.Context) error {
 	runtime := newNodeRuntime(cfg, host, verifyResult.Identity, verifiedPeers)
 	runtime.localCerts = sec.certs
 	runtime.revocations = sec.revocations
+	sec.setInboundChecker(runtime.allowUpgradedInboundConn)
 	// Attach proxyMgr before runtime.start() so an early member-sync config apply
 	// can immediately reload services instead of being dropped while proxyMgr is nil.
 	proxyMgr := newProxyManager(ctx.Context, runtime, keyFile)
@@ -130,6 +132,7 @@ func Run(ctx *cli.Context) error {
 	tunnelSvc := tunnel.New(host, cfg.Resources, func(id libp2ppeer.ID) (pki.Identity, bool) {
 		return verifiedPeers.VerifiedIdentity(id)
 	})
+	tunnelSvc.SetAuthorizer(runtime.authorizeInboundResource)
 	if VSMgr != nil {
 		tunnelSvc.SetVirtDial(VSMgr.Dial)
 	}
@@ -184,14 +187,14 @@ func Run(ctx *cli.Context) error {
 		go runtime.certRenewLoop(ctx.Context)
 	}
 
-	// Start relay service if enabled.
-	if _, err := relaysvc.Start(host, cfg.P2P.RelayService); err != nil {
+	// Start relay service if enabled, enforcing receiver-side control ACL.
+	if _, err := relaysvc.StartWithACL(host, cfg.P2P.RelayService, runtime.relayACLFilter()); err != nil {
 		return fmt.Errorf("relay service: %w", err)
 	}
 
-	// Use runtime.mergedCfg instead of the original cfg so any remote config that
+	// Use runtime.currentMergedConfig() instead of the original cfg so any remote config that
 	// arrived during runtime.start() is applied on the first service bring-up.
-	if err := proxyMgr.Update(runtime.mergedCfg); err != nil {
+	if err := proxyMgr.Update(runtime.currentMergedConfig()); err != nil {
 		return err
 	}
 
@@ -246,10 +249,19 @@ func RunPing(ctx *cli.Context) error {
 }
 
 // hostSecurity is the mutable security state shared by the transports and the
-// runtime: the renewable local certificate and runtime-learned CRLs.
+// runtime: the renewable local certificate, runtime-learned CRLs, and the
+// synchronous inbound connection gater.
 type hostSecurity struct {
-	certs       *certholder.Holder
-	revocations *pki.CRLSet
+	certs        *certholder.Holder
+	revocations  *pki.CRLSet
+	inboundGater *quicIdentityGater
+}
+
+func (s *hostSecurity) setInboundChecker(fn func(libp2pnetwork.Conn) bool) {
+	if s == nil || s.inboundGater == nil {
+		return
+	}
+	s.inboundGater.SetInboundChecker(fn)
 }
 
 func newHostSecurity(cfg *config.Config, privKey libp2pcrypto.PrivKey) (*hostSecurity, error) {
@@ -348,7 +360,10 @@ func hostOptions(cfg *config.Config, privKey libp2pcrypto.PrivKey, clientOnly bo
 	if err != nil {
 		return nil, nil, err
 	}
-	quicGater := quicIdentityGater{identity: quicIdentity}
+	quicGater := &quicIdentityGater{identity: quicIdentity}
+	if sec != nil {
+		sec.inboundGater = quicGater
+	}
 
 	// When obfs is enabled, wrap biztls with the obfuscation layer so that
 	// TCP/WS connections are encrypted+padded BEFORE the TLS
@@ -552,30 +567,50 @@ type multiVerifiedIdentityProvider struct {
 }
 
 type quicIdentityGater struct {
-	identity *bizidentity.Identity
+	identity     *bizidentity.Identity
+	mu           sync.RWMutex
+	inboundCheck func(libp2pnetwork.Conn) bool
 }
 
-func (g quicIdentityGater) QUICPeerIdentityValue() any {
+func (g *quicIdentityGater) SetInboundChecker(fn func(libp2pnetwork.Conn) bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.inboundCheck = fn
+	g.mu.Unlock()
+}
+
+func (g *quicIdentityGater) QUICPeerIdentityValue() any {
 	return g.identity
 }
 
-func (quicIdentityGater) InterceptPeerDial(libp2ppeer.ID) bool {
+func (*quicIdentityGater) InterceptPeerDial(libp2ppeer.ID) bool {
 	return true
 }
 
-func (quicIdentityGater) InterceptAddrDial(libp2ppeer.ID, ma.Multiaddr) bool {
+func (*quicIdentityGater) InterceptAddrDial(libp2ppeer.ID, ma.Multiaddr) bool {
 	return true
 }
 
-func (quicIdentityGater) InterceptAccept(libp2pnetwork.ConnMultiaddrs) bool {
+func (*quicIdentityGater) InterceptAccept(libp2pnetwork.ConnMultiaddrs) bool {
 	return true
 }
 
-func (quicIdentityGater) InterceptSecured(libp2pnetwork.Direction, libp2ppeer.ID, libp2pnetwork.ConnMultiaddrs) bool {
+func (*quicIdentityGater) InterceptSecured(libp2pnetwork.Direction, libp2ppeer.ID, libp2pnetwork.ConnMultiaddrs) bool {
 	return true
 }
 
-func (quicIdentityGater) InterceptUpgraded(libp2pnetwork.Conn) (bool, libp2pcontrol.DisconnectReason) {
+func (g *quicIdentityGater) InterceptUpgraded(conn libp2pnetwork.Conn) (bool, libp2pcontrol.DisconnectReason) {
+	if g == nil || conn == nil || conn.Stat().Direction != libp2pnetwork.DirInbound {
+		return true, 0
+	}
+	g.mu.RLock()
+	check := g.inboundCheck
+	g.mu.RUnlock()
+	if check != nil && !check(conn) {
+		return false, 0
+	}
 	return true, 0
 }
 

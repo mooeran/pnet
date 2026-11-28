@@ -159,6 +159,7 @@ type ConfigListItem struct {
 type ConfigListResponse struct {
 	HasConfigDir   bool             `json:"has_config_dir"`
 	HasConfigAdmin bool             `json:"has_config_admin"`
+	HasACL         bool             `json:"has_acl"`
 	Nodes          []ConfigListItem `json:"nodes"`
 	Groups         []ConfigListItem `json:"groups"`
 	HasControl     bool             `json:"has_control"`

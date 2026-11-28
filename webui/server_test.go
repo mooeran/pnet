@@ -30,6 +30,7 @@ type mockBackend struct {
 	revoked       []enroll.RevokedEntry
 	crlNum        int64
 	pushedNodes   []string
+	aclChanged    int
 	pingRTT       time.Duration
 	pingErr       error
 }
@@ -100,6 +101,12 @@ ssh_service:
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			b.pushedNodes = append(b.pushedNodes, peerName)
+			return nil
+		},
+		OnACLChanged: func(_ context.Context) error {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.aclChanged++
 			return nil
 		},
 	}
@@ -1020,5 +1027,155 @@ func TestConfigsWithoutConfigDirAndWithoutConfigAdmin(t *testing.T) {
 		if rr.Code != http.StatusForbidden {
 			t.Fatalf("bad origin %q status=%d, want 403", badOrigin, rr.Code)
 		}
+	}
+}
+
+func TestConfigsACLCRUDValidateSymlinkAndHook(t *testing.T) {
+	srv, backend, _, token := newTestServer(t)
+	cookies := loginCookie(t, srv, token)
+	mutHeaders := map[string]string{csrfHeaderName: csrfHeaderValue}
+
+	// Initially has_acl is false and GET returns 404.
+	rr := doReq(t, srv.Handler(), http.MethodGet, "/api/v1/configs", nil, nil, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list configs status=%d", rr.Code)
+	}
+	var listResp ConfigListResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if listResp.HasACL {
+		t.Fatal("expected has_acl=false initially")
+	}
+
+	rr = doReq(t, srv.Handler(), http.MethodGet, "/api/v1/configs/acl/_acl.yml", nil, nil, cookies)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("GET missing _acl.yml status=%d, want 404", rr.Code)
+	}
+
+	// Bad name under acl scope rejected with 400.
+	rr = doReq(t, srv.Handler(), http.MethodGet, "/api/v1/configs/acl/other.yml", nil, nil, cookies)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("GET bad acl name status=%d, want 400", rr.Code)
+	}
+
+	// Validate endpoint with scope="acl"
+	validACL := "default_policy: same-group\ngroups:\n  temp:\n    - corp.temp.srv\nacls:\n  - action: accept\n    src: ['group:temp']\n    dst: ['peer:center:control']\n"
+	rr = doReq(t, srv.Handler(), http.MethodPost, "/api/v1/configs/validate",
+		map[string]string{"scope": "acl", "content": validACL}, mutHeaders, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("validate valid acl status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var valResp ConfigValidateResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &valResp); err != nil {
+		t.Fatal(err)
+	}
+	if !valResp.Valid {
+		t.Fatalf("expected valid acl, got error=%q", valResp.Error)
+	}
+
+	// Validate invalid ACL (unknown field / bad dst)
+	rr = doReq(t, srv.Handler(), http.MethodPost, "/api/v1/configs/validate",
+		map[string]string{"scope": "acl", "content": "default_policy: invalid\n"}, mutHeaders, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("validate invalid acl status=%d", rr.Code)
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &valResp); err != nil {
+		t.Fatal(err)
+	}
+	if valResp.Valid {
+		t.Fatal("expected invalid acl to fail validation")
+	}
+
+	// PUT invalid ACL returns 400
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/configs/acl/_acl.yml",
+		map[string]string{"content": "acls:\n  - action: accept\n    src: ['bad']\n    dst: ['*']\n"}, mutHeaders, cookies)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("PUT invalid acl status=%d, want 400", rr.Code)
+	}
+
+	// PUT valid ACL writes file, triggers OnACLChanged, and shows has_acl=true
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/configs/acl/_acl.yml",
+		map[string]string{"content": validACL}, mutHeaders, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT valid acl status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var writeResp ConfigWriteResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &writeResp); err != nil {
+		t.Fatal(err)
+	}
+	if !writeResp.Saved || !writeResp.Pushed {
+		t.Fatalf("expected saved=true pushed=true, got %+v", writeResp)
+	}
+	backend.mu.Lock()
+	aclCalls := backend.aclChanged
+	backend.mu.Unlock()
+	if aclCalls != 1 {
+		t.Fatalf("expected OnACLChanged called 1 time, got %d", aclCalls)
+	}
+
+	// List shows has_acl=true and does NOT list _acl in nodes
+	rr = doReq(t, srv.Handler(), http.MethodGet, "/api/v1/configs", nil, nil, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list after PUT status=%d", rr.Code)
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if !listResp.HasACL {
+		t.Fatal("expected has_acl=true after PUT")
+	}
+	for _, n := range listResp.Nodes {
+		if n.Name == "_acl" || n.Label == "_acl.yml" {
+			t.Fatalf("_acl.yml must not appear in nodes list: %+v", listResp.Nodes)
+		}
+	}
+
+	// GET _acl.yml returns saved content
+	rr = doReq(t, srv.Handler(), http.MethodGet, "/api/v1/configs/acl/_acl.yml", nil, nil, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET _acl.yml status=%d", rr.Code)
+	}
+	var fileResp ConfigFileResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &fileResp); err != nil {
+		t.Fatal(err)
+	}
+	if fileResp.Scope != "acl" || fileResp.Name != "_acl.yml" || fileResp.Content != validACL {
+		t.Fatalf("unexpected GET _acl.yml response: %+v", fileResp)
+	}
+
+	// DELETE _acl.yml removes file and triggers OnACLChanged
+	rr = doReq(t, srv.Handler(), http.MethodDelete, "/api/v1/configs/acl/_acl.yml", nil, mutHeaders, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("DELETE _acl.yml status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	backend.mu.Lock()
+	aclCalls = backend.aclChanged
+	backend.mu.Unlock()
+	if aclCalls != 2 {
+		t.Fatalf("expected OnACLChanged called 2 times after delete, got %d", aclCalls)
+	}
+
+	// Symlink rejection on _acl.yml (GET, PUT, DELETE)
+	outside := filepath.Join(t.TempDir(), "outside-acl.yml")
+	if err := os.WriteFile(outside, []byte(validACL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aclPath := filepath.Join(backend.store.ConfigDir, aclFileName)
+	if err := os.Symlink(outside, aclPath); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodGet, "/api/v1/configs/acl/_acl.yml", nil, nil, cookies)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("GET symlink _acl.yml status=%d, want 400", rr.Code)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/configs/acl/_acl.yml",
+		map[string]string{"content": validACL}, mutHeaders, cookies)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("PUT symlink _acl.yml status=%d, want 400", rr.Code)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodDelete, "/api/v1/configs/acl/_acl.yml", nil, mutHeaders, cookies)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE symlink _acl.yml status=%d, want 400", rr.Code)
 	}
 }

@@ -183,6 +183,9 @@ func ValidateSupplement(data []byte) error {
 		}
 	}
 
+	if err := cfg.P2P.ACL.Validate(); err != nil {
+		return err
+	}
 	if err := validateFtun(cfg.Ftun); err != nil {
 		return err
 	}

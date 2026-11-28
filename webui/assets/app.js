@@ -9,13 +9,112 @@
     sni: `\nsni_proxy:\n  enabled: true\n  listen: 0.0.0.0:443\n  routes:\n    - sni: app.example.com\n      backend: $web-01/web-http\n`
   };
 
+  const ACL_SNIPPETS = {
+    "acl-accept": `  - action: accept\n    src:\n      - group:temp\n    dst:\n      - peer:center:control`,
+    "acl-deny": `  - action: deny\n    src:\n      - group:temp\n    dst:\n      - group:prod:*`,
+    "acl-groups": `groups:\n  temp:\n    - node-01`
+  };
+
+  function insertIntoYAMLSection(text, sectionKey, entryBlock) {
+    const lines = text.split("\n");
+    const sectionRe = new RegExp("^" + sectionKey + "\\s*:(.*)$");
+    const topLevelRe = /^[A-Za-z0-9_-]+\s*:/;
+    const startIdx = lines.findIndex(line => sectionRe.test(line));
+    if (startIdx === -1) {
+      return null;
+    }
+    const rawRest = lines[startIdx].match(sectionRe)[1] || "";
+    const rest = rawRest.replace(/#.*$/, "").trim();
+    if (rest === "[]" || rest === "{}") {
+      lines[startIdx] = sectionKey + ":";
+      lines.splice(startIdx + 1, 0, ...entryBlock.split("\n"));
+      return lines.join("\n").replace(/\n*$/, "\n");
+    }
+    let endIdx = startIdx + 1;
+    while (endIdx < lines.length && !topLevelRe.test(lines[endIdx])) {
+      endIdx++;
+    }
+    // Insert right after the last non-blank line inside the section.
+    let insertAt = endIdx;
+    while (insertAt > startIdx + 1 && lines[insertAt - 1].trim() === "") {
+      insertAt--;
+    }
+    lines.splice(insertAt, 0, ...entryBlock.split("\n"));
+    return lines.join("\n").replace(/\n*$/, "\n");
+  }
+
+  function nextUniqueGroupName(text) {
+    const lines = text.split("\n");
+    const topLevelRe = /^[A-Za-z0-9_-]+\s*:/;
+    const startIdx = lines.findIndex(line => /^groups\s*:/.test(line));
+    const existing = new Set();
+    if (startIdx !== -1) {
+      for (let i = startIdx + 1; i < lines.length; i++) {
+        if (topLevelRe.test(lines[i])) break;
+        const m = lines[i].match(/^\s+(?:["']([^"']+)["']|([^\s:#]+))\s*:/);
+        if (m) {
+          existing.add((m[1] || m[2]).toLowerCase());
+        }
+      }
+    }
+    if (!existing.has("team")) {
+      return "team";
+    }
+    let idx = 2;
+    while (existing.has("team-" + idx)) {
+      idx++;
+    }
+    return "team-" + idx;
+  }
+
+  function insertACLSnippet(text, key) {
+    const base = text || "";
+    if (key === "acl-groups") {
+      if (/^groups\s*:/m.test(base)) {
+        const groupName = nextUniqueGroupName(base);
+        return insertIntoYAMLSection(base, "groups", `  ${groupName}:\n    - node-02`);
+      }
+      const lines = base.split("\n");
+      const aclsIdx = lines.findIndex(line => /^acls\s*:/.test(line));
+      if (aclsIdx !== -1) {
+        const block = ACL_SNIPPETS["acl-groups"].split("\n");
+        lines.splice(aclsIdx, 0, ...block, "");
+        return lines.join("\n").replace(/\n*$/, "\n");
+      }
+      return (base.trimEnd() ? base.trimEnd() + "\n\n" : "") + ACL_SNIPPETS["acl-groups"] + "\n";
+    }
+    const rule = ACL_SNIPPETS[key];
+    if (!rule) return base;
+    const spliced = insertIntoYAMLSection(base, "acls", rule);
+    if (spliced !== null) {
+      return spliced;
+    }
+    return (base.trimEnd() ? base.trimEnd() + "\n\n" : "") + "acls:\n" + rule + "\n";
+  }
+
+  const ACL_STARTER_YAML = `# config_dir/_acl.yml — 全局访问控制列表（接收端强制校验）
+# default_policy: same-group (默认：同组互通) | deny (默认拒绝，仅显式 accept 放行)
+default_policy: same-group
+
+# 动态逻辑分组（与证书 groups 合并生效，无需重签证书）
+# groups:
+#   temp:
+#     - corp.temp.srv
+
+# 规则优先级: deny -> accept -> default_policy
+# src: "*" | "group:<name>" | "peer:<name>"
+# dst: "*" | "*:<cap>" | "group:<name>:<cap>" | "peer:<name>:<cap>"
+# 能力 <cap>: "*" | "control" | "vpn" | "<resource_name>"
+acls: []
+`;
+
   const state = {
     authenticated: false,
     authModes: [],
     overview: null,
     nodes: [],
     enroll: { enabled: false, pending: [], authkeys: [], revoked: [], crl_number: 0, default_groups: [] },
-    configs: { has_config_dir: false, has_config_admin: false, nodes: [], groups: [], has_control: false, control_name: "" },
+    configs: { has_config_dir: false, has_config_admin: false, has_acl: false, nodes: [], groups: [], has_control: false, control_name: "" },
     loadedFiles: {}, // key -> { scope, name, path_label, readonly, content, isNew? }
     drafts: {},      // key -> string
     activeFileKey: null,
@@ -174,7 +273,7 @@
     state.overview = null;
     state.nodes = [];
     state.enroll = { enabled: false, pending: [], authkeys: [], revoked: [], crl_number: 0, default_groups: [] };
-    state.configs = { has_config_dir: false, has_config_admin: false, nodes: [], groups: [], has_control: false, control_name: "" };
+    state.configs = { has_config_dir: false, has_config_admin: false, has_acl: false, nodes: [], groups: [], has_control: false, control_name: "" };
     state.loadedFiles = {};
     state.drafts = {};
     state.activeFileKey = null;
@@ -288,7 +387,7 @@
       state.overview = overview;
       state.nodes = (nodesRes && nodesRes.nodes) || [];
       state.enroll = enrollRes || { enabled: false, pending: [], authkeys: [], revoked: [] };
-      state.configs = configsRes || { has_config_dir: false, has_config_admin: false, nodes: [], groups: [], has_control: false };
+      state.configs = configsRes || { has_config_dir: false, has_config_admin: false, has_acl: false, nodes: [], groups: [], has_control: false };
 
       // Evict clean (non-dirty, non-new) cached files so external edits or newly
       // seeded configs are picked up on refresh without losing unsaved drafts.
@@ -329,7 +428,9 @@
 
   async function ensureDefaultActiveFile() {
     if (state.activeFileKey) return;
-    if (state.configs.nodes.length > 0) {
+    if (state.configs.has_acl) {
+      await selectFile("acl", "_acl.yml");
+    } else if (state.configs.nodes.length > 0) {
       await selectFile("node", state.configs.nodes[0].name);
     } else if (state.configs.groups.length > 0) {
       await selectFile("group", state.configs.groups[0].name);
@@ -913,7 +1014,19 @@
       }
     });
 
+    const aclKey = fileKey("acl", "_acl.yml");
+    const hasAclItem = !!state.configs.has_acl || !!state.loadedFiles[aclKey];
+    const aclItems = hasAclItem
+      ? [{ scope: "acl", name: "_acl.yml", label: "_acl.yml", readonly: false }]
+      : [];
+
     const sections = [
+      {
+        title: "全局 ACL (config_dir/)",
+        addScope: null,
+        isACL: true,
+        items: aclItems
+      },
       {
         title: "节点配置 (config_dir/)",
         addScope: state.configs.has_config_dir ? "node" : null,
@@ -949,9 +1062,63 @@
               ${isDirty ? `<span class="dirty-dot" title="未保存修改"></span>` : (item.readonly ? `<span class="tree-meta">RO</span>` : "")}
             </button>
           `;
-        }).join("") : `<div class="tree-empty">暂无文件</div>`}
+        }).join("") : (sec.isACL && state.configs.has_config_dir
+          ? `<button type="button" class="tree-item" data-create-acl="1"><span>+ 创建 _acl.yml</span></button>`
+          : `<div class="tree-empty">暂无文件</div>`)}
       </div>
     `).join("");
+  }
+
+  function createACLDraft() {
+    const k = fileKey("acl", "_acl.yml");
+    if (!state.loadedFiles[k]) {
+      state.loadedFiles[k] = {
+        scope: "acl",
+        name: "_acl.yml",
+        path_label: "_acl.yml",
+        readonly: false,
+        content: ACL_STARTER_YAML,
+        isNew: true
+      };
+      state.drafts[k] = ACL_STARTER_YAML;
+    }
+    state.activeFileKey = k;
+    renderEditor(true);
+    showToast("已创建 _acl.yml 草稿，点击保存写入磁盘并生效");
+  }
+
+  function renderSnippetBar(file) {
+    const bar = $("snippet-bar");
+    if (!bar) return;
+    const listEl = bar.querySelector(".snippet-list");
+    const hintEl = bar.querySelector(".local-wins-hint");
+    if (file && file.scope === "acl") {
+      if (listEl) {
+        listEl.innerHTML = `
+          <span class="snippet-label">插入片段:</span>
+          <button type="button" class="snippet-pill" data-snippet="acl-accept">+ accept</button>
+          <button type="button" class="snippet-pill" data-snippet="acl-deny">+ deny</button>
+          <button type="button" class="snippet-pill" data-snippet="acl-groups">+ groups</button>
+        `;
+      }
+      if (hintEl) {
+        hintEl.textContent = "规则顺序: deny → accept → default_policy (same-group / deny)，仅在接收端强制校验";
+      }
+    } else {
+      if (listEl) {
+        listEl.innerHTML = `
+          <span class="snippet-label">插入片段:</span>
+          <button type="button" class="snippet-pill" data-snippet="resource">+ resource</button>
+          <button type="button" class="snippet-pill" data-snippet="ftun">+ ftun</button>
+          <button type="button" class="snippet-pill" data-snippet="socks5">+ socks5</button>
+          <button type="button" class="snippet-pill" data-snippet="vpn-client">+ vpn client</button>
+          <button type="button" class="snippet-pill" data-snippet="sni">+ sni_proxy</button>
+        `;
+      }
+      if (hintEl) {
+        hintEl.textContent = "合并语义: local-wins（节点本地已启用项优先）";
+      }
+    }
   }
 
   async function selectFile(scope, name) {
@@ -1025,9 +1192,10 @@
       ta.value = text;
     }
     ta.readOnly = !!file.readonly;
+    renderSnippetBar(file);
     $("snippet-bar").classList.toggle("hidden", !!file.readonly);
     $("btn-save-yaml").disabled = !!file.readonly;
-    $("btn-save-yaml").textContent = (file.scope === "node" && state.configs.has_config_admin) ? "保存并推送" : "保存";
+    $("btn-save-yaml").textContent = ((file.scope === "node" || file.scope === "acl") && state.configs.has_config_admin) ? "保存并推送" : "保存";
     $("btn-validate-yaml").disabled = !!file.readonly;
 
     renderEditorChrome();
@@ -1057,9 +1225,13 @@
     const file = state.activeFileKey ? state.loadedFiles[state.activeFileKey] : null;
     if (!file || file.readonly) return false;
     try {
-      const res = await api("POST", "/api/v1/configs/validate", { content: $("yaml-textarea").value });
+      const res = await api("POST", "/api/v1/configs/validate", {
+        scope: file.scope,
+        content: $("yaml-textarea").value
+      });
       if (res.valid) {
-        setValidateStatus("ok", "✓ 校验通过 (config.ValidateSupplement OK)");
+        const validatorName = file.scope === "acl" ? "config.ValidateACLFile" : "config.ValidateSupplement";
+        setValidateStatus("ok", `✓ 校验通过 (${validatorName} OK)`);
         return true;
       }
       setValidateStatus("err", "✗ " + (res.error || "校验失败"));
@@ -1415,6 +1587,11 @@
 
     // Configs workspace events
     $("file-tree").addEventListener("click", (e) => {
+      const createAclBtn = e.target.closest("[data-create-acl]");
+      if (createAclBtn) {
+        createACLDraft();
+        return;
+      }
       const addBtn = e.target.closest("[data-new-scope]");
       if (addBtn) {
         openNewFileModal(addBtn.dataset.newScope);
@@ -1450,15 +1627,23 @@
       }
     });
 
-    document.querySelectorAll(".snippet-pill").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const snip = SNIPPETS[btn.dataset.snippet];
-        if (!snip || yamlTA.readOnly) return;
-        yamlTA.value = yamlTA.value.trimEnd() + "\n" + snip;
+    $("snippet-bar").addEventListener("click", (e) => {
+      const btn = e.target.closest(".snippet-pill");
+      if (!btn || yamlTA.readOnly) return;
+      const key = btn.dataset.snippet;
+      if (ACL_SNIPPETS[key]) {
+        yamlTA.value = insertACLSnippet(yamlTA.value, key);
         yamlTA.dispatchEvent(new Event("input"));
         yamlTA.scrollTop = yamlTA.scrollHeight;
         yamlTA.focus();
-      });
+        return;
+      }
+      const snip = SNIPPETS[key];
+      if (!snip) return;
+      yamlTA.value = yamlTA.value.trimEnd() + "\n" + snip;
+      yamlTA.dispatchEvent(new Event("input"));
+      yamlTA.scrollTop = yamlTA.scrollHeight;
+      yamlTA.focus();
     });
 
     $("btn-validate-yaml").addEventListener("click", validateActiveYaml);

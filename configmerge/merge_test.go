@@ -547,3 +547,48 @@ func TestMerge_ReverseLocalWinsWhenEnabled(t *testing.T) {
 		t.Fatalf("local reverse routes should win, got %+v", got.Reverse.Routes)
 	}
 }
+
+func TestMerge_ACL(t *testing.T) {
+	remoteACL := &config.ACLConfig{
+		DefaultPolicy: config.ACLDefaultDeny,
+		Groups:        map[string][]string{"temp": {"node-1"}},
+		ACLs: []config.ACLRule{
+			{Action: "accept", Src: []string{"group:temp"}, Dst: []string{"peer:center:control"}},
+		},
+	}
+
+	// Remote ACL adopted when local ACL is nil
+	localEmpty := &config.Config{}
+	got := Merge(localEmpty, &config.Config{P2P: config.P2PConfig{ACL: remoteACL}})
+	if got.P2P.ACL == nil || got.P2P.ACL.DefaultPolicy != config.ACLDefaultDeny || len(got.P2P.ACL.ACLs) != 1 {
+		t.Fatalf("expected remote ACL to be merged, got %+v", got.P2P.ACL)
+	}
+	// Mutating merged ACL must not mutate remote ACL
+	got.P2P.ACL.Groups["temp"][0] = "changed"
+	if remoteACL.Groups["temp"][0] != "node-1" {
+		t.Fatal("merged ACL shares slice with remote ACL")
+	}
+
+	// Local ACL wins when both set
+	localACL := &config.ACLConfig{
+		DefaultPolicy: config.ACLDefaultSameGroup,
+		ACLs: []config.ACLRule{
+			{Action: "deny", Src: []string{"*"}, Dst: []string{"peer:self:secret"}},
+		},
+	}
+	localSet := &config.Config{P2P: config.P2PConfig{ACL: localACL}}
+	got2 := Merge(localSet, &config.Config{P2P: config.P2PConfig{ACL: remoteACL}})
+	if got2.P2P.ACL == nil || got2.P2P.ACL.DefaultPolicy != config.ACLDefaultSameGroup || len(got2.P2P.ACL.ACLs) != 1 || got2.P2P.ACL.ACLs[0].Action != "deny" {
+		t.Fatalf("local ACL should win, got %+v", got2.P2P.ACL)
+	}
+	got2.P2P.ACL.ACLs[0].Action = "mutated"
+	if localACL.ACLs[0].Action != "deny" {
+		t.Fatal("merged ACL mutated local ACL")
+	}
+
+	// Nil remote ACL with nil local ACL clears ACL cleanly
+	got3 := Merge(localEmpty, &config.Config{})
+	if got3.P2P.ACL != nil {
+		t.Fatalf("expected nil ACL when both local and remote are nil, got %+v", got3.P2P.ACL)
+	}
+}

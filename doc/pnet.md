@@ -917,6 +917,40 @@ pnet 启动后 relay tracker 会：
 
 ## 接入控制与吊销
 
+### 全局 ACL（`config_dir/_acl.yml`，接收端强制校验）
+
+在 `config-admin` 控制节点的 `p2p.config_dir` 下放置 `_acl.yml`（或通过 Web UI「配置编辑 → 全局 ACL」在线编辑），控制节点会将其与本机规则合并并经 `member-sync` 加密分发给所有节点（即使目标节点没有单独的 `<peername>.yml` 也会收到）。
+
+- **纯接收端强制**：出站拨号不按组或 ACL 自拦截（仍受黑名单和 CRL 约束）；入站连接、隧道资源流（`/pnet/tunnel/1.0.0`）与 VPN 网关流（`/pnet/vpn/1.0.0`）全部在接收端按方向独立校验，防止复用连接上的反向越权访问。
+- **规则优先级**：`deny` → `accept` → `default_policy`（默认 `same-group` 同组互通；设为 `deny` 则默认拒绝，仅显式 `accept` 放行）。
+- **选择器语法**：
+  - `src`：`*`、`group:<name>`、`peer:<name>`
+  - `dst`：`*`、`*:<cap>`、`group:<name>:<cap>`、`peer:<name>:<cap>`
+  - 能力 `<cap>`：`*`（全部）、`control`（控制面连接与同步）、`vpn`（VPN 网关）、`<resource_name>`（具体隧道资源名）
+- **动态分组**：`groups:` 定义的逻辑分组会与证书 `groups` 合并生效，无需重签证书。删除 `_acl.yml` 后自动回退为默认同组互通模式。
+
+```yaml
+# config_dir/_acl.yml
+default_policy: same-group   # same-group | deny
+
+groups:
+  temp:
+    - corp.temp.srv
+
+acls:
+  - action: accept
+    src:
+      - group:temp
+    dst:
+      - peer:center:control
+      - peer:center:web-api
+  - action: deny
+    src:
+      - group:temp
+    dst:
+      - peer:center:db-prod
+```
+
 ### 节点级拒绝（全局）
 
 在提供配置分发的节点（boot-node）配置 policy，通过 `config_sync_peer` 自动同步到各节点：

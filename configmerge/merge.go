@@ -21,6 +21,13 @@ func Merge(local, remote *config.Config) *config.Config {
 	// --- P2P.Policy ---
 	merged.P2P.Policy = mergePolicy(local.P2P.Policy, remote.P2P.Policy)
 
+	// --- P2P.ACL: local-wins ---
+	if local.P2P.ACL != nil {
+		merged.P2P.ACL = local.P2P.ACL.Clone()
+	} else if remote.P2P.ACL != nil {
+		merged.P2P.ACL = remote.P2P.ACL.Clone()
+	}
+
 	// --- P2P.RelayPeerNames: union, local order first ---
 	merged.P2P.RelayPeerNames = mergeStringSlice(local.P2P.RelayPeerNames, remote.P2P.RelayPeerNames)
 	merged.P2P.ExternalAddrs = mergeStringSlice(local.P2P.ExternalAddrs, remote.P2P.ExternalAddrs)

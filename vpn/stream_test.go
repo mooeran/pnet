@@ -2,9 +2,15 @@ package vpn
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
+
+	"pnet/pki"
+
+	"github.com/libp2p/go-libp2p/core/network"
 )
 
 func TestVPNHandshakeAndFrameRoundtrip(t *testing.T) {
@@ -71,5 +77,48 @@ func TestVPNHandshakeAndFrameRoundtrip(t *testing.T) {
 	}
 	if err := <-clientDone; err != nil {
 		t.Fatalf("client side: %v", err)
+	}
+}
+
+type stubResetStream struct {
+	network.Stream
+	reset atomic.Bool
+}
+
+func (s *stubResetStream) Reset() error {
+	s.reset.Store(true)
+	return nil
+}
+
+func TestGatewayHubEnforceAuthorizerResetsRevokedSession(t *testing.T) {
+	var allow atomic.Bool
+	allow.Store(true)
+	hub := newGatewayHub(nil, func(id pki.Identity) error {
+		if allow.Load() && id.PeerName == "client-a" {
+			return nil
+		}
+		return errors.New("revoked by acl")
+	})
+	stA := &stubResetStream{}
+	stB := &stubResetStream{}
+	if err := hub.register("10.88.0.2", &session{peerID: "peer-a", identity: pki.Identity{PeerName: "client-a"}, stream: stA}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.register("10.88.0.3", &session{peerID: "peer-b", identity: pki.Identity{PeerName: "client-b"}, stream: stB}); err != nil {
+		t.Fatal(err)
+	}
+
+	hub.enforceAuthorizer()
+	if stA.reset.Load() {
+		t.Fatal("authorized session client-a should not be reset")
+	}
+	if !stB.reset.Load() {
+		t.Fatal("unauthorized session client-b should be reset")
+	}
+
+	allow.Store(false)
+	hub.enforceAuthorizer()
+	if !stA.reset.Load() {
+		t.Fatal("revoked session client-a should be reset after ACL change")
 	}
 }
