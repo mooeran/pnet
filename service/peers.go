@@ -10,9 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"pnet/build"
 	"pnet/config"
 	"pnet/pki"
 
+	libp2phost "github.com/libp2p/go-libp2p/core/host"
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
 	"github.com/urfave/cli/v2"
 )
@@ -31,6 +33,7 @@ type connSnapshot struct {
 type peerConnSnapshot struct {
 	PeerID   string         `json:"peerid"`
 	PeerName string         `json:"peername,omitempty"`
+	Version  string         `json:"version,omitempty"`
 	Groups   []string       `json:"groups,omitempty"`
 	Conns    []connSnapshot `json:"conns"`
 }
@@ -46,10 +49,28 @@ type registrySnapshot struct {
 type peerStatusSnapshot struct {
 	LocalPeerName string             `json:"local_peername"`
 	LocalPeerID   string             `json:"local_peerid"`
+	LocalVersion  string             `json:"local_version,omitempty"`
 	LocalGroups   []string           `json:"local_groups,omitempty"`
 	Connected     []peerConnSnapshot `json:"connected"`
 	Registry      []registrySnapshot `json:"registry"`
 	CollectedAt   time.Time          `json:"collected_at"`
+}
+
+const pnetUserAgentPrefix = "pnet/"
+
+func peerAppVersion(host libp2phost.Host, peerID libp2ppeer.ID) string {
+	if host == nil || host.Peerstore() == nil || peerID == "" {
+		return ""
+	}
+	raw, err := host.Peerstore().Get(peerID, "AgentVersion")
+	if err != nil {
+		return ""
+	}
+	agent, ok := raw.(string)
+	if !ok || !strings.HasPrefix(agent, pnetUserAgentPrefix) {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(agent, pnetUserAgentPrefix))
 }
 
 func (r *centerRegistry) listRecords() []registryRecord {
@@ -76,6 +97,7 @@ func (r *nodeRuntime) collectPeerStatus() peerStatusSnapshot {
 	snapshot := peerStatusSnapshot{
 		LocalPeerName: r.identity.PeerName,
 		LocalPeerID:   r.host.ID().String(),
+		LocalVersion:  build.AppVersion(),
 		LocalGroups:   append([]string(nil), r.identity.Groups...),
 		CollectedAt:   time.Now(),
 	}
@@ -91,7 +113,10 @@ func (r *nodeRuntime) collectPeerStatus() peerStatusSnapshot {
 		peerID := conn.RemotePeer()
 		entry, ok := byPeer[peerID]
 		if !ok {
-			entry = &peerConnSnapshot{PeerID: peerID.String()}
+			entry = &peerConnSnapshot{
+				PeerID:  peerID.String(),
+				Version: peerAppVersion(r.host, peerID),
+			}
 			if identity, ok := r.verifiedPeers.VerifiedIdentity(peerID); ok {
 				entry.PeerName = identity.PeerName
 				entry.Groups = append([]string(nil), identity.Groups...)

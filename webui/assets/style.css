@@ -18,6 +18,14 @@
   --red-soft: #fef2f2;
   --code-bg: #fafbfc;
   --gutter-bg: #f3f5f8;
+  --tok-key: #1d4ed8;
+  --tok-string: #047857;
+  --tok-number: #b45309;
+  --tok-bool: #7c3aed;
+  --tok-comment: #8b95a7;
+  --tok-punct: #64748b;
+  --tok-ref: #be185d;
+  --editor-selection: rgba(37, 99, 235, 0.2);
   --shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-lg: 0 14px 36px rgba(15, 23, 42, 0.14);
   --radius: 8px;
@@ -45,6 +53,14 @@
   --red-soft: rgba(239, 68, 68, 0.14);
   --code-bg: #0f131b;
   --gutter-bg: #151a24;
+  --tok-key: #7dd3fc;
+  --tok-string: #6ee7b7;
+  --tok-number: #fbbf24;
+  --tok-bool: #c4b5fd;
+  --tok-comment: #64748b;
+  --tok-punct: #94a3b8;
+  --tok-ref: #f472b6;
+  --editor-selection: rgba(59, 130, 246, 0.32);
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
   --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.55);
 }
@@ -690,21 +706,60 @@ tbody tr:hover { background: var(--surface-2); }
   white-space: pre;
   flex-shrink: 0;
 }
-textarea.yaml-textarea {
+.editor-stage {
+  position: relative;
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+pre.yaml-highlight,
+textarea.yaml-textarea {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 14px 16px;
   border: none;
   outline: none;
-  resize: none;
-  padding: 14px 16px;
   background: transparent;
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.65;
-  color: var(--ink);
+  letter-spacing: 0;
   tab-size: 2;
   white-space: pre;
+  word-wrap: normal;
+  overflow-wrap: normal;
+  box-sizing: border-box;
+}
+pre.yaml-highlight {
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+  color: var(--ink);
+  user-select: none;
+}
+textarea.yaml-textarea {
+  z-index: 2;
+  resize: none;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--ink);
   overflow: auto;
 }
+textarea.yaml-textarea::selection {
+  background: var(--editor-selection);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+.tok-key { color: var(--tok-key); }
+.tok-string { color: var(--tok-string); }
+.tok-number { color: var(--tok-number); }
+.tok-bool { color: var(--tok-bool); }
+.tok-comment { color: var(--tok-comment); }
+.tok-punct { color: var(--tok-punct); }
+.tok-ref { color: var(--tok-ref); }
 
 .editor-footer {
   padding: 9px 16px;

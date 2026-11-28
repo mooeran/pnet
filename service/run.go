@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"pnet/build"
 	"pnet/config"
 	"pnet/enroll"
 	"pnet/pki"
@@ -338,7 +339,10 @@ func hostOptions(cfg *config.Config, privKey libp2pcrypto.PrivKey, clientOnly bo
 		idlePolicy.PressureRatio,
 		idlePolicy.CriticalRatio,
 	)
-	options := []libp2p.Option{libp2p.Identity(privKey)}
+	options := []libp2p.Option{
+		libp2p.Identity(privKey),
+		libp2p.UserAgent("pnet/" + build.AppVersion()),
+	}
 	rcmgr, err := newResourceManager(cfg)
 	if err != nil {
 		return nil, nil, err

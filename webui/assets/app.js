@@ -290,7 +290,7 @@ acls: []
     clearText.forEach(id => { const el = $(id); if (el) el.textContent = ""; });
     const clearHtml = [
       "stats-grid", "nodes-tbody", "pending-tbody", "authkeys-tbody",
-      "revoked-tbody", "settings-grid", "file-tree",
+      "revoked-tbody", "settings-grid", "file-tree", "yaml-highlight",
       "drawer-node-title", "drawer-node-body", "drawer-node-foot"
     ];
     clearHtml.forEach(id => { const el = $(id); if (el) el.innerHTML = ""; });
@@ -535,6 +535,15 @@ acls: []
     if (groups.includes(prev)) sel.value = prev;
   }
 
+  function shortVersion(v) {
+    if (!v) return "";
+    const s = String(v).trim();
+    const m = s.match(/^(v?\d+\.\d+\.\d+)(?:\.\d+)?(?:\+.+)?$/);
+    if (m) return m[1];
+    const plus = s.indexOf("+");
+    return plus > 0 ? s.slice(0, plus) : s;
+  }
+
   function renderNodes() {
     const q = $("node-search").value.trim().toLowerCase();
     const grp = $("node-group-filter").value;
@@ -544,7 +553,7 @@ acls: []
       if (st && n.status !== st) return false;
       if (grp && !(n.groups || []).includes(grp)) return false;
       if (q) {
-        const hay = `${n.peername} ${n.peerid} ${n.conn_summary} ${n.hostname || ""} ${(n.remote_addrs || []).join(" ")}`.toLowerCase();
+        const hay = `${n.peername} ${n.peerid} ${n.version || ""} ${n.conn_summary} ${n.hostname || ""} ${(n.remote_addrs || []).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -554,7 +563,7 @@ acls: []
     const tbody = $("nodes-tbody");
 
     if (!filtered.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-row">没有匹配的节点</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-row">没有匹配的节点</td></tr>`;
       return;
     }
 
@@ -564,6 +573,9 @@ acls: []
       const statusLabel = n.status === "online" ? (n.is_local ? "在线 (本机)" : "在线") : n.status === "offline" ? "离线" : "已吊销";
       const statusTag = n.status === "online" ? "green" : n.status === "revoked" ? "red" : "";
       const dotCls = n.status === "online" ? "online" : n.status === "revoked" ? "revoked" : "offline";
+      const verHtml = n.version
+        ? `<span class="tag" title="${escapeHtml(n.version)}">${escapeHtml(shortVersion(n.version))}</span>`
+        : `<span style="color:var(--ink-3)">-</span>`;
       const cfgTag = n.is_local
         ? `<span style="color:var(--ink-3)">-</span>`
         : n.has_config
@@ -583,6 +595,7 @@ acls: []
             <div class="node-sub">${escapeHtml(shortPeerId(n.peerid))}</div>
           </td>
           <td><span class="tag ${statusTag}">${escapeHtml(statusLabel)}</span></td>
+          <td>${verHtml}</td>
           <td>${groupsHtml}</td>
           <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${escapeHtml(n.conn_summary || "-")}</td>
           <td style="font-size:12.5px;color:${n.status === "revoked" ? "var(--red)" : "var(--ink-2)"}">${escapeHtml(formatCertExpiry(n))}</td>
@@ -649,6 +662,7 @@ acls: []
     $("drawer-node-body").innerHTML = `
       <div class="kv-list" style="padding:0 0 14px">
         <div class="kv-row"><span class="kv-key">PeerID</span><span class="kv-val">${escapeHtml(n.peerid || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">客户端版本</span><span class="kv-val">${escapeHtml(n.version || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">主机 / 系统</span><span class="kv-val">${escapeHtml(hostOs)}</span></div>
         <div class="kv-row"><span class="kv-key">连接状态</span><span class="kv-val">${escapeHtml(n.conn_summary || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">远端 Multiaddr</span><span class="kv-val">${escapeHtml(remoteAddrText)}</span></div>
@@ -1201,9 +1215,288 @@ acls: []
     renderEditorChrome();
     updateGutterAndMetrics();
     if (switchedFile || resetStatus) {
-      setValidateStatus("idle", file.readonly ? "控制节点主配置只读查看（敏感凭据已脱敏）" : "就绪 · Ctrl/Cmd+S 保存");
+      setValidateStatus("idle", file.readonly ? "控制节点主配置只读查看（敏感凭据已脱敏）" : "就绪 · Ctrl/Cmd+S 保存 · Ctrl/Cmd+/ 注释");
     }
     state.lastRenderedFileKey = k;
+  }
+
+  // ─── Lightweight YAML Syntax Highlighter ──────────────────────────────────
+  function splitYAMLInlineComment(val) {
+    let quote = null;
+    for (let i = 0; i < val.length; i++) {
+      const ch = val[i];
+      if (quote) {
+        if (ch === "\\" && quote === '"') {
+          i++;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "#" && (i === 0 || /\s/.test(val[i - 1]))) {
+        return [val.slice(0, i), val.slice(i)];
+      }
+    }
+    return [val, ""];
+  }
+
+  function highlightYAMLScalar(raw) {
+    const m = raw.match(/^(\s*)([\s\S]*?)(\s*)$/);
+    if (!m || !m[2]) return escapeHtml(raw);
+    const lead = escapeHtml(m[1]);
+    const core = m[2];
+    const trail = escapeHtml(m[3]);
+    const esc = escapeHtml(core);
+
+    if (/^(?:true|false|null|~|yes|no)$/i.test(core)) {
+      return `${lead}<span class="tok-bool">${esc}</span>${trail}`;
+    }
+    if (/^[&*][A-Za-z0-9_.-]+$/.test(core) || core === "<<") {
+      return `${lead}<span class="tok-ref">${esc}</span>${trail}`;
+    }
+    if (/^(?:\$[^/\s]+\/\S+|@[A-Za-z0-9._-]+|(?:group|peer):[^\s]+)$/.test(core)) {
+      return `${lead}<span class="tok-ref">${esc}</span>${trail}`;
+    }
+    if (/^-?(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:ms|s|m|h|d)?)$/.test(core) ||
+        /^(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2}|:\d{1,5})?$/.test(core)) {
+      return `${lead}<span class="tok-number">${esc}</span>${trail}`;
+    }
+    if (/^[|>][+-]?\d*$/.test(core)) {
+      return `${lead}<span class="tok-punct">${esc}</span>${trail}`;
+    }
+    return `${lead}<span class="tok-string">${esc}</span>${trail}`;
+  }
+
+  function highlightYAMLValue(val) {
+    if (!val) return "";
+    const [code, comment] = splitYAMLInlineComment(val);
+    let out = "";
+    let i = 0;
+    let buf = "";
+    const flushBuf = () => {
+      if (!buf) return;
+      out += highlightYAMLScalar(buf);
+      buf = "";
+    };
+    while (i < code.length) {
+      const ch = code[i];
+      if (ch === '"' || ch === "'") {
+        flushBuf();
+        const quote = ch;
+        let j = i + 1;
+        while (j < code.length) {
+          if (quote === '"' && code[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (code[j] === quote) {
+            j++;
+            break;
+          }
+          j++;
+        }
+        out += `<span class="tok-string">${escapeHtml(code.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+      if (ch === "[" || ch === "]" || ch === "{" || ch === "}" || ch === ",") {
+        flushBuf();
+        out += `<span class="tok-punct">${escapeHtml(ch)}</span>`;
+        i++;
+        continue;
+      }
+      buf += ch;
+      i++;
+    }
+    flushBuf();
+    if (comment) {
+      out += `<span class="tok-comment">${escapeHtml(comment)}</span>`;
+    }
+    return out;
+  }
+
+  function highlightYAMLLine(line) {
+    if (!line) return "";
+    if (/^\s*#/.test(line)) {
+      return `<span class="tok-comment">${escapeHtml(line)}</span>`;
+    }
+    if (/^\s*(?:---|\.\.\.)(?:\s|$)/.test(line)) {
+      return `<span class="tok-punct">${escapeHtml(line)}</span>`;
+    }
+    let out = "";
+    let rest = line;
+    const indentMatch = rest.match(/^(\s*)/);
+    if (indentMatch && indentMatch[1]) {
+      out += escapeHtml(indentMatch[1]);
+      rest = rest.slice(indentMatch[1].length);
+    }
+    while (/^-(?:\s+|$)/.test(rest)) {
+      const dm = rest.match(/^(-)(\s*)/);
+      out += `<span class="tok-punct">-</span>${escapeHtml(dm[2])}`;
+      rest = rest.slice(dm[0].length);
+    }
+    if (!rest) return out;
+    if (rest.startsWith("#")) {
+      return out + `<span class="tok-comment">${escapeHtml(rest)}</span>`;
+    }
+    // Quoted mapping key: "key": or 'key':
+    const qKeyMatch = rest.match(/^("(?:\\.|[^"\\])*"|'(?:''|[^'])*')(\s*:)(\s.*|$)/);
+    if (qKeyMatch) {
+      out += `<span class="tok-key">${escapeHtml(qKeyMatch[1])}</span>`;
+      out += `<span class="tok-punct">${escapeHtml(qKeyMatch[2])}</span>`;
+      out += highlightYAMLValue(qKeyMatch[3]);
+      return out;
+    }
+    // Unquoted mapping key: key: value (colon must be followed by whitespace or EOL)
+    const keyMatch = rest.match(/^([^:#\[\]{}"'\s][^:#\[\]{}\n]*?)(\s*:)(\s.*|$)/);
+    if (keyMatch && !/^https?$/.test(keyMatch[1])) {
+      out += `<span class="tok-key">${escapeHtml(keyMatch[1])}</span>`;
+      out += `<span class="tok-punct">${escapeHtml(keyMatch[2])}</span>`;
+      out += highlightYAMLValue(keyMatch[3]);
+      return out;
+    }
+    return out + highlightYAMLValue(rest);
+  }
+
+  function highlightYAML(text) {
+    const src = String(text || "");
+    const lines = src.split("\n");
+    const html = lines.map(highlightYAMLLine).join("\n");
+    return src.endsWith("\n") ? html + " " : html;
+  }
+
+  function syncEditorHighlight() {
+    const ta = $("yaml-textarea");
+    const hl = $("yaml-highlight");
+    if (!ta || !hl) return;
+    hl.innerHTML = highlightYAML(ta.value);
+    hl.scrollTop = ta.scrollTop;
+    hl.scrollLeft = ta.scrollLeft;
+  }
+
+  // ─── Editor Text Mutations (Undo-friendly) ────────────────────────────────
+  function replaceTextareaRange(ta, start, end, replacement, nextSelStart, nextSelEnd) {
+    const prevTop = ta.scrollTop;
+    const prevLeft = ta.scrollLeft;
+    ta.focus();
+    ta.setSelectionRange(start, end);
+    let inserted = false;
+    try {
+      inserted = document.execCommand && document.execCommand("insertText", false, replacement);
+    } catch (_) {
+      inserted = false;
+    }
+    if (!inserted) {
+      ta.value = ta.value.slice(0, start) + replacement + ta.value.slice(end);
+      ta.dispatchEvent(new Event("input"));
+    }
+    ta.setSelectionRange(nextSelStart, nextSelEnd);
+    ta.scrollTop = prevTop;
+    ta.scrollLeft = prevLeft;
+    syncEditorHighlight();
+  }
+
+  function getSelectedLineBlock(val, selStart, selEnd) {
+    const effectiveEnd = (selEnd > selStart && val[selEnd - 1] === "\n") ? selEnd - 1 : selEnd;
+    const blockStart = selStart === 0 ? 0 : val.lastIndexOf("\n", selStart - 1) + 1;
+    let blockEnd = val.indexOf("\n", effectiveEnd);
+    if (blockEnd === -1) blockEnd = val.length;
+    return { blockStart, blockEnd };
+  }
+
+  function toggleYAMLComment(ta) {
+    if (!ta || ta.readOnly) return;
+    const val = ta.value;
+    const selStart = ta.selectionStart;
+    const selEnd = ta.selectionEnd;
+    const { blockStart, blockEnd } = getSelectedLineBlock(val, selStart, selEnd);
+    const lines = val.slice(blockStart, blockEnd).split("\n");
+    const nonEmpty = lines.filter((l) => l.trim() !== "");
+    const allCommented = nonEmpty.length > 0 && nonEmpty.every((l) => /^\s*#/.test(l));
+
+    let firstDelta = 0;
+    let totalDelta = 0;
+    let newLines;
+
+    if (nonEmpty.length === 0) {
+      // Blank line(s): toggle comment on the first line
+      newLines = lines.map((l, idx) => {
+        if (idx !== 0) return l;
+        firstDelta = 2;
+        totalDelta = 2;
+        return "# " + l;
+      });
+    } else if (allCommented) {
+      newLines = lines.map((l, idx) => {
+        const m = l.match(/^(\s*)(# ?)/);
+        if (!m) return l;
+        const removed = m[2].length;
+        const pos = m[1].length;
+        if (idx === 0) {
+          const caretCol = selStart - blockStart;
+          firstDelta = caretCol > pos ? -Math.min(removed, caretCol - pos) : 0;
+        }
+        totalDelta -= removed;
+        return m[1] + l.slice(pos + removed);
+      });
+    } else {
+      const minIndent = Math.min(...nonEmpty.map((l) => l.match(/^\s*/)[0].length));
+      newLines = lines.map((l, idx) => {
+        if (l.trim() === "") return l;
+        if (idx === 0) {
+          const caretCol = selStart - blockStart;
+          firstDelta = caretCol >= minIndent ? 2 : 0;
+        }
+        totalDelta += 2;
+        return l.slice(0, minIndent) + "# " + l.slice(minIndent);
+      });
+    }
+
+    const newBlock = newLines.join("\n");
+    let nextStart, nextEnd;
+    if (selStart === selEnd) {
+      nextStart = nextEnd = Math.max(blockStart, selStart + firstDelta);
+    } else {
+      nextStart = Math.max(blockStart, selStart + firstDelta);
+      nextEnd = Math.max(nextStart, selEnd + totalDelta);
+    }
+    replaceTextareaRange(ta, blockStart, blockEnd, newBlock, nextStart, nextEnd);
+  }
+
+  function indentYAMLLines(ta, outdent) {
+    if (!ta || ta.readOnly) return;
+    const val = ta.value;
+    const selStart = ta.selectionStart;
+    const selEnd = ta.selectionEnd;
+    if (!outdent && selStart === selEnd) {
+      replaceTextareaRange(ta, selStart, selEnd, "  ", selStart + 2, selStart + 2);
+      return;
+    }
+    const { blockStart, blockEnd } = getSelectedLineBlock(val, selStart, selEnd);
+    const lines = val.slice(blockStart, blockEnd).split("\n");
+    let firstDelta = 0;
+    let totalDelta = 0;
+    const newLines = lines.map((l, idx) => {
+      if (outdent) {
+        const m = l.match(/^( {1,2}|\t)/);
+        if (!m) return l;
+        const removed = m[1].length;
+        if (idx === 0) firstDelta = -Math.min(removed, selStart - blockStart);
+        totalDelta -= removed;
+        return l.slice(removed);
+      }
+      if (idx === 0) firstDelta = 2;
+      totalDelta += 2;
+      return "  " + l;
+    });
+    const newBlock = newLines.join("\n");
+    const nextStart = Math.max(blockStart, selStart + firstDelta);
+    const nextEnd = selStart === selEnd ? nextStart : Math.max(nextStart, selEnd + totalDelta);
+    replaceTextareaRange(ta, blockStart, blockEnd, newBlock, nextStart, nextEnd);
   }
 
   function updateGutterAndMetrics() {
@@ -1213,6 +1506,7 @@ acls: []
     for (let i = 1; i <= lines; i++) nums += i + "\n";
     $("editor-gutter").textContent = nums;
     $("editor-metrics").textContent = `${lines} 行 · ${new Blob([ta.value]).size} B`;
+    syncEditorHighlight();
   }
 
   function setValidateStatus(kind, msg) {
@@ -1612,14 +1906,22 @@ acls: []
     });
     yamlTA.addEventListener("scroll", () => {
       $("editor-gutter").scrollTop = yamlTA.scrollTop;
+      const hl = $("yaml-highlight");
+      if (hl) {
+        hl.scrollTop = yamlTA.scrollTop;
+        hl.scrollLeft = yamlTA.scrollLeft;
+      }
     });
     yamlTA.addEventListener("keydown", (e) => {
       if (e.key === "Tab" && !yamlTA.readOnly) {
         e.preventDefault();
-        const s = yamlTA.selectionStart, end = yamlTA.selectionEnd;
-        yamlTA.value = yamlTA.value.slice(0, s) + "  " + yamlTA.value.slice(end);
-        yamlTA.selectionStart = yamlTA.selectionEnd = s + 2;
-        yamlTA.dispatchEvent(new Event("input"));
+        indentYAMLLines(yamlTA, e.shiftKey);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === "/" || e.code === "Slash")) {
+        e.preventDefault();
+        if (!yamlTA.readOnly) toggleYAMLComment(yamlTA);
+        return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();

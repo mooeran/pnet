@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"pnet/build"
 	"pnet/configmerge"
 	"pnet/enroll"
 	"pnet/webui"
@@ -177,6 +178,7 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 	localNode := &webui.NodeItem{
 		PeerName:    r.identity.PeerName,
 		PeerID:      localPeerID,
+		Version:     build.AppVersion(),
 		Status:      "online",
 		IsLocal:     true,
 		Groups:      append([]string(nil), r.identity.Groups...),
@@ -240,6 +242,7 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 		item := &webui.NodeItem{
 			PeerName:    name,
 			PeerID:      p.PeerID,
+			Version:     p.Version,
 			Status:      "online",
 			Groups:      append([]string(nil), p.Groups...),
 			ConnSummary: summary,
@@ -344,6 +347,11 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 	for _, item := range byName {
 		if item.Groups == nil {
 			item.Groups = []string{}
+		}
+		if item.Version == "" && r.host != nil && item.PeerID != "" {
+			if pid, err := libp2ppeer.Decode(item.PeerID); err == nil {
+				item.Version = peerAppVersion(r.host, pid)
+			}
 		}
 		item.HasConfig = b.store.HasNodeConfig(item.PeerName)
 		out = append(out, *item)
