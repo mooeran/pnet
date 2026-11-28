@@ -1193,6 +1193,8 @@ acls: []
       $("btn-reset-yaml").classList.add("hidden");
       $("btn-delete-yaml").classList.add("hidden");
       $("btn-apply-template").classList.add("hidden");
+      ta.scrollTop = 0;
+      ta.scrollLeft = 0;
       updateGutterAndMetrics();
       setValidateStatus("idle", "请在左侧选择或新建配置文件");
       return;
@@ -1204,6 +1206,10 @@ acls: []
     $("editor-filename").textContent = file.path_label;
     if (switchedFile || ta.value !== text) {
       ta.value = text;
+    }
+    if (switchedFile) {
+      ta.scrollTop = 0;
+      ta.scrollLeft = 0;
     }
     ta.readOnly = !!file.readonly;
     renderSnippetBar(file);
@@ -1245,11 +1251,11 @@ acls: []
   }
 
   function highlightYAMLScalar(raw) {
-    const m = raw.match(/^(\s*)([\s\S]*?)(\s*)$/);
-    if (!m || !m[2]) return escapeHtml(raw);
-    const lead = escapeHtml(m[1]);
-    const core = m[2];
-    const trail = escapeHtml(m[3]);
+    const trimmedStart = raw.trimStart();
+    if (!trimmedStart) return escapeHtml(raw);
+    const lead = escapeHtml(raw.slice(0, raw.length - trimmedStart.length));
+    const core = trimmedStart.trimEnd();
+    const trail = escapeHtml(trimmedStart.slice(core.length));
     const esc = escapeHtml(core);
 
     if (/^(?:true|false|null|~|yes|no)$/i.test(core)) {
@@ -1343,21 +1349,29 @@ acls: []
     if (rest.startsWith("#")) {
       return out + `<span class="tok-comment">${escapeHtml(rest)}</span>`;
     }
-    // Quoted mapping key: "key": or 'key':
-    const qKeyMatch = rest.match(/^("(?:\\.|[^"\\])*"|'(?:''|[^'])*')(\s*:)(\s.*|$)/);
-    if (qKeyMatch) {
-      out += `<span class="tok-key">${escapeHtml(qKeyMatch[1])}</span>`;
-      out += `<span class="tok-punct">${escapeHtml(qKeyMatch[2])}</span>`;
-      out += highlightYAMLValue(qKeyMatch[3]);
-      return out;
-    }
-    // Unquoted mapping key: key: value (colon must be followed by whitespace or EOL)
-    const keyMatch = rest.match(/^([^:#\[\]{}"'\s][^:#\[\]{}\n]*?)(\s*:)(\s.*|$)/);
-    if (keyMatch && !/^https?$/.test(keyMatch[1])) {
-      out += `<span class="tok-key">${escapeHtml(keyMatch[1])}</span>`;
-      out += `<span class="tok-punct">${escapeHtml(keyMatch[2])}</span>`;
-      out += highlightYAMLValue(keyMatch[3]);
-      return out;
+    if (rest.includes(":")) {
+      // Quoted mapping key: "key": or 'key':
+      const qKeyMatch = rest.match(/^("(?:\\.|[^"\\])*"|'(?:''|[^'])*')(\s*:)(\s.*|$)/);
+      if (qKeyMatch) {
+        out += `<span class="tok-key">${escapeHtml(qKeyMatch[1])}</span>`;
+        out += `<span class="tok-punct">${escapeHtml(qKeyMatch[2])}</span>`;
+        out += highlightYAMLValue(qKeyMatch[3]);
+        return out;
+      }
+      // Unquoted mapping key: key: value (colon must be followed by whitespace or EOL).
+      // Split trailing spaces before ':' explicitly to avoid overlapping whitespace backtracking.
+      const keyMatch = rest.match(/^([^:#\[\]{}"'\s][^:#\[\]{}\n]*?)(:)(\s.*|$)/);
+      if (keyMatch) {
+        const rawKey = keyMatch[1];
+        const trimmedKey = rawKey.trimEnd();
+        const wsBeforeColon = rawKey.slice(trimmedKey.length);
+        if (!/^https?$/.test(trimmedKey)) {
+          out += `<span class="tok-key">${escapeHtml(trimmedKey)}</span>`;
+          out += `<span class="tok-punct">${escapeHtml(wsBeforeColon + keyMatch[2])}</span>`;
+          out += highlightYAMLValue(keyMatch[3]);
+          return out;
+        }
+      }
     }
     return out + highlightYAMLValue(rest);
   }
@@ -1369,29 +1383,49 @@ acls: []
     return src.endsWith("\n") ? html + " " : html;
   }
 
+  function syncEditorScroll() {
+    const ta = $("yaml-textarea");
+    if (!ta) return;
+    const gutter = $("editor-gutter");
+    if (gutter) gutter.scrollTop = ta.scrollTop;
+    const hl = $("yaml-highlight");
+    if (hl) hl.style.transform = `translate3d(${-ta.scrollLeft}px, ${-ta.scrollTop}px, 0)`;
+  }
+
   function syncEditorHighlight() {
     const ta = $("yaml-textarea");
     const hl = $("yaml-highlight");
     if (!ta || !hl) return;
     hl.innerHTML = highlightYAML(ta.value);
-    hl.scrollTop = ta.scrollTop;
-    hl.scrollLeft = ta.scrollLeft;
+    syncEditorScroll();
   }
 
   // ─── Editor Text Mutations (Undo-friendly) ────────────────────────────────
   function replaceTextareaRange(ta, start, end, replacement, nextSelStart, nextSelEnd) {
     const prevTop = ta.scrollTop;
     const prevLeft = ta.scrollLeft;
+    const orig = ta.value;
+    const expected = orig.slice(0, start) + replacement + orig.slice(end);
     ta.focus();
     ta.setSelectionRange(start, end);
     let inserted = false;
     try {
-      inserted = document.execCommand && document.execCommand("insertText", false, replacement);
+      if (document.execCommand) {
+        inserted = replacement === ""
+          ? document.execCommand("delete", false)
+          : document.execCommand("insertText", false, replacement);
+      }
     } catch (_) {
       inserted = false;
     }
-    if (!inserted) {
-      ta.value = ta.value.slice(0, start) + replacement + ta.value.slice(end);
+    if (ta.value !== expected) {
+      if (ta.value === orig && typeof ta.setRangeText === "function") {
+        ta.setRangeText(replacement, start, end);
+      } else {
+        ta.value = expected;
+      }
+      ta.dispatchEvent(new Event("input"));
+    } else if (!inserted) {
       ta.dispatchEvent(new Event("input"));
     }
     ta.setSelectionRange(nextSelStart, nextSelEnd);
@@ -1408,26 +1442,75 @@ acls: []
     return { blockStart, blockEnd };
   }
 
+  // Computes updated [nextStart, nextEnd] given per-line single-point edits
+  // { col, delta } where delta > 0 inserts at col and delta < 0 deletes -delta at col.
+  function computeBlockSelection(selStart, selEnd, blockStart, blockEnd, lines, edits) {
+    const applyLineEdit = (col, edit, isRangeStart) => {
+      if (!edit || edit.delta === 0) return 0;
+      if (edit.delta > 0) {
+        if (isRangeStart && col === 0 && edit.col === 0) return 0;
+        return col >= edit.col ? edit.delta : 0;
+      }
+      const removed = -edit.delta;
+      return col > edit.col ? -Math.min(removed, col - edit.col) : 0;
+    };
+
+    const firstDelta = applyLineEdit(selStart - blockStart, edits[0], selStart !== selEnd);
+    const nextStart = Math.max(blockStart, selStart + firstDelta);
+    if (selStart === selEnd) {
+      return [nextStart, nextStart];
+    }
+
+    let totalDelta = 0;
+    let priorDelta = 0;
+    let lastLineStart = blockStart;
+    for (let i = 0; i < lines.length; i++) {
+      const d = edits[i] ? edits[i].delta : 0;
+      totalDelta += d;
+      if (i < lines.length - 1) {
+        priorDelta += d;
+        lastLineStart += lines[i].length + 1;
+      }
+    }
+
+    if (selEnd > blockEnd) {
+      // Selection ended at column 0 of the line following the block (right after '\n').
+      return [nextStart, Math.max(nextStart, selEnd + totalDelta)];
+    }
+
+    const lastEdit = edits[lines.length - 1];
+    const endCol = selEnd - lastLineStart;
+    let lastDelta = 0;
+    if (lastEdit && lastEdit.delta !== 0) {
+      if (lastEdit.delta > 0) {
+        lastDelta = endCol > lastEdit.col ? lastEdit.delta : 0;
+      } else {
+        const removed = -lastEdit.delta;
+        lastDelta = endCol > lastEdit.col ? -Math.min(removed, endCol - lastEdit.col) : 0;
+      }
+    }
+    return [nextStart, Math.max(nextStart, selEnd + priorDelta + lastDelta)];
+  }
+
   function toggleYAMLComment(ta) {
     if (!ta || ta.readOnly) return;
     const val = ta.value;
     const selStart = ta.selectionStart;
     const selEnd = ta.selectionEnd;
     const { blockStart, blockEnd } = getSelectedLineBlock(val, selStart, selEnd);
-    const lines = val.slice(blockStart, blockEnd).split("\n");
+    const origBlock = val.slice(blockStart, blockEnd);
+    const lines = origBlock.split("\n");
     const nonEmpty = lines.filter((l) => l.trim() !== "");
     const allCommented = nonEmpty.length > 0 && nonEmpty.every((l) => /^\s*#/.test(l));
 
-    let firstDelta = 0;
-    let totalDelta = 0;
+    const edits = lines.map(() => ({ col: 0, delta: 0 }));
     let newLines;
 
     if (nonEmpty.length === 0) {
       // Blank line(s): toggle comment on the first line
       newLines = lines.map((l, idx) => {
         if (idx !== 0) return l;
-        firstDelta = 2;
-        totalDelta = 2;
+        edits[idx] = { col: 0, delta: 2 };
         return "# " + l;
       });
     } else if (allCommented) {
@@ -1436,34 +1519,21 @@ acls: []
         if (!m) return l;
         const removed = m[2].length;
         const pos = m[1].length;
-        if (idx === 0) {
-          const caretCol = selStart - blockStart;
-          firstDelta = caretCol > pos ? -Math.min(removed, caretCol - pos) : 0;
-        }
-        totalDelta -= removed;
+        edits[idx] = { col: pos, delta: -removed };
         return m[1] + l.slice(pos + removed);
       });
     } else {
       const minIndent = Math.min(...nonEmpty.map((l) => l.match(/^\s*/)[0].length));
       newLines = lines.map((l, idx) => {
         if (l.trim() === "") return l;
-        if (idx === 0) {
-          const caretCol = selStart - blockStart;
-          firstDelta = caretCol >= minIndent ? 2 : 0;
-        }
-        totalDelta += 2;
+        edits[idx] = { col: minIndent, delta: 2 };
         return l.slice(0, minIndent) + "# " + l.slice(minIndent);
       });
     }
 
     const newBlock = newLines.join("\n");
-    let nextStart, nextEnd;
-    if (selStart === selEnd) {
-      nextStart = nextEnd = Math.max(blockStart, selStart + firstDelta);
-    } else {
-      nextStart = Math.max(blockStart, selStart + firstDelta);
-      nextEnd = Math.max(nextStart, selEnd + totalDelta);
-    }
+    if (newBlock === origBlock) return;
+    const [nextStart, nextEnd] = computeBlockSelection(selStart, selEnd, blockStart, blockEnd, lines, edits);
     replaceTextareaRange(ta, blockStart, blockEnd, newBlock, nextStart, nextEnd);
   }
 
@@ -1477,25 +1547,23 @@ acls: []
       return;
     }
     const { blockStart, blockEnd } = getSelectedLineBlock(val, selStart, selEnd);
-    const lines = val.slice(blockStart, blockEnd).split("\n");
-    let firstDelta = 0;
-    let totalDelta = 0;
+    const origBlock = val.slice(blockStart, blockEnd);
+    const lines = origBlock.split("\n");
+    const edits = lines.map(() => ({ col: 0, delta: 0 }));
     const newLines = lines.map((l, idx) => {
       if (outdent) {
         const m = l.match(/^( {1,2}|\t)/);
         if (!m) return l;
         const removed = m[1].length;
-        if (idx === 0) firstDelta = -Math.min(removed, selStart - blockStart);
-        totalDelta -= removed;
+        edits[idx] = { col: 0, delta: -removed };
         return l.slice(removed);
       }
-      if (idx === 0) firstDelta = 2;
-      totalDelta += 2;
+      edits[idx] = { col: 0, delta: 2 };
       return "  " + l;
     });
     const newBlock = newLines.join("\n");
-    const nextStart = Math.max(blockStart, selStart + firstDelta);
-    const nextEnd = selStart === selEnd ? nextStart : Math.max(nextStart, selEnd + totalDelta);
+    if (newBlock === origBlock) return;
+    const [nextStart, nextEnd] = computeBlockSelection(selStart, selEnd, blockStart, blockEnd, lines, edits);
     replaceTextareaRange(ta, blockStart, blockEnd, newBlock, nextStart, nextEnd);
   }
 
@@ -1904,16 +1972,9 @@ acls: []
       updateGutterAndMetrics();
       renderEditorChrome();
     });
-    yamlTA.addEventListener("scroll", () => {
-      $("editor-gutter").scrollTop = yamlTA.scrollTop;
-      const hl = $("yaml-highlight");
-      if (hl) {
-        hl.scrollTop = yamlTA.scrollTop;
-        hl.scrollLeft = yamlTA.scrollLeft;
-      }
-    });
+    yamlTA.addEventListener("scroll", syncEditorScroll);
     yamlTA.addEventListener("keydown", (e) => {
-      if (e.key === "Tab" && !yamlTA.readOnly) {
+      if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && !yamlTA.readOnly) {
         e.preventDefault();
         indentYAMLLines(yamlTA, e.shiftKey);
         return;
@@ -1937,6 +1998,7 @@ acls: []
         yamlTA.value = insertACLSnippet(yamlTA.value, key);
         yamlTA.dispatchEvent(new Event("input"));
         yamlTA.scrollTop = yamlTA.scrollHeight;
+        syncEditorScroll();
         yamlTA.focus();
         return;
       }
@@ -1945,6 +2007,7 @@ acls: []
       yamlTA.value = yamlTA.value.trimEnd() + "\n" + snip;
       yamlTA.dispatchEvent(new Event("input"));
       yamlTA.scrollTop = yamlTA.scrollHeight;
+      syncEditorScroll();
       yamlTA.focus();
     });
 

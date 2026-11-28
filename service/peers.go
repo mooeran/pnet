@@ -56,7 +56,26 @@ type peerStatusSnapshot struct {
 	CollectedAt   time.Time          `json:"collected_at"`
 }
 
-const pnetUserAgentPrefix = "pnet/"
+const (
+	pnetUserAgentPrefix = "pnet/"
+	maxPeerAppVersion   = 64
+)
+
+func sanitizePeerAppVersion(agent string) string {
+	if !strings.HasPrefix(agent, pnetUserAgentPrefix) {
+		return ""
+	}
+	v := strings.TrimSpace(strings.TrimPrefix(agent, pnetUserAgentPrefix))
+	if v == "" || len(v) > maxPeerAppVersion {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] >= 0x7f {
+			return ""
+		}
+	}
+	return v
+}
 
 func peerAppVersion(host libp2phost.Host, peerID libp2ppeer.ID) string {
 	if host == nil || host.Peerstore() == nil || peerID == "" {
@@ -67,10 +86,10 @@ func peerAppVersion(host libp2phost.Host, peerID libp2ppeer.ID) string {
 		return ""
 	}
 	agent, ok := raw.(string)
-	if !ok || !strings.HasPrefix(agent, pnetUserAgentPrefix) {
+	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(strings.TrimPrefix(agent, pnetUserAgentPrefix))
+	return sanitizePeerAppVersion(agent)
 }
 
 func (r *centerRegistry) listRecords() []registryRecord {
@@ -180,6 +199,11 @@ func writePeerStatus(w fmtWriter, snapshot peerStatusSnapshot, asJSON bool) erro
 			return err
 		}
 	}
+	if snapshot.LocalVersion != "" {
+		if _, err := fmt.Fprintf(w, " version=%s", snapshot.LocalVersion); err != nil {
+			return err
+		}
+	}
 	if _, err := fmt.Fprintf(w, "\nconnected=%d\n", len(snapshot.Connected)); err != nil {
 		return err
 	}
@@ -193,6 +217,11 @@ func writePeerStatus(w fmtWriter, snapshot peerStatusSnapshot, asJSON bool) erro
 		}
 		if len(peer.Groups) > 0 {
 			if _, err := fmt.Fprintf(w, " groups=%s", strings.Join(peer.Groups, ",")); err != nil {
+				return err
+			}
+		}
+		if peer.Version != "" {
+			if _, err := fmt.Fprintf(w, " version=%s", peer.Version); err != nil {
 				return err
 			}
 		}

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -249,13 +252,13 @@ func (s *Server) buildHandler() http.Handler {
 		writeAPIError(w, http.StatusNotFound, "not found")
 	})
 
-	assetsSub, _ := fs.Sub(embeddedAssets, "assets")
+	assets := prepareStaticAssets(embeddedAssets)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		s.serveStaticAsset(w, r, assetsSub)
+		s.serveStaticAsset(w, r, assets)
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -278,31 +281,91 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	h.Set("Content-Security-Policy", cspPolicy)
 }
 
-func (s *Server) serveStaticAsset(w http.ResponseWriter, r *http.Request, assets fs.FS) {
-	var name, contentType string
+type preparedStaticAssets struct {
+	indexHTML []byte
+	styleCSS  []byte
+	stylePath string
+	appJS     []byte
+	appPath   string
+}
+
+func shortAssetHash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:6])
+}
+
+func prepareStaticAssets(fsys fs.FS) *preparedStaticAssets {
+	sub, err := fs.Sub(fsys, "assets")
+	if err != nil {
+		return &preparedStaticAssets{}
+	}
+	indexRaw, _ := fs.ReadFile(sub, "index.html")
+	styleRaw, _ := fs.ReadFile(sub, "style.css")
+	appRaw, _ := fs.ReadFile(sub, "app.js")
+
+	styleHash := shortAssetHash(styleRaw)
+	appHash := shortAssetHash(appRaw)
+	stylePath := "/assets/style." + styleHash + ".css"
+	appPath := "/assets/app." + appHash + ".js"
+
+	// Inject content-hashed asset paths so CDNs/proxies (including those that
+	// strip query strings from cache keys) never pair a new HTML shell with a
+	// stale CSS/JS asset after an upgrade.
+	html := string(indexRaw)
+	html = strings.Replace(html, `href="/style.css"`, `href="`+stylePath+`"`, 1)
+	html = strings.Replace(html, `src="/app.js"`, `src="`+appPath+`"`, 1)
+
+	return &preparedStaticAssets{
+		indexHTML: []byte(html),
+		styleCSS:  styleRaw,
+		stylePath: stylePath,
+		appJS:     appRaw,
+		appPath:   appPath,
+	}
+}
+
+func (s *Server) serveStaticAsset(w http.ResponseWriter, r *http.Request, assets *preparedStaticAssets) {
+	var (
+		data         []byte
+		contentType  string
+		cacheControl string
+	)
 	switch r.URL.Path {
 	case "/", "/index.html":
-		name = "index.html"
+		data = assets.indexHTML
 		contentType = "text/html; charset=utf-8"
-	case "/style.css":
-		name = "style.css"
+		cacheControl = "no-store"
+	case assets.stylePath:
+		data = assets.styleCSS
 		contentType = "text/css; charset=utf-8"
-	case "/app.js":
-		name = "app.js"
+		cacheControl = "public, max-age=31536000, immutable"
+	case assets.appPath:
+		data = assets.appJS
 		contentType = "application/javascript; charset=utf-8"
+		cacheControl = "public, max-age=31536000, immutable"
+	case "/style.css":
+		data = assets.styleCSS
+		contentType = "text/css; charset=utf-8"
+		cacheControl = "no-store"
+	case "/app.js":
+		data = assets.appJS
+		contentType = "application/javascript; charset=utf-8"
+		cacheControl = "no-store"
 	default:
 		http.NotFound(w, r)
 		return
 	}
-	data, err := fs.ReadFile(assets, name)
-	if err != nil {
+	if len(data) == 0 {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
 }
 
 func (s *Server) enforceAPIProtection(w http.ResponseWriter, r *http.Request) bool {

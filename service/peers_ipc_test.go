@@ -539,6 +539,63 @@ func TestPeerStatusIPCReplaceStaleRecord(t *testing.T) {
 	}
 }
 
+func TestPeerStatusJSONSizerIncludesVersions(t *testing.T) {
+	base := peerStatusSnapshot{
+		LocalPeerName: "root",
+		LocalPeerID:   "12D3KooRoot",
+		LocalGroups:   []string{"ops"},
+		Connected: []peerConnSnapshot{{
+			PeerID:   "12D3KooChild",
+			PeerName: "child",
+			Groups:   []string{"ops"},
+			Conns: []connSnapshot{{
+				RemoteAddr: "/ip4/10.0.0.2/udp/4101/quic-v1",
+				LocalAddr:  "/ip4/10.0.0.1/udp/4001/quic-v1",
+				Direction:  "Inbound",
+				Transport:  "quic-v1",
+				Security:   "tls",
+				Muxer:      "quic",
+			}},
+		}},
+		CollectedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
+	withVers := base
+	withVers.LocalVersion = "v1.2.2.123456+abcdef0"
+	withVers.Connected = append([]peerConnSnapshot(nil), base.Connected...)
+	withVers.Connected[0].Version = "v1.2.1.498855+99e241b"
+
+	raw, err := json.Marshal(peerStatusIPCResponse{Version: peerStatusIPCVersion, Snapshot: withVers})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if peerStatusResponseFitsLimit(withVers, len(raw)-1) {
+		t.Fatalf("peerStatusResponseFitsLimit accepted limit=%d < actual=%d", len(raw)-1, len(raw))
+	}
+	// Exact bound check: adding LocalVersion and Connected[0].Version must raise
+	// the minimum fitting limit compared to the version-less snapshot.
+	minFit := func(s peerStatusSnapshot) int {
+		lo, hi := 0, len(raw)+512
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if peerStatusResponseFitsLimit(s, mid) {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		return lo
+	}
+	baseMin := minFit(base)
+	versMin := minFit(withVers)
+	if versMin < len(raw) {
+		t.Fatalf("sizer min fit=%d < actual marshaled=%d", versMin, len(raw))
+	}
+	wantDelta := len(`,"local_version":""`) + len(withVers.LocalVersion) + len(`,"version":""`) + len(withVers.Connected[0].Version)
+	if versMin-baseMin != wantDelta {
+		t.Fatalf("version size delta=%d, want %d (baseMin=%d versMin=%d)", versMin-baseMin, wantDelta, baseMin, versMin)
+	}
+}
+
 func mustStatePath(t *testing.T, configPath string) string {
 	t.Helper()
 	statePath, err := peerStatusStatePath(configPath)
