@@ -156,8 +156,10 @@ func Run(ctx *cli.Context) error {
 		}()
 	}
 
+	var enrollSrv *enroll.Server
 	if cfg.EnrollServer.Enabled {
-		enrollSrv, err := startEnrollServer(ctx.Context, runtime)
+		var err error
+		enrollSrv, err = startEnrollServer(ctx.Context, runtime)
 		if err != nil {
 			return err
 		}
@@ -166,6 +168,17 @@ func Run(ctx *cli.Context) error {
 		} else {
 			log.Warn("enroll: admin commands unavailable because the local status endpoint failed to start")
 		}
+	}
+	if cfg.WebUI.Enabled {
+		webUISrv, err := startWebUIServer(ctx.Context, runtime, enrollSrv, configPath)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer closeCancel()
+			_ = webUISrv.Shutdown(closeCtx)
+		}()
 	}
 	if cfg.Enroll.AutoRenewEnabled() {
 		go runtime.certRenewLoop(ctx.Context)

@@ -514,6 +514,17 @@ ssh_service:
       password: ""
       auth_keys:
         - "ssh-ed25519 AAAA... user@host"
+
+# 内置 Web UI 管理面板（单二进制 go:embed，默认关闭）
+web_ui:
+  enabled: false
+  # 监听地址；支持 TCP (默认 127.0.0.1:8090)、Unix socket (/path 或 unix:///path)、或虚拟端口 (@webui)
+  listen: "127.0.0.1:8090"
+  # 启用时 password_hash 与 token 至少配置一项（可用 `pnet webui hash-password` / `pnet webui gen-token` 生成）
+  password_hash: ""
+  token: ""
+  # 登录会话有效期，默认 24h
+  session_ttl: "24h"
 ```
 
 ### 监听地址格式
@@ -986,6 +997,10 @@ pnet enroll reject [--reason TEXT] <code|id>
 pnet enroll revoke <peername>
 pnet enroll authkey create [--group G]... [--reusable] [--ttl 24h] [--desc TEXT]
 pnet enroll authkey list | delete <id>
+
+# Web UI 凭据生成
+pnet webui hash-password [--password TEXT]   # 从参数或 stdin 读取密码，输出 bcrypt hash
+pnet webui gen-token                         # 生成 256-bit 随机静态访问令牌
 ```
 
 ### cert 子命令

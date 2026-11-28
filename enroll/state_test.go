@@ -208,3 +208,28 @@ func TestExternalPeerNameConflict(t *testing.T) {
 		t.Fatalf("approve with force: %v", err)
 	}
 }
+
+func TestServerRevocations(t *testing.T) {
+	s := newTestEnvWithListener(t, false).srv
+	revoked, crlNum := s.Revocations()
+	if len(revoked) != 0 || crlNum != 0 {
+		t.Fatalf("initial revocations = (%v, %d), want empty/0", revoked, crlNum)
+	}
+	resp := submitLocal(t, s, "node1", "")
+	if _, err := s.Approve(resp.ID, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Revoke("node1"); err != nil {
+		t.Fatal(err)
+	}
+	revoked, crlNum = s.Revocations()
+	if len(revoked) != 1 || revoked[0].PeerName != "node1" || crlNum <= 0 {
+		t.Fatalf("revocations = (%+v, %d), want 1 entry for node1 and crlNum > 0", revoked, crlNum)
+	}
+	// Mutating the returned slice must not affect server state.
+	revoked[0].PeerName = "mutated"
+	again, _ := s.Revocations()
+	if again[0].PeerName != "node1" {
+		t.Fatalf("Revocations returned alias into internal state: %+v", again)
+	}
+}

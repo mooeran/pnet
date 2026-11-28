@@ -1015,6 +1015,15 @@ func (s *Server) Nodes() []NodeRecord {
 	return out
 }
 
+// Revocations returns a copy of the tracked revoked certificates and the
+// current CRL number.
+func (s *Server) Revocations() ([]RevokedEntry, int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := append([]RevokedEntry(nil), s.state.Revoked...)
+	return out, s.state.CRLNumber
+}
+
 // CreateAuthKey returns the plaintext key once; only its hash is stored.
 func (s *Server) CreateAuthKey(groups []string, reusable bool, ttl time.Duration, description string) (string, AuthKey, error) {
 	if ttl <= 0 {

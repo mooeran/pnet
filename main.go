@@ -37,6 +37,7 @@ func main() {
 			ptcli.CertCommand(),
 			ptcli.JoinCommand(),
 			ptcli.EnrollCommand(),
+			ptcli.WebUICommand(),
 			{
 				Name:   "ping",
 				Usage:  "resolve a peername via center and ping the target node",
