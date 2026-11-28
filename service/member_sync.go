@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,6 +47,8 @@ const (
 	peerSummaryCacheTTL       = 10 * time.Minute
 	syncStreamTimeout         = 10 * time.Second
 )
+
+var errTargetNotInRegistry = errors.New("target not found in registry cache")
 
 type configFileState struct {
 	modTime time.Time
@@ -118,7 +121,13 @@ type memberSyncManager struct {
 	cfgPublishMu    sync.Mutex
 	cfgPublishedSum map[string][32]byte
 	cfgFileState    map[string]configFileState
+	aclFileState    configFileState
+	hasACLFile      bool
 	cfgLastTS       map[string]int64
+	// targetPublishLocks serializes concurrent publishTargetConfigIfChanged
+	// calls per target peer so an older snapshot cannot overwrite a newer one.
+	targetPublishMu    sync.Mutex
+	targetPublishLocks map[string]*sync.Mutex
 }
 
 // newMemberSyncManager creates the manager or returns the existing runtime-owned
@@ -996,24 +1005,61 @@ func (gm *memberSyncManager) configPublishLoop(ctx context.Context) {
 	}
 }
 
+func (gm *memberSyncManager) allKnownConfigTargets() []string {
+	targetSet := make(map[string]struct{})
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			targetSet[name] = struct{}{}
+		}
+	}
+	if gm.runtime != nil {
+		add(gm.runtime.identity.PeerName)
+		if cfgDir := gm.runtime.cfg.P2P.ConfigDir; cfgDir != "" {
+			if entries, err := os.ReadDir(cfgDir); err == nil {
+				for _, entry := range entries {
+					if entry.IsDir() || filepath.Ext(entry.Name()) != ".yml" || entry.Name() == aclFileName {
+						continue
+					}
+					add(strings.TrimSuffix(entry.Name(), ".yml"))
+				}
+			}
+		}
+		if gm.runtime.host != nil && gm.runtime.verifiedPeers != nil {
+			for _, pid := range gm.runtime.host.Network().Peers() {
+				if id, ok := gm.runtime.verifiedPeers.VerifiedIdentity(pid); ok {
+					add(id.PeerName)
+				}
+			}
+		}
+	}
+	gm.regMu.RLock()
+	for targetPeerName := range gm.regCache {
+		add(targetPeerName)
+	}
+	gm.regMu.RUnlock()
+
+	targets := make([]string, 0, len(targetSet))
+	for targetPeerName := range targetSet {
+		targets = append(targets, targetPeerName)
+	}
+	sort.Strings(targets)
+	return targets
+}
+
 func (gm *memberSyncManager) publishAllKnownConfigs(ctx context.Context) error {
 	if !gm.runtime.identity.HasRole("config-admin") {
 		return fmt.Errorf("member-sync: peer %q lacks config-admin role", gm.runtime.identity.PeerName)
 	}
-	gm.regMu.RLock()
-	targets := make([]string, 0, len(gm.regCache))
-	for targetPeerName := range gm.regCache {
-		if targetPeerName == gm.runtime.identity.PeerName {
-			continue
-		}
-		targets = append(targets, targetPeerName)
-	}
-	gm.regMu.RUnlock()
-	sort.Strings(targets)
+	targets := gm.allKnownConfigTargets()
 
 	var publishErr error
 	for _, targetPeerName := range targets {
 		if err := gm.publishTargetConfigIfChanged(ctx, targetPeerName); err != nil {
+			if errors.Is(err, errTargetNotInRegistry) {
+				log.WithError(err).WithField("target", targetPeerName).Debug("member-sync: skipping unannounced target during bulk config publish")
+				continue
+			}
 			log.WithError(err).WithField("target", targetPeerName).Warn("member-sync: publish target config failed")
 			if publishErr == nil {
 				publishErr = err
@@ -1031,6 +1077,10 @@ func (gm *memberSyncManager) publishChangedConfigs(ctx context.Context) error {
 	var publishErr error
 	for _, targetPeerName := range targets {
 		if err := gm.publishTargetConfigIfChanged(ctx, targetPeerName); err != nil {
+			if errors.Is(err, errTargetNotInRegistry) {
+				log.WithError(err).WithField("target", targetPeerName).Debug("member-sync: skipping unannounced target during changed config publish")
+				continue
+			}
 			log.WithError(err).WithField("target", targetPeerName).Warn("member-sync: publish changed target config failed")
 			if publishErr == nil {
 				publishErr = err
@@ -1053,6 +1103,10 @@ func (gm *memberSyncManager) changedConfigTargets() ([]string, error) {
 		entries = nil
 	}
 	current := make(map[string]configFileState)
+	var (
+		curHasACL   bool
+		curACLState configFileState
+	)
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".yml" {
 			continue
@@ -1061,6 +1115,11 @@ func (gm *memberSyncManager) changedConfigTargets() ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("stat config file %q: %w", entry.Name(), err)
 		}
+		if entry.Name() == aclFileName {
+			curHasACL = true
+			curACLState = configFileState{modTime: info.ModTime(), size: info.Size()}
+			continue
+		}
 		targetPeerName := entry.Name()[:len(entry.Name())-len(".yml")]
 		current[targetPeerName] = configFileState{modTime: info.ModTime(), size: info.Size()}
 	}
@@ -1068,9 +1127,17 @@ func (gm *memberSyncManager) changedConfigTargets() ([]string, error) {
 	gm.cfgPublishMu.Lock()
 	previous := gm.cfgFileState
 	gm.cfgFileState = current
+	aclChanged := curHasACL != gm.hasACLFile || (curHasACL && curACLState != gm.aclFileState)
+	gm.hasACLFile = curHasACL
+	gm.aclFileState = curACLState
 	gm.cfgPublishMu.Unlock()
 
 	changedSet := make(map[string]struct{})
+	if aclChanged {
+		for _, targetPeerName := range gm.allKnownConfigTargets() {
+			changedSet[targetPeerName] = struct{}{}
+		}
+	}
 	for targetPeerName, state := range current {
 		if prev, ok := previous[targetPeerName]; !ok || prev != state {
 			changedSet[targetPeerName] = struct{}{}
@@ -1092,11 +1159,32 @@ func (gm *memberSyncManager) changedConfigTargets() ([]string, error) {
 	return targets, nil
 }
 
+func (gm *memberSyncManager) lockTargetPublish(targetPeerName string) func() {
+	gm.targetPublishMu.Lock()
+	if gm.targetPublishLocks == nil {
+		gm.targetPublishLocks = make(map[string]*sync.Mutex)
+	}
+	mu := gm.targetPublishLocks[targetPeerName]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		gm.targetPublishLocks[targetPeerName] = mu
+	}
+	gm.targetPublishMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (gm *memberSyncManager) publishTargetConfigIfChanged(ctx context.Context, targetPeerName string) error {
 	if targetPeerName == "" {
 		return nil
 	}
-	supplement := gm.runtime.buildConfigSupplement(targetPeerName)
+	unlock := gm.lockTargetPublish(targetPeerName)
+	defer unlock()
+
+	supplement, err := gm.runtime.buildConfigSupplement(targetPeerName)
+	if err != nil {
+		return err
+	}
 	configYAML, err := yaml.Marshal(supplement)
 	if err != nil {
 		return fmt.Errorf("marshal config for %q: %w", targetPeerName, err)
@@ -1114,6 +1202,9 @@ func (gm *memberSyncManager) publishTargetConfigIfChanged(ctx context.Context, t
 		var remote config.Config
 		if err := yaml.Unmarshal(configYAML, &remote); err != nil {
 			return fmt.Errorf("parse self config for %q: %w", targetPeerName, err)
+		}
+		if err := remote.P2P.ACL.Validate(); err != nil {
+			return fmt.Errorf("invalid self acl config for %q: %w", targetPeerName, err)
 		}
 		merged := configmerge.Merge(gm.runtime.cfg, &remote)
 		gm.runtime.applyMergedConfig(ctx, merged, "config-dir:self")
@@ -1257,6 +1348,13 @@ func (gm *memberSyncManager) applyConfigEnvelope(ctx context.Context, env *Confi
 	var remote config.Config
 	if err := yaml.Unmarshal(plaintext, &remote); err != nil {
 		log.WithError(err).Warn("member-sync: parse decrypted config failed")
+		return
+	}
+	if err := remote.P2P.ACL.Validate(); err != nil {
+		log.WithError(err).WithFields(log.Fields{
+			"issuer": env.IssuerPeerName,
+			"target": env.TargetPeerName,
+		}).Warn("member-sync: rejecting config envelope with invalid acl")
 		return
 	}
 	merged := configmerge.Merge(gm.runtime.cfg, &remote)
@@ -1459,7 +1557,10 @@ func (gm *memberSyncManager) authorizeConnPeer(conn network.Conn) error {
 }
 
 func (gm *memberSyncManager) authorizeStreamPeer(stream network.Stream) error {
-	return gm.authorizeConnPeer(stream.Conn())
+	if gm == nil || gm.runtime == nil {
+		return fmt.Errorf("member-sync runtime not initialized")
+	}
+	return gm.runtime.authorizeControlStream(stream)
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
@@ -1472,11 +1573,17 @@ func (gm *memberSyncManager) canPeerAccessConfig(peerID libp2ppeer.ID, targetPee
 	if !ok {
 		return false
 	}
+	if strings.EqualFold(requesterIdentity.PeerName, targetPeerName) {
+		return true
+	}
+	if requesterIdentity.HasRole("config-admin") {
+		return true
+	}
 	targetIdentity, ok := gm.identityForPeerName(targetPeerName)
 	if !ok {
 		return false
 	}
-	return hasSharedGroup(requesterIdentity.Groups, targetIdentity.Groups)
+	return gm.runtime.currentACL().AllowInboundConn(aclPeerFromIdentity(requesterIdentity), aclPeerFromIdentity(targetIdentity))
 }
 
 func (gm *memberSyncManager) identityForPeerName(peerName string) (pki.Identity, bool) {
@@ -1579,7 +1686,7 @@ func (gm *memberSyncManager) PublishConfig(ctx context.Context, targetPeerName s
 	targetRec, ok := gm.regCache[targetPeerName]
 	gm.regMu.RUnlock()
 	if !ok {
-		return fmt.Errorf("member-sync: target %q not found in registry cache; ensure it has announced itself", targetPeerName)
+		return fmt.Errorf("member-sync: target %q %w; ensure it has announced itself", targetPeerName, errTargetNotInRegistry)
 	}
 	if len(targetRec.Record.X25519Pub) != 32 {
 		return fmt.Errorf("member-sync: target %q has invalid X25519 pub key length %d", targetPeerName, len(targetRec.Record.X25519Pub))

@@ -48,14 +48,22 @@ type tunnelResponse struct {
 	Error string `json:"error,omitempty"`
 }
 
+type activeTunnelStream struct {
+	identity     pki.Identity
+	resourceName string
+}
+
 // Service manages exposed resources and handles incoming tunnel streams.
 type Service struct {
 	host      libp2phost.Host
 	mu        sync.RWMutex
 	resources map[string]config.ResourceConfig
+	active    map[network.Stream]activeTunnelStream
 	// peerIdentity maps peerid -> identity for access control; provided by the
 	// verifiedIdentityProvider from the transport layer.
 	peerIdentity func(libp2ppeer.ID) (pki.Identity, bool)
+	// authorizer, when non-nil, enforces receiver-side central ACL before per-resource ACL.
+	authorizer func(pki.Identity, string) error
 	// virtDial, when non-nil, is used to dial virtual addresses (type "virt").
 	// It is set via SetVirtDial after VSMgr is initialised in the service layer.
 	virtDial func(string) (net.Conn, error)
@@ -66,6 +74,7 @@ func New(host libp2phost.Host, resources []config.ResourceConfig, peerIdentity f
 	svc := &Service{
 		host:         host,
 		resources:    make(map[string]config.ResourceConfig, len(resources)),
+		active:       make(map[network.Stream]activeTunnelStream),
 		peerIdentity: peerIdentity,
 	}
 	for _, r := range resources {
@@ -80,6 +89,64 @@ func New(host libp2phost.Host, resources []config.ResourceConfig, peerIdentity f
 // initialised, before any tunnel streams arrive.
 func (s *Service) SetVirtDial(fn func(string) (net.Conn, error)) {
 	s.virtDial = fn
+}
+
+// SetAuthorizer configures a receiver-side authorizer checked on every incoming
+// tunnel stream before per-resource ACL rules.
+func (s *Service) SetAuthorizer(fn func(pki.Identity, string) error) {
+	s.mu.Lock()
+	s.authorizer = fn
+	s.mu.Unlock()
+}
+
+// EnforceAuthorizer re-evaluates all active inbound tunnel streams against the
+// current authorizer and resets any stream that is no longer permitted.
+func (s *Service) EnforceAuthorizer() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	authorizer := s.authorizer
+	if authorizer == nil || len(s.active) == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	type activeEntry struct {
+		stream network.Stream
+		meta   activeTunnelStream
+	}
+	snapshot := make([]activeEntry, 0, len(s.active))
+	for st, meta := range s.active {
+		snapshot = append(snapshot, activeEntry{stream: st, meta: meta})
+	}
+	s.mu.RUnlock()
+
+	for _, item := range snapshot {
+		if err := authorizer(item.meta.identity, item.meta.resourceName); err != nil {
+			log.WithError(err).WithFields(log.Fields{
+				"peer_name": item.meta.identity.PeerName,
+				"resource":  item.meta.resourceName,
+			}).Warn("pnet tunnel closing active stream due to acl")
+			_ = item.stream.Reset()
+		}
+	}
+}
+
+func (s *Service) trackActiveStream(stream network.Stream, identity pki.Identity, resourceName string) func(pki.Identity, string) error {
+	s.mu.Lock()
+	if s.active == nil {
+		s.active = make(map[network.Stream]activeTunnelStream)
+	}
+	s.active[stream] = activeTunnelStream{identity: identity, resourceName: resourceName}
+	authorizer := s.authorizer
+	s.mu.Unlock()
+	return authorizer
+}
+
+func (s *Service) untrackActiveStream(stream network.Stream) {
+	s.mu.Lock()
+	delete(s.active, stream)
+	s.mu.Unlock()
 }
 
 // UpdateResources atomically replaces the resource map (called after remote
@@ -117,7 +184,26 @@ func (s *Service) handleStream(stream network.Stream) {
 		return
 	}
 	_ = stream.SetDeadline(time.Time{})
+	req.ResourceName = strings.TrimSpace(req.ResourceName)
+	if req.ResourceName == "" {
+		log.WithFields(fields).Warn("pnet tunnel empty resource name")
+		writeTunnelResponse(stream, tunnelResponse{OK: false, Error: "resource name is required"}, fields, "empty resource name")
+		return
+	}
 	fields["resource"] = req.ResourceName
+
+	s.mu.RLock()
+	authorizer := s.authorizer
+	s.mu.RUnlock()
+
+	if authorizer != nil {
+		if err := authorizer(identity, req.ResourceName); err != nil {
+			fields["reason"] = err.Error()
+			log.WithFields(fields).Warn("pnet tunnel access denied by acl")
+			writeTunnelResponse(stream, tunnelResponse{OK: false, Error: err.Error()}, fields, "access denied")
+			return
+		}
+	}
 
 	s.mu.RLock()
 	res, exists := s.resources[req.ResourceName]
@@ -133,6 +219,17 @@ func (s *Service) handleStream(stream network.Stream) {
 		log.WithFields(fields).Warn("pnet tunnel access denied")
 		writeTunnelResponse(stream, tunnelResponse{OK: false, Error: err.Error()}, fields, "access denied")
 		return
+	}
+
+	authorizer = s.trackActiveStream(stream, identity, req.ResourceName)
+	defer s.untrackActiveStream(stream)
+	if authorizer != nil {
+		if err := authorizer(identity, req.ResourceName); err != nil {
+			fields["reason"] = err.Error()
+			log.WithFields(fields).Warn("pnet tunnel access denied by acl")
+			writeTunnelResponse(stream, tunnelResponse{OK: false, Error: err.Error()}, fields, "access denied")
+			return
+		}
 	}
 
 	conn, err := s.dialTarget(res)

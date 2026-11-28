@@ -289,7 +289,10 @@ func TestCenterPushesProxyConfigToNode(t *testing.T) {
 	// Simulate member-sync config delivery: center builds supplement for node1 and
 	// node1 applies the merged config (in production this is triggered by
 	// memberSyncManager.processRegistryRecord detecting node1 as a new peer).
-	supplement := center.runtime.buildConfigSupplement("node1")
+	supplement, err := center.runtime.buildConfigSupplement("node1")
+	if err != nil {
+		t.Fatalf("buildConfigSupplement: %v", err)
+	}
 	node1.runtime.applyMergedConfig(ctx, configmerge.Merge(node1.runtime.cfg, supplement), "member-sync:center")
 
 	// ── Verify ftun listener is running ────────────────────────────────────
@@ -382,7 +385,10 @@ func TestCenterPushSocks5ThenReload(t *testing.T) {
 	node1.mustStart(t, ctx)
 
 	// Deliver initial socks5 config via simulated member-sync push.
-	supplement := center.runtime.buildConfigSupplement("node1")
+	supplement, err := center.runtime.buildConfigSupplement("node1")
+	if err != nil {
+		t.Fatalf("buildConfigSupplement: %v", err)
+	}
 	node1.runtime.applyMergedConfig(ctx, configmerge.Merge(node1.runtime.cfg, supplement), "member-sync:center")
 
 	// Verify socks5 started.
@@ -417,7 +423,10 @@ func TestCenterPushSocks5ThenReload(t *testing.T) {
 	}
 
 	// Simulate member-sync config push after file update.
-	supplement2 := center.runtime.buildConfigSupplement("node1")
+	supplement2, err := center.runtime.buildConfigSupplement("node1")
+	if err != nil {
+		t.Fatalf("buildConfigSupplement: %v", err)
+	}
 	node1.runtime.applyMergedConfig(ctx, configmerge.Merge(node1.runtime.cfg, supplement2), "member-sync:center")
 
 	pm.mu.Lock()
@@ -477,7 +486,10 @@ func TestCenterPushHttpTunThenReload(t *testing.T) {
 	node1.mustStart(t, ctx)
 
 	// First delivery: start httptun server.
-	supplement := center.runtime.buildConfigSupplement("node1")
+	supplement, err := center.runtime.buildConfigSupplement("node1")
+	if err != nil {
+		t.Fatalf("buildConfigSupplement: %v", err)
+	}
 	node1.runtime.applyMergedConfig(ctx, configmerge.Merge(node1.runtime.cfg, supplement), "member-sync:center")
 
 	var serverAddr string
@@ -507,7 +519,10 @@ func TestCenterPushHttpTunThenReload(t *testing.T) {
 	if err := os.WriteFile(node1YMLPath, []byte("{}\n"), 0o644); err != nil {
 		t.Fatalf("overwrite node1.yml: %v", err)
 	}
-	supplement2 := center.runtime.buildConfigSupplement("node1")
+	supplement2, err := center.runtime.buildConfigSupplement("node1")
+	if err != nil {
+		t.Fatalf("buildConfigSupplement: %v", err)
+	}
 	node1.runtime.applyMergedConfig(ctx, configmerge.Merge(node1.runtime.cfg, supplement2), "member-sync:center")
 
 	pm.mu.Lock()

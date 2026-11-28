@@ -48,6 +48,7 @@ const (
 	maxYAMLBodyBytes     = 1 << 20
 	pingTimeout          = 5 * time.Second
 	groupTemplateDirName = "_groups"
+	aclFileName          = "_acl.yml"
 	redactedPlaceholder  = "[REDACTED]"
 	cspPolicy            = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
 )
@@ -711,12 +712,19 @@ func (s *Server) handleConfigsList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConfigsValidate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		Scope   string `json:"scope"`
 		Content string `json:"content"`
 	}
 	if !decodeJSONBody(w, r, maxYAMLBodyBytes, &req) {
 		return
 	}
-	if err := config.ValidateSupplement([]byte(req.Content)); err != nil {
+	var err error
+	if strings.TrimSpace(req.Scope) == "acl" {
+		err = config.ValidateACLFile([]byte(req.Content))
+	} else {
+		err = config.ValidateSupplement([]byte(req.Content))
+	}
+	if err != nil {
 		writeAPIJSON(w, http.StatusOK, ConfigValidateResponse{Valid: false, Error: err.Error()})
 		return
 	}
@@ -751,8 +759,14 @@ func (s *Server) handleConfigsWrite(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, maxYAMLBodyBytes, &req) {
 		return
 	}
-	if err := config.ValidateSupplement([]byte(req.Content)); err != nil {
-		writeAPIError(w, http.StatusBadRequest, err.Error())
+	var validateErr error
+	if scope == "acl" {
+		validateErr = config.ValidateACLFile([]byte(req.Content))
+	} else {
+		validateErr = config.ValidateSupplement([]byte(req.Content))
+	}
+	if validateErr != nil {
+		writeAPIError(w, http.StatusBadRequest, validateErr.Error())
 		return
 	}
 	resp, err := s.backend.WriteConfig(r.Context(), scope, name, req.Content)
@@ -808,6 +822,11 @@ func validateScopeAndName(scope, name string, allowControl bool) error {
 	case "node", "group":
 		if !ValidateConfigName(name) {
 			return fmt.Errorf("%w: must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ without '..' or trailing '.'", ErrInvalidName)
+		}
+		return nil
+	case "acl":
+		if name != aclFileName {
+			return fmt.Errorf("%w: acl config name must be %s", ErrInvalidName, aclFileName)
 		}
 		return nil
 	case "control":
@@ -876,6 +895,7 @@ type ConfigStore struct {
 	ControlConfigPath string
 	HasConfigAdmin    bool
 	OnNodeChanged     func(ctx context.Context, peerName string) error
+	OnACLChanged      func(ctx context.Context) error
 }
 
 // openConfigRoot opens cs.ConfigDir as an os.Root while rejecting symlinks on
@@ -1008,6 +1028,9 @@ func (cs *ConfigStore) List() (ConfigListResponse, error) {
 		return ConfigListResponse{}, err
 	}
 	resp.Nodes = nodes
+	if aclInfo, err := root.Lstat(aclFileName); err == nil && aclInfo.Mode().IsRegular() {
+		resp.HasACL = true
+	}
 
 	if err := checkGroupDirNoSymlink(root); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -1061,8 +1084,126 @@ func listYAMLDirInRoot(root *os.Root, dirRel, labelPrefix string) ([]ConfigListI
 	return out, nil
 }
 
-// Read returns the content of a node, group, or redacted control config file.
+// ReadACL safely reads <ConfigDir>/_acl.yml while rejecting symlinks.
+func (cs *ConfigStore) ReadACL() (ConfigFileResponse, error) {
+	root, _, err := cs.openConfigRoot(false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ConfigFileResponse{}, fmt.Errorf("%w: %s", ErrNotFound, aclFileName)
+		}
+		return ConfigFileResponse{}, err
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(aclFileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ConfigFileResponse{}, fmt.Errorf("%w: %s", ErrNotFound, aclFileName)
+		}
+		return ConfigFileResponse{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ConfigFileResponse{}, ErrSymlink
+	}
+	if !info.Mode().IsRegular() {
+		return ConfigFileResponse{}, fmt.Errorf("%w: not a regular file", ErrInvalidName)
+	}
+	f, err := root.Open(aclFileName)
+	if err != nil {
+		return ConfigFileResponse{}, err
+	}
+	defer f.Close()
+	data, err := readFileCapped(f, maxYAMLBodyBytes)
+	if err != nil {
+		return ConfigFileResponse{}, err
+	}
+	return ConfigFileResponse{
+		Scope:     "acl",
+		Name:      aclFileName,
+		PathLabel: aclFileName,
+		ReadOnly:  false,
+		Content:   string(data),
+	}, nil
+}
+
+// WriteACL validates and atomically writes <ConfigDir>/_acl.yml.
+func (cs *ConfigStore) WriteACL(ctx context.Context, content string) (ConfigWriteResponse, error) {
+	if err := config.ValidateACLFile([]byte(content)); err != nil {
+		return ConfigWriteResponse{}, err
+	}
+	root, baseAbs, err := cs.openConfigRoot(true)
+	if err != nil {
+		return ConfigWriteResponse{}, err
+	}
+	defer root.Close()
+
+	if info, err := root.Lstat(aclFileName); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return ConfigWriteResponse{}, ErrSymlink
+		}
+		if info.IsDir() {
+			return ConfigWriteResponse{}, fmt.Errorf("%w: target is a directory", ErrInvalidName)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ConfigWriteResponse{}, err
+	}
+
+	target := filepath.Join(baseAbs, aclFileName)
+	if err := enroll.WriteFileAtomic(target, []byte(content), 0o600); err != nil {
+		return ConfigWriteResponse{}, err
+	}
+	resp := ConfigWriteResponse{Saved: true}
+	if cs.HasConfigAdmin && cs.OnACLChanged != nil {
+		if err := cs.OnACLChanged(ctx); err != nil {
+			resp.PushError = err.Error()
+		} else {
+			resp.Pushed = true
+		}
+	}
+	return resp, nil
+}
+
+// DeleteACL safely removes <ConfigDir>/_acl.yml.
+func (cs *ConfigStore) DeleteACL(ctx context.Context) error {
+	root, _, err := cs.openConfigRoot(false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s", ErrNotFound, aclFileName)
+		}
+		return err
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(aclFileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s", ErrNotFound, aclFileName)
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlink
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: not a regular file", ErrInvalidName)
+	}
+	if err := root.Remove(aclFileName); err != nil {
+		return err
+	}
+	if cs.HasConfigAdmin && cs.OnACLChanged != nil {
+		_ = cs.OnACLChanged(ctx)
+	}
+	return nil
+}
+
+// Read returns the content of a node, group, acl, or redacted control config file.
 func (cs *ConfigStore) Read(scope, name string) (ConfigFileResponse, error) {
+	if scope == "acl" {
+		if name != aclFileName {
+			return ConfigFileResponse{}, ErrInvalidName
+		}
+		return cs.ReadACL()
+	}
 	if scope == "control" {
 		if strings.TrimSpace(cs.ControlConfigPath) == "" {
 			return ConfigFileResponse{}, ErrNotFound
@@ -1146,10 +1287,16 @@ func (cs *ConfigStore) Read(scope, name string) (ConfigFileResponse, error) {
 	}, nil
 }
 
-// Write validates and atomically writes a node or group YAML file.
+// Write validates and atomically writes a node, group, or acl YAML file.
 func (cs *ConfigStore) Write(ctx context.Context, scope, name, content string) (ConfigWriteResponse, error) {
 	if scope == "control" {
 		return ConfigWriteResponse{}, ErrReadOnly
+	}
+	if scope == "acl" {
+		if name != aclFileName {
+			return ConfigWriteResponse{}, ErrInvalidName
+		}
+		return cs.WriteACL(ctx, content)
 	}
 	if err := config.ValidateSupplement([]byte(content)); err != nil {
 		return ConfigWriteResponse{}, err
@@ -1204,10 +1351,16 @@ func (cs *ConfigStore) Write(ctx context.Context, scope, name, content string) (
 	return resp, nil
 }
 
-// Delete safely removes a node or group YAML file.
+// Delete safely removes a node, group, or acl YAML file.
 func (cs *ConfigStore) Delete(ctx context.Context, scope, name string) error {
 	if scope == "control" {
 		return ErrReadOnly
+	}
+	if scope == "acl" {
+		if name != aclFileName {
+			return ErrInvalidName
+		}
+		return cs.DeleteACL(ctx)
 	}
 	rel, err := relConfigPath(scope, name)
 	if err != nil {

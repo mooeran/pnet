@@ -20,22 +20,47 @@ import (
 )
 
 type session struct {
-	peerID libp2ppeer.ID
-	stream network.Stream
-	client *net.IPNet
+	peerID   libp2ppeer.ID
+	identity pki.Identity
+	stream   network.Stream
+	client   *net.IPNet
 }
 
 type gatewayHub struct {
-	mu       sync.RWMutex
-	sessions map[string]*session // client IP string -> session
-	tun      *tunDevice
-	closed   atomic.Bool
+	mu         sync.RWMutex
+	sessions   map[string]*session // client IP string -> session
+	tun        *tunDevice
+	authorizer func(pki.Identity) error
+	closed     atomic.Bool
 }
 
-func newGatewayHub(tun *tunDevice) *gatewayHub {
+func newGatewayHub(tun *tunDevice, authorizer func(pki.Identity) error) *gatewayHub {
 	return &gatewayHub{
-		sessions: make(map[string]*session),
-		tun:      tun,
+		sessions:   make(map[string]*session),
+		tun:        tun,
+		authorizer: authorizer,
+	}
+}
+
+func (h *gatewayHub) enforceAuthorizer() {
+	if h == nil || h.authorizer == nil {
+		return
+	}
+	h.mu.RLock()
+	snapshot := make([]*session, 0, len(h.sessions))
+	for _, sess := range h.sessions {
+		snapshot = append(snapshot, sess)
+	}
+	h.mu.RUnlock()
+
+	for _, sess := range snapshot {
+		if err := h.authorizer(sess.identity); err != nil {
+			log.WithError(err).WithFields(log.Fields{
+				"peername": sess.identity.PeerName,
+				"peerid":   sess.peerID,
+			}).Warn("vpn gateway closing active session due to acl")
+			_ = sess.stream.Reset()
+		}
 	}
 }
 
@@ -110,13 +135,19 @@ func packetDestIPv4(pkt []byte) string {
 	return net.IP(pkt[16:20]).To4().String()
 }
 
-func runGatewayStream(ctx context.Context, hub *gatewayHub, stream network.Stream, cfg config.VpnConfig, peerIdentity func(libp2ppeer.ID) (pki.Identity, bool)) {
+func runGatewayStream(ctx context.Context, hub *gatewayHub, stream network.Stream, cfg config.VpnConfig, peerIdentity func(libp2ppeer.ID) (pki.Identity, bool), authorizer func(pki.Identity) error) {
 	defer stream.Close()
 	remote := stream.Conn().RemotePeer()
 	identity, ok := peerIdentity(remote)
 	if !ok {
 		writeConnectResponse(stream, ConnectResponse{OK: false, Error: "peer identity not verified"})
 		return
+	}
+	if authorizer != nil {
+		if err := authorizer(identity); err != nil {
+			writeConnectResponse(stream, ConnectResponse{OK: false, Error: err.Error()})
+			return
+		}
 	}
 	if !gatewayAllowsPeer(cfg, identity.PeerName) {
 		writeConnectResponse(stream, ConnectResponse{OK: false, Error: "peer not allowed"})
@@ -134,11 +165,17 @@ func runGatewayStream(ctx context.Context, hub *gatewayHub, stream network.Strea
 		return
 	}
 	clientKey := clientNet.IP.String()
-	if err := hub.register(clientKey, &session{peerID: remote, stream: stream, client: clientNet}); err != nil {
+	if err := hub.register(clientKey, &session{peerID: remote, identity: identity, stream: stream, client: clientNet}); err != nil {
 		writeConnectResponse(stream, ConnectResponse{OK: false, Error: err.Error()})
 		return
 	}
 	defer hub.unregister(clientKey)
+	if authorizer != nil {
+		if err := authorizer(identity); err != nil {
+			writeConnectResponse(stream, ConnectResponse{OK: false, Error: err.Error()})
+			return
+		}
+	}
 
 	mtu, _ := hub.tun.MTU()
 	resp := ConnectResponse{OK: true, ServerAddr: cfg.Address, MTU: mtu}
@@ -209,7 +246,7 @@ func packetFromClient(pkt []byte, clientNet *net.IPNet) bool {
 	return clientNet.Contains(src)
 }
 
-func startGateway(ctx context.Context, host libp2phost.Host, cfg config.VpnConfig, peerIdentity func(libp2ppeer.ID) (pki.Identity, bool)) (*gatewayHub, error) {
+func startGateway(ctx context.Context, host libp2phost.Host, cfg config.VpnConfig, peerIdentity func(libp2ppeer.ID) (pki.Identity, bool), authorizer func(pki.Identity) error) (*gatewayHub, error) {
 	mtu := cfg.MTU
 	if mtu <= 0 {
 		mtu = 1420
@@ -245,11 +282,11 @@ func startGateway(ctx context.Context, host libp2phost.Host, cfg config.VpnConfi
 			log.WithError(err).Warn("vpn gateway NAT setup failed")
 		}
 	}
-	hub := newGatewayHub(dev)
+	hub := newGatewayHub(dev, authorizer)
 	go hub.runTUNReader(ctx)
 
 	handler := func(stream network.Stream) {
-		go runGatewayStream(ctx, hub, stream, cfg, peerIdentity)
+		go runGatewayStream(ctx, hub, stream, cfg, peerIdentity, authorizer)
 	}
 	host.SetStreamHandler(ProtocolID, handler)
 	log.WithField("interface", name).Info("vpn gateway started")

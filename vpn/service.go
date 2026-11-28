@@ -23,7 +23,7 @@ type Service struct {
 }
 
 // Start creates VPN according to cfg. Only one role per process instance.
-func Start(ctx context.Context, host libp2phost.Host, cfg config.VpnConfig, p2p config.P2PConfig, hostAddrs []string, resolver PeerResolver, registry RegistryAddrsProvider, peerIdentity func(libp2ppeer.ID) (pki.Identity, bool)) (*Service, error) {
+func Start(ctx context.Context, host libp2phost.Host, cfg config.VpnConfig, p2p config.P2PConfig, hostAddrs []string, resolver PeerResolver, registry RegistryAddrsProvider, peerIdentity func(libp2ppeer.ID) (pki.Identity, bool), authorizer func(pki.Identity) error) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -37,7 +37,7 @@ func Start(ctx context.Context, host libp2phost.Host, cfg config.VpnConfig, p2p 
 		}
 		svc.client = c
 	case "gateway":
-		h, err := startGateway(ctx, host, cfg, peerIdentity)
+		h, err := startGateway(ctx, host, cfg, peerIdentity, authorizer)
 		if err != nil {
 			return nil, err
 		}
@@ -46,6 +46,20 @@ func Start(ctx context.Context, host libp2phost.Host, cfg config.VpnConfig, p2p 
 		return nil, fmt.Errorf("vpn.role must be client or gateway, got %q", cfg.Role)
 	}
 	return svc, nil
+}
+
+// EnforceAuthorizer re-evaluates all active VPN gateway sessions against the
+// current authorizer and resets any session that is no longer permitted.
+func (s *Service) EnforceAuthorizer() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	gw := s.gateway
+	s.mu.Unlock()
+	if gw != nil {
+		gw.enforceAuthorizer()
+	}
 }
 
 // RefreshRegistryExcludes updates P2P exclude host routes from the latest registry snapshot.

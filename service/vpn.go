@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"pnet/config"
 	"pnet/pki"
@@ -13,7 +14,7 @@ import (
 )
 
 type vpnService struct {
-	svc *vpn.Service
+	svc atomic.Pointer[vpn.Service]
 }
 
 func startVpn(ctx context.Context, cfg config.VpnConfig, p2p config.P2PConfig, runtime *nodeRuntime) (*vpnService, error) {
@@ -54,24 +55,38 @@ func startVpn(ctx context.Context, cfg config.VpnConfig, p2p config.P2PConfig, r
 	}
 	svc, err := vpn.Start(ctx, runtime.host, cfg, p2p, hostAddrs, resolver, registry, func(id libp2ppeer.ID) (pki.Identity, bool) {
 		return runtime.verifiedPeers.VerifiedIdentity(id)
-	})
+	}, runtime.authorizeInboundVPN)
 	if err != nil {
 		return nil, err
 	}
-	return &vpnService{svc: svc}, nil
+	vs := &vpnService{}
+	vs.svc.Store(svc)
+	return vs, nil
 }
 
 func (s *vpnService) refreshRegistryExcludes() {
-	if s == nil || s.svc == nil {
+	if s == nil {
 		return
 	}
-	s.svc.RefreshRegistryExcludes()
+	if svc := s.svc.Load(); svc != nil {
+		svc.RefreshRegistryExcludes()
+	}
+}
+
+func (s *vpnService) enforceAuthorizer() {
+	if s == nil {
+		return
+	}
+	if svc := s.svc.Load(); svc != nil {
+		svc.EnforceAuthorizer()
+	}
 }
 
 func (s *vpnService) close() {
-	if s == nil || s.svc == nil {
+	if s == nil {
 		return
 	}
-	s.svc.Close()
-	s.svc = nil
+	if svc := s.svc.Swap(nil); svc != nil {
+		svc.Close()
+	}
 }

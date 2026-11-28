@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"pnet/configmerge"
 	"pnet/enroll"
 	"pnet/webui"
 
@@ -20,6 +21,7 @@ type webuiBackend struct {
 	enrollSrv   *enroll.Server
 	store       *webui.ConfigStore
 	publishHook func(ctx context.Context, peerName string) error
+	aclHook     func(ctx context.Context) error
 }
 
 func newWebUIBackend(baseCtx context.Context, r *nodeRuntime, enrollSrv *enroll.Server, configPath string) *webuiBackend {
@@ -39,6 +41,9 @@ func newWebUIBackend(baseCtx context.Context, r *nodeRuntime, enrollSrv *enroll.
 		OnNodeChanged: func(_ context.Context, peerName string) error {
 			return b.publishNodeConfig(peerName)
 		},
+		OnACLChanged: func(_ context.Context) error {
+			return b.publishACLConfig()
+		},
 	}
 	return b
 }
@@ -51,6 +56,28 @@ func (b *webuiBackend) publishNodeConfig(peerName string) error {
 		return nil
 	}
 	return b.runtime.memberSyncMgr.publishTargetConfigIfChanged(b.baseCtx, peerName)
+}
+
+func (b *webuiBackend) publishACLConfig() error {
+	if b.aclHook != nil {
+		return b.aclHook(b.baseCtx)
+	}
+	if !b.runtime.identity.HasRole("config-admin") {
+		return nil
+	}
+	if b.runtime.memberSyncMgr == nil {
+		supplement, err := b.runtime.buildConfigSupplement(b.runtime.identity.PeerName)
+		if err != nil {
+			return err
+		}
+		merged := configmerge.Merge(b.runtime.cfg, supplement)
+		b.runtime.applyMergedConfig(b.baseCtx, merged, "config-dir:self")
+		return nil
+	}
+	if err := b.runtime.memberSyncMgr.publishTargetConfigIfChanged(b.baseCtx, b.runtime.identity.PeerName); err != nil {
+		return err
+	}
+	return b.runtime.memberSyncMgr.publishAllKnownConfigs(b.baseCtx)
 }
 
 func startWebUIServer(ctx context.Context, r *nodeRuntime, enrollSrv *enroll.Server, configPath string) (*webui.Server, error) {

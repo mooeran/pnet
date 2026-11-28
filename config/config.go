@@ -225,6 +225,7 @@ type P2PConfig struct {
 	RelayPeerNames []string `yaml:"relay_peernames,omitempty"`
 
 	Policy       PolicyConfig       `yaml:"policy,omitempty"`
+	ACL          *ACLConfig         `yaml:"acl,omitempty"`
 	RelayService RelayServiceConfig `yaml:"relay_service,omitempty"`
 	// ConfigDir is the directory where per-peername config files are stored.
 	// When a peer requests config, this node looks for <ConfigDir>/<peername>.yml
@@ -524,6 +525,9 @@ func (c *Config) Validate() error {
 	}
 	if c.VirtualNetwork.BufferSize < 0 || c.VirtualNetwork.BufferSize > MaxVirtualNetworkBufferSize {
 		return fmt.Errorf("virtual_network.buffer_size must be between 0 and %d", MaxVirtualNetworkBufferSize)
+	}
+	if err := c.P2P.ACL.Validate(); err != nil {
+		return err
 	}
 	if _, err := c.P2P.TunnelIdlePolicy(); err != nil {
 		return err

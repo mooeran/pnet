@@ -31,6 +31,12 @@ const (
 // permissive defaults from cfg. If cfg.RelayService.Enabled is false, it
 // returns nil without error.
 func Start(host libp2phost.Host, cfg config.RelayServiceConfig) (*relayv2.Relay, error) {
+	return StartWithACL(host, cfg, nil)
+}
+
+// StartWithACL creates and starts a circuit-v2 relay with an optional ACLFilter
+// enforced on both reservation and circuit-connect requests.
+func StartWithACL(host libp2phost.Host, cfg config.RelayServiceConfig, acl relayv2.ACLFilter) (*relayv2.Relay, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
@@ -45,10 +51,14 @@ func Start(host libp2phost.Host, cfg config.RelayServiceConfig) (*relayv2.Relay,
 			log.WithFields(fields).Warn("pnet relay connection disconnected")
 		},
 	})
-	r, err := relayv2.New(host,
+	opts := []relayv2.Option{
 		relayv2.WithResources(res),
 		relayv2.WithMetricsTracer(relayLogTracer{}),
-	)
+	}
+	if acl != nil {
+		opts = append(opts, relayv2.WithACL(acl))
+	}
+	r, err := relayv2.New(host, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("start relay service: %w", err)
 	}

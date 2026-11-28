@@ -32,7 +32,10 @@ func TestBuildConfigSupplement_NoConfigDir(t *testing.T) {
 		},
 	}
 	rt := newMinimalRuntime(cfg, "me")
-	got := rt.buildConfigSupplement("me")
+	got, err := rt.buildConfigSupplement("me")
+	if err != nil {
+		t.Fatalf("buildConfigSupplement: %v", err)
+	}
 	if len(got.Resources) != 0 {
 		t.Errorf("expected no resources, got %d", len(got.Resources))
 	}
@@ -87,7 +90,10 @@ reverse_proxy:
 		},
 	}
 	rt := newMinimalRuntime(cfg, "me")
-	got := rt.buildConfigSupplement("alice")
+	got, err := rt.buildConfigSupplement("alice")
+	if err != nil {
+		t.Fatalf("buildConfigSupplement: %v", err)
+	}
 	if len(got.P2P.ExternalAddrs) != 1 || got.P2P.ExternalAddrs[0] != "/ip4/203.0.113.10/tcp/4101" {
 		t.Errorf("expected external_addrs in supplement, got %+v", got.P2P.ExternalAddrs)
 	}
@@ -129,7 +135,10 @@ func TestBuildConfigSupplement_MissingFile(t *testing.T) {
 		P2P: config.P2PConfig{ConfigDir: dir},
 	}
 	rt := newMinimalRuntime(cfg, "me")
-	got := rt.buildConfigSupplement("nobody")
+	got, err := rt.buildConfigSupplement("nobody")
+	if err != nil {
+		t.Fatalf("buildConfigSupplement: %v", err)
+	}
 	if len(got.Resources) != 0 {
 		t.Errorf("expected no resources for missing file, got %d", len(got.Resources))
 	}
@@ -146,7 +155,10 @@ func TestSelfSyncDoesNotMutateCfg(t *testing.T) {
 		},
 	}
 	rt := newMinimalRuntime(cfg, "me")
-	got := rt.buildConfigSupplement("me")
+	got, err := rt.buildConfigSupplement("me")
+	if err != nil {
+		t.Fatalf("buildConfigSupplement: %v", err)
+	}
 	if len(got.P2P.Policy.DeniedPeerNames) != 0 {
 		t.Fatalf("config supplement unexpectedly contains policy: %+v", got.P2P.Policy)
 	}
