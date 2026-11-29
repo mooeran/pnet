@@ -99,11 +99,12 @@ func TestForceApproveFailurePreservesOldNode(t *testing.T) {
 }
 
 func TestAdminSaveFailureRollsBack(t *testing.T) {
-	for _, op := range []string{"revoke", "reject", "delete-key"} {
+	for _, op := range []string{"revoke", "set-groups", "reject", "delete-key"} {
 		t.Run(op, func(t *testing.T) {
-			s := newTestEnvWithListener(t, false).srv
+			env := newTestEnvWithListener(t, false)
+			s := env.srv
 			resp := submitLocal(t, s, "node1", "")
-			if op == "revoke" {
+			if op == "revoke" || op == "set-groups" {
 				if _, err := s.Approve(resp.ID, nil, false); err != nil {
 					t.Fatal(err)
 				}
@@ -117,6 +118,8 @@ func TestAdminSaveFailureRollsBack(t *testing.T) {
 			switch op {
 			case "revoke":
 				_, err = s.Revoke("node1")
+			case "set-groups":
+				_, err = s.UpdateGroups("node1", []string{"ci"})
 			case "reject":
 				err = s.Reject(resp.ID, "test")
 			case "delete-key":
@@ -125,8 +128,11 @@ func TestAdminSaveFailureRollsBack(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected save failure")
 			}
-			if !reflect.DeepEqual(before, s.state) || len(s.currentCRL) != 0 {
-				t.Fatal("failed operation mutated state")
+			env.mu.Lock()
+			published := len(env.crls)
+			env.mu.Unlock()
+			if !reflect.DeepEqual(before, s.state) || len(s.currentCRL) != 0 || published != 0 {
+				t.Fatalf("failed operation mutated state or published CRL (published=%d)", published)
 			}
 		})
 	}

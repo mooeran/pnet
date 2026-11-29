@@ -24,6 +24,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	relayv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	libp2pping "github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	ma "github.com/multiformats/go-multiaddr"
@@ -131,6 +132,7 @@ func (r *centerRegistry) get(peerName string) (registryRecord, bool) {
 type nodeRuntime struct {
 	cfg           *config.Config
 	host          libp2phost.Host
+	identityMu    sync.RWMutex
 	identity      pki.Identity
 	caFiles       []string
 	crlFiles      []string
@@ -158,6 +160,11 @@ type nodeRuntime struct {
 	// Any event that requires an immediate boot_addr reconnect or announce
 	// sends a reason to this channel so a single goroutine owns boot-side IO.
 	bootRefreshCh chan bootRefreshReason
+	// certRenewWakeCh wakes certRenewLoop immediately when local revocation or
+	// boot handshake failures suggest an out-of-band certificate/group update.
+	certRenewWakeCh chan struct{}
+	// renewMu serializes certificate renewal attempts.
+	renewMu sync.Mutex
 	// tunnelSvc is the local tunnel resource service. Set from run.go after
 	// construction, before start() is called. UpdateResources is called after
 	// each successful remote config merge.
@@ -196,19 +203,20 @@ type verifiedIdentityChainVerifier interface {
 
 func newNodeRuntime(cfg *config.Config, host libp2phost.Host, identity pki.Identity, verifiedPeers verifiedIdentityProvider) *nodeRuntime {
 	r := &nodeRuntime{
-		cfg:            cfg,
-		host:           host,
-		identity:       identity,
-		caFiles:        append([]string(nil), cfg.P2P.CAFiles...),
-		crlFiles:       append([]string(nil), cfg.P2P.Policy.CRLFiles...),
-		registry:       newCenterRegistry(),
-		verifiedPeers:  verifiedPeers,
-		mergedCfg:      cfg,
-		policy:         cfg.P2P.Policy,
-		acl:            cfg.P2P.ACL.Clone(),
-		relayRefreshCh: make(chan struct{}, 1),
-		bootRefreshCh:  make(chan bootRefreshReason, 4),
-		hostAlias:      newHostAliasResolver(),
+		cfg:             cfg,
+		host:            host,
+		identity:        cloneIdentity(identity),
+		caFiles:         append([]string(nil), cfg.P2P.CAFiles...),
+		crlFiles:        append([]string(nil), cfg.P2P.Policy.CRLFiles...),
+		registry:        newCenterRegistry(),
+		verifiedPeers:   verifiedPeers,
+		mergedCfg:       cfg,
+		policy:          cfg.P2P.Policy,
+		acl:             cfg.P2P.ACL.Clone(),
+		relayRefreshCh:  make(chan struct{}, 1),
+		bootRefreshCh:   make(chan bootRefreshReason, 4),
+		certRenewWakeCh: make(chan struct{}, 1),
+		hostAlias:       newHostAliasResolver(),
 	}
 	// Initialise the hash with the local config so the first remote config apply
 	// only triggers service reloads when the supplement actually changes
@@ -220,12 +228,100 @@ func newNodeRuntime(cfg *config.Config, host libp2phost.Host, identity pki.Ident
 	return r
 }
 
+func cloneIdentity(id pki.Identity) pki.Identity {
+	id.Groups = append([]string(nil), id.Groups...)
+	id.Roles = append([]string(nil), id.Roles...)
+	return id
+}
+
+func (r *nodeRuntime) currentIdentity() pki.Identity {
+	if r == nil {
+		return pki.Identity{}
+	}
+	r.identityMu.RLock()
+	id := cloneIdentity(r.identity)
+	r.identityMu.RUnlock()
+	return id
+}
+
+func (r *nodeRuntime) updateLocalIdentity(id pki.Identity) {
+	if r == nil {
+		return
+	}
+	cloned := cloneIdentity(id)
+	r.identityMu.Lock()
+	r.identity = cloned
+	r.identityMu.Unlock()
+}
+
+func (r *nodeRuntime) triggerCertRenewCheck() {
+	if r == nil || r.certRenewWakeCh == nil {
+		return
+	}
+	select {
+	case r.certRenewWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *nodeRuntime) triggerBootRefresh(reason bootRefreshReason) {
+	if r == nil || r.bootRefreshCh == nil {
+		return
+	}
+	select {
+	case r.bootRefreshCh <- reason:
+	default:
+	}
+}
+
+func (r *nodeRuntime) clearPeerDialBackoff(peerIDs ...libp2ppeer.ID) {
+	if r == nil || r.host == nil || len(peerIDs) == 0 {
+		return
+	}
+	sw, ok := r.host.Network().(*swarm.Swarm)
+	if !ok || sw == nil {
+		return
+	}
+	backoff := sw.Backoff()
+	if backoff == nil {
+		return
+	}
+	for _, pid := range peerIDs {
+		if pid != "" {
+			backoff.Clear(pid)
+		}
+	}
+}
+
+func (r *nodeRuntime) clearBootDialBackoff() {
+	if r == nil || r.cfg == nil || len(r.cfg.P2P.BootAddrs) == 0 {
+		return
+	}
+	bootInfos, err := parseBootAddrs(r.cfg.P2P.BootAddrs)
+	if err != nil || len(bootInfos) == 0 {
+		return
+	}
+	ids := make([]libp2ppeer.ID, 0, len(bootInfos))
+	for _, info := range bootInfos {
+		ids = append(ids, info.ID)
+	}
+	r.clearPeerDialBackoff(ids...)
+}
+
+func (r *nodeRuntime) registerSelf() {
+	if r == nil || r.registry == nil || r.host == nil {
+		return
+	}
+	r.registry.upsert(r.selfRecord())
+}
+
 func (r *nodeRuntime) loadInitialACLFromConfigDir() error {
 	if r == nil || r.cfg == nil || r.cfg.P2P.ACL != nil || strings.TrimSpace(r.cfg.P2P.ConfigDir) == "" {
 		return nil
 	}
-	if !r.identity.HasRole("config-admin") &&
-		!(r.cfg.P2P.ConfigSyncPeer != "" && strings.EqualFold(r.cfg.P2P.ConfigSyncPeer, r.identity.PeerName)) {
+	localID := r.currentIdentity()
+	if !localID.HasRole("config-admin") &&
+		!(r.cfg.P2P.ConfigSyncPeer != "" && strings.EqualFold(r.cfg.P2P.ConfigSyncPeer, localID.PeerName)) {
 		return nil
 	}
 	aclCfg, err := loadACLFile(r.cfg.P2P.ConfigDir)
@@ -274,7 +370,7 @@ func (r *nodeRuntime) start(ctx context.Context) error {
 	libp2pping.NewPingService(r.host)
 	// Every node serves resolve streams. Registry/config distribution is handled
 	// by memberSyncManager.
-	r.registry.upsert(r.selfRecord())
+	r.registerSelf()
 	r.host.SetStreamHandler(resolveProtocolID, r.handleResolveStream)
 	// Sweep any peer connection established during early host initialization
 	// before Notify/gater callbacks were wired.
@@ -285,10 +381,21 @@ func (r *nodeRuntime) start(ctx context.Context) error {
 		return nil
 	}
 	if err := r.connectBootAddrsWithTimeout(ctx, true); err != nil {
-		if !errors.Is(err, errNoBootAddrConnected) {
-			return err
+		if !errors.Is(err, errNoBootAddrConnected) && r.canAutoRenewStartup() {
+			if renewed, renewErr := r.tryStartupRenewCheck(ctx); renewErr != nil {
+				log.WithError(renewErr).Debug("pnet startup renew-check failed")
+			} else if renewed {
+				r.clearBootDialBackoff()
+				err = r.connectBootAddrsWithTimeout(ctx, true)
+			}
 		}
-		log.WithError(err).WithField("peername", r.identity.PeerName).Warn("pnet initial boot_addr connect failed; will retry in background")
+		if err != nil {
+			r.triggerCertRenewCheck()
+			if !errors.Is(err, errNoBootAddrConnected) {
+				return err
+			}
+			log.WithError(err).WithField("peername", r.currentIdentity().PeerName).Warn("pnet initial boot_addr connect failed; will retry in background")
+		}
 	}
 	// Start the relay tracker.  It uses relay_peernames from the local config
 	// initially; relayRefreshCh triggers a re-run after each config merge.
@@ -300,19 +407,11 @@ func (r *nodeRuntime) start(ctx context.Context) error {
 			bootPeerIDs[info.ID] = struct{}{}
 		}
 	}
-	// All reconnect triggers funnel into bootRefreshCh so the single boot
-	// connection loop handles them uniformly.
-	signalBootRefresh := func(reason bootRefreshReason) {
-		select {
-		case r.bootRefreshCh <- reason:
-		default:
-		}
-	}
 	r.host.Network().Notify(&network.NotifyBundle{
 		DisconnectedF: func(_ network.Network, conn network.Conn) {
 			r.clearVerifiedPeerIdentityIfNoActiveConn(conn)
 			if _, ok := bootPeerIDs[conn.RemotePeer()]; ok {
-				signalBootRefresh(bootRefreshReconnect)
+				r.triggerBootRefresh(bootRefreshReconnect)
 			}
 		},
 	})
@@ -335,10 +434,11 @@ func (r *nodeRuntime) ensureMemberSyncManager(ctx context.Context) error {
 }
 
 func (r *nodeRuntime) selfRecord() registryRecord {
+	localID := r.currentIdentity()
 	addrs, _ := addrInfoStrings(r.host.ID(), r.announcedAddrs(nil))
 	return registryRecord{
-		PeerName:  r.identity.PeerName,
-		Groups:    r.identity.Groups,
+		PeerName:  localID.PeerName,
+		Groups:    localID.Groups,
 		PeerID:    r.host.ID().String(),
 		Addrs:     addrs,
 		ExpiresAt: time.Now().Add(registryRecordTTL),
@@ -416,12 +516,14 @@ func (r *nodeRuntime) bootConnectionLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if err := r.connectBootAddrsWithTimeout(ctx, false); err != nil {
-				log.WithError(err).WithField("peername", r.identity.PeerName).Warn("pnet boot_addr maintenance failed")
+				r.triggerCertRenewCheck()
+				log.WithError(err).WithField("peername", r.currentIdentity().PeerName).Warn("pnet boot_addr maintenance failed")
 			}
 		case reason := <-r.bootRefreshCh:
 			if reason == bootRefreshAnnounceNow {
 				if err := r.connectBootAddrsWithTimeout(ctx, true); err != nil {
-					log.WithError(err).WithField("peername", r.identity.PeerName).Warn("pnet immediate boot_addr sync failed")
+					r.triggerCertRenewCheck()
+					log.WithError(err).WithField("peername", r.currentIdentity().PeerName).Warn("pnet immediate boot_addr sync failed")
 				}
 				continue
 			}
@@ -430,11 +532,25 @@ func (r *nodeRuntime) bootConnectionLoop(ctx context.Context) {
 			backoff := initialBackoff
 			for {
 				timer := time.NewTimer(backoff)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
+				announceNow := false
+			waitLoop:
+				for {
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case rsn := <-r.bootRefreshCh:
+						if rsn == bootRefreshAnnounceNow {
+							announceNow = true
+							timer.Stop()
+							break waitLoop
+						}
+					case <-timer.C:
+						break waitLoop
+					}
+				}
+				if announceNow {
+					backoff = initialBackoff
 				}
 				if err := r.connectBootAddrsWithTimeout(ctx, true); err == nil {
 					// Success: drain any stale signals, reset ticker and
@@ -443,7 +559,8 @@ func (r *nodeRuntime) bootConnectionLoop(ctx context.Context) {
 					ticker.Reset(registerCheckInterval)
 					break
 				}
-				log.WithField("peername", r.identity.PeerName).
+				r.triggerCertRenewCheck()
+				log.WithField("peername", r.currentIdentity().PeerName).
 					WithField("retry_in", backoff*2).
 					Warn("pnet reconnect boot_addr failed, will retry")
 				backoff *= 2
@@ -972,11 +1089,12 @@ func (r *nodeRuntime) authorizeInboundConnection(identity pki.Identity) error {
 		return err
 	}
 	acl := r.currentACL()
-	if !acl.AllowInboundConn(aclPeerFromIdentity(identity), aclPeerFromIdentity(r.identity)) {
+	localID := r.currentIdentity()
+	if !acl.AllowInboundConn(aclPeerFromIdentity(identity), aclPeerFromIdentity(localID)) {
 		if acl == nil {
-			return fmt.Errorf("peer %s does not share a group with local peer %s", identity.PeerName, r.identity.PeerName)
+			return fmt.Errorf("peer %s does not share a group with local peer %s", identity.PeerName, localID.PeerName)
 		}
-		return fmt.Errorf("peer %s is not allowed to connect to local peer %s by acl", identity.PeerName, r.identity.PeerName)
+		return fmt.Errorf("peer %s is not allowed to connect to local peer %s by acl", identity.PeerName, localID.PeerName)
 	}
 	return nil
 }
@@ -986,11 +1104,12 @@ func (r *nodeRuntime) authorizeInboundCapability(identity pki.Identity, cap stri
 		return err
 	}
 	acl := r.currentACL()
-	if !acl.AllowCapability(aclPeerFromIdentity(identity), aclPeerFromIdentity(r.identity), cap) {
+	localID := r.currentIdentity()
+	if !acl.AllowCapability(aclPeerFromIdentity(identity), aclPeerFromIdentity(localID), cap) {
 		if acl == nil {
-			return fmt.Errorf("peer %s does not share a group with local peer %s", identity.PeerName, r.identity.PeerName)
+			return fmt.Errorf("peer %s does not share a group with local peer %s", identity.PeerName, localID.PeerName)
 		}
-		return fmt.Errorf("peer %s is not allowed capability %q on local peer %s by acl", identity.PeerName, cap, r.identity.PeerName)
+		return fmt.Errorf("peer %s is not allowed capability %q on local peer %s by acl", identity.PeerName, cap, localID.PeerName)
 	}
 	return nil
 }

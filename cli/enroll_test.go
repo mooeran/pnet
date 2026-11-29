@@ -33,6 +33,9 @@ func TestOneArg(t *testing.T) {
 		{"flag only", []string{"approve", "--group", "g"}, "expected exactly one argument"},
 		{"two arguments", []string{"approve", "first", "second"}, "expected exactly one argument"},
 		{"flag after argument", []string{"approve", "code", "--group", "g"}, "flags must come before the argument"},
+		{"set-groups missing group", []string{"set-groups", "node1"}, "Required flag"},
+		{"set-groups missing arg", []string{"set-groups", "--group", "ops"}, "expected exactly one argument"},
+		{"set-groups flag after arg", []string{"set-groups", "--group", "ops", "node1", "--config", "pnet.yml"}, "flags must come before the argument"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := runEnroll(tc.args...)

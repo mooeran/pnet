@@ -122,6 +122,7 @@ acls: []
     activeTab: "nodes",
     pendingApproveId: null,
     revokeTargetPeer: null,
+    editingNodePeer: null,
     newFileScope: "node",
     applyGroupName: null,
     drawerReqSeq: 0,
@@ -280,22 +281,44 @@ acls: []
     state.lastRenderedFileKey = null;
     state.pendingApproveId = null;
     state.revokeTargetPeer = null;
+    state.editingNodePeer = null;
     state.applyGroupName = null;
     state.drawerReqSeq++;
 
     const clearText = [
       "brand-peername", "authkey-result-key", "authkey-result-cmd",
-      "join-cmd-preview", "apply-group-targets", "editor-filename"
+      "join-cmd-preview", "apply-group-targets", "editor-filename",
+      "edit-node-modal-title", "edit-node-groups-disabled-hint",
+      "approve-modal-title", "approve-conflict-box", "approve-template-hint",
+      "apply-group-title", "apply-group-desc", "node-count-label"
     ];
     clearText.forEach(id => { const el = $(id); if (el) el.textContent = ""; });
     const clearHtml = [
       "stats-grid", "nodes-tbody", "pending-tbody", "authkeys-tbody",
       "revoked-tbody", "settings-grid", "file-tree", "yaml-highlight",
-      "drawer-node-title", "drawer-node-body", "drawer-node-foot"
+      "drawer-node-title", "drawer-node-body", "drawer-node-foot",
+      "edit-node-group-chips", "approve-group-chips", "authkey-group-chips",
+      "revoke-modal-msg", "delete-file-msg"
     ];
     clearHtml.forEach(id => { const el = $(id); if (el) el.innerHTML = ""; });
-    const ta = $("yaml-textarea");
-    if (ta) ta.value = "";
+    [
+      "yaml-textarea", "edit-node-display-name", "edit-node-extra-groups",
+      "node-search", "approve-extra-groups", "authkey-extra-groups",
+      "authkey-desc", "join-name-input", "newfile-name"
+    ].forEach(id => {
+      const el = $(id);
+      if (el) el.value = "";
+    });
+    const grpFilter = $("node-group-filter");
+    if (grpFilter) grpFilter.innerHTML = `<option value="">全部分组</option>`;
+    const stFilter = $("node-status-filter");
+    if (stFilter) stFilter.value = "";
+    if ($("crl-pill")) $("crl-pill").textContent = "CRL #0";
+    if ($("crl-num-tag")) $("crl-num-tag").textContent = "CRL #0";
+    if ($("pending-badge")) {
+      $("pending-badge").textContent = "0";
+      $("pending-badge").classList.add("zero");
+    }
   }
 
   function enterLoginGate(errorMsg) {
@@ -553,7 +576,7 @@ acls: []
       if (st && n.status !== st) return false;
       if (grp && !(n.groups || []).includes(grp)) return false;
       if (q) {
-        const hay = `${n.peername} ${n.peerid} ${n.version || ""} ${n.conn_summary} ${n.hostname || ""} ${(n.remote_addrs || []).join(" ")}`.toLowerCase();
+        const hay = `${n.peername} ${n.display_name || ""} ${n.peerid} ${n.version || ""} ${n.conn_summary} ${n.hostname || ""} ${(n.remote_addrs || []).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -582,7 +605,13 @@ acls: []
         ? `<span class="tag green">✓ 已配置</span>`
         : `<span style="color:var(--ink-3)">无</span>`;
       const peerAttr = escapeHtml(n.peername);
-      const groupsHtml = (n.groups || []).map(g => `<span class="tag">${escapeHtml(g)}</span>`).join("") || `<span style="color:var(--ink-3)">-</span>`;
+      const primaryName = n.display_name ? n.display_name : n.peername;
+      const subText = n.display_name
+        ? `${n.peername} · ${shortPeerId(n.peerid)}`
+        : shortPeerId(n.peerid);
+      const groupsHtml =
+        ((n.groups || []).map(g => `<span class="tag">${escapeHtml(g)}</span>`).join("") || `<span style="color:var(--ink-3)">-</span>`) +
+        (n.pending_renew ? `<span class="tag amber" title="旧证书已吊销，等待客户端自动续签新分组证书">待重签</span>` : "");
       const canRevoke = state.enroll.enabled && !n.is_local && n.enrolled && n.status !== "revoked";
 
       return `
@@ -590,9 +619,9 @@ acls: []
           <td>
             <button type="button" class="node-link" data-action="drawer" data-peer="${peerAttr}">
               <span class="dot ${dotCls}"></span>
-              <span>${escapeHtml(n.peername)}</span>
+              <span>${escapeHtml(primaryName)}</span>
             </button>
-            <div class="node-sub">${escapeHtml(shortPeerId(n.peerid))}</div>
+            <div class="node-sub">${escapeHtml(subText)}</div>
           </td>
           <td><span class="tag ${statusTag}">${escapeHtml(statusLabel)}</span></td>
           <td>${verHtml}</td>
@@ -602,6 +631,7 @@ acls: []
           <td>${cfgTag}</td>
           <td>
             <div class="row-actions">
+              <button type="button" class="btn btn-sm btn-ghost" data-action="edit-node" data-peer="${peerAttr}">编辑</button>
               ${canEditYaml && !n.is_local && n.status !== "revoked"
                 ? `<button type="button" class="btn btn-sm" data-action="edit-yaml" data-peer="${peerAttr}">${n.has_config ? "编辑 YAML" : "+ YAML"}</button>`
                 : ""}
@@ -641,11 +671,14 @@ acls: []
     if (!n) return;
 
     const dotCls = n.status === "online" ? "online" : n.status === "revoked" ? "revoked" : "offline";
+    const titleLabel = n.display_name || n.peername;
     $("drawer-node-title").innerHTML = `
       <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap">
         <span class="dot ${dotCls}"></span>
-        <span>${escapeHtml(n.peername)}</span>
+        <span>${escapeHtml(titleLabel)}</span>
+        ${n.display_name ? `<span class="tag mono">${escapeHtml(n.peername)}</span>` : ""}
         ${(n.groups || []).map(g => `<span class="tag">${escapeHtml(g)}</span>`).join("")}
+        ${n.pending_renew ? `<span class="tag amber">待重签</span>` : ""}
       </span>
     `;
 
@@ -661,6 +694,8 @@ acls: []
 
     $("drawer-node-body").innerHTML = `
       <div class="kv-list" style="padding:0 0 14px">
+        <div class="kv-row"><span class="kv-key">显示名称</span><span class="kv-val">${escapeHtml(n.display_name || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">PeerName</span><span class="kv-val">${escapeHtml(n.peername || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">PeerID</span><span class="kv-val">${escapeHtml(n.peerid || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">客户端版本</span><span class="kv-val">${escapeHtml(n.version || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">主机 / 系统</span><span class="kv-val">${escapeHtml(hostOs)}</span></div>
@@ -678,6 +713,7 @@ acls: []
     const peerAttr = escapeHtml(n.peername);
     $("drawer-node-foot").innerHTML = `
       ${canRevoke ? `<button type="button" class="btn btn-danger" data-drawer-action="revoke" data-peer="${peerAttr}">吊销证书</button>` : ""}
+      <button type="button" class="btn" data-drawer-action="edit-node" data-peer="${peerAttr}">编辑名称/分组</button>
       ${!n.is_local && n.status !== "revoked" && canEditYaml
         ? `<button type="button" class="btn btn-primary" data-drawer-action="edit-yaml" data-peer="${peerAttr}">编辑 YAML 配置 →</button>`
         : `<button type="button" class="btn" data-close="node-drawer-backdrop">关闭</button>`}
@@ -788,7 +824,10 @@ acls: []
     } else {
       rBody.innerHTML = revoked.map(r => `
         <tr>
-          <td><strong>${escapeHtml(r.peername || "-")}</strong></td>
+          <td>
+            <strong>${escapeHtml(r.peername || "-")}</strong>
+            ${r.reason === "group-change" ? ` <span class="tag amber">变更分组</span>` : ""}
+          </td>
           <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${escapeHtml(r.serial)}</td>
           <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${escapeHtml(formatDateTime(r.revoked_at))}</td>
           <td class="mono" style="font-size:12.5px;color:var(--ink-3)">${escapeHtml(formatDateTime(r.not_after))}</td>
@@ -799,11 +838,20 @@ acls: []
 
   function renderGroupChips(containerId, defaultSelected) {
     const container = $(containerId);
-    const groups = getAvailableGroups();
+    const set = new Set(getAvailableGroups());
+    (defaultSelected || []).forEach(g => g && set.add(g));
+    const groups = [...set].sort();
     const defaults = new Set(defaultSelected || []);
     container.innerHTML = groups.map(g => `
       <button type="button" class="group-chip ${defaults.has(g) ? "selected" : ""}" data-group="${escapeHtml(g)}">${escapeHtml(g)}</button>
     `).join("");
+  }
+
+  function sameStringArray(a, b) {
+    const la = [...new Set((a || []).map(x => String(x).trim()).filter(Boolean))].sort();
+    const lb = [...new Set((b || []).map(x => String(x).trim()).filter(Boolean))].sort();
+    if (la.length !== lb.length) return false;
+    return la.every((v, i) => v === lb[i]);
   }
 
   function collectSelectedGroups(containerId, extraInputId) {
@@ -971,12 +1019,101 @@ acls: []
     }
   }
 
+  // ─── Edit Node Modal (Display Name & Groups) ─────────────────────────────
+  function canEditNodeGroups(n) {
+    return !!(n && state.enroll.enabled && !n.is_local && n.enrolled && n.status !== "revoked");
+  }
+
+  function editNodeDisabledReason(n) {
+    if (!state.enroll.enabled) return "当前节点未启用 enroll_server，仅可修改显示名称。";
+    if (n.is_local) return "控制节点自身证书不通过 enroll_server 在线调整分组，仅可修改显示名称。";
+    if (n.status === "revoked") return "已吊销节点无法在线修改证书分组，仅可调整显示名称。";
+    return "该节点为离线签发证书（非 enroll_server 纳管），仅可通过 _acl.yml 分配逻辑组或重新签发证书。";
+  }
+
+  function openEditNodeModal(peername) {
+    const n = state.nodes.find(x => x.peername === peername);
+    if (!n) return;
+    state.editingNodePeer = peername;
+    $("edit-node-modal-title").textContent = `编辑节点 · ${n.peername}`;
+    const nameInput = $("edit-node-display-name");
+    nameInput.value = n.display_name || "";
+    nameInput.placeholder = n.peername;
+
+    const editable = canEditNodeGroups(n);
+    $("edit-node-groups-section").classList.toggle("hidden", !editable);
+    const hint = $("edit-node-groups-disabled-hint");
+    hint.classList.toggle("hidden", editable);
+    if (editable) {
+      renderGroupChips("edit-node-group-chips", n.groups || []);
+      $("edit-node-extra-groups").value = "";
+    } else {
+      hint.textContent = editNodeDisabledReason(n);
+    }
+    openBackdrop("edit-node-modal-backdrop");
+  }
+
+  async function confirmEditNode() {
+    const peername = state.editingNodePeer;
+    const n = state.nodes.find(x => x.peername === peername);
+    if (!n) return;
+
+    const newName = $("edit-node-display-name").value.trim();
+    const oldName = (n.display_name || "").trim();
+    const nameChanged = newName !== oldName;
+
+    const editable = canEditNodeGroups(n);
+    const newGroups = editable ? collectSelectedGroups("edit-node-group-chips", "edit-node-extra-groups") : [];
+    const groupsChanged = editable && !sameStringArray(n.groups || [], newGroups);
+
+    if (editable && groupsChanged && newGroups.length === 0) {
+      showToast("请至少保留一个分组");
+      return;
+    }
+    if (!nameChanged && !groupsChanged) {
+      closeBackdrop("edit-node-modal-backdrop");
+      showToast("无变更");
+      return;
+    }
+
+    const btn = $("btn-confirm-edit-node");
+    btn.disabled = true;
+    let updatedName = false;
+    try {
+      if (nameChanged) {
+        await api("PUT", `/api/v1/nodes/${encodeURIComponent(peername)}/display-name`, { display_name: newName });
+        updatedName = true;
+      }
+      if (groupsChanged) {
+        await api("PUT", `/api/v1/nodes/${encodeURIComponent(peername)}/groups`, { groups: newGroups });
+      }
+      closeBackdrop("edit-node-modal-backdrop");
+      if (groupsChanged && updatedName) {
+        showToast("已更新显示名称与分组，旧证书已吊销，等待节点自动续签");
+      } else if (groupsChanged) {
+        showToast("已更新分组并吊销旧证书，等待节点自动续签");
+      } else {
+        showToast(newName ? `已将 ${peername} 显示名称设为「${newName}」` : `已清除 ${peername} 的显示名称`);
+      }
+      await refreshAll(false);
+    } catch (err) {
+      if (updatedName) {
+        await refreshAll(false);
+      }
+      showToast((updatedName ? "显示名称已更新，但分组修改失败: " : "保存失败: ") + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   // ─── Revoke Modal ─────────────────────────────────────────────────────────
   function openRevokeModal(peername) {
     state.revokeTargetPeer = peername;
+    const n = state.nodes.find(x => x.peername === peername);
+    const aliasNote = n && n.display_name ? `（显示名：<strong>${escapeHtml(n.display_name)}</strong>）` : "";
     const msg = $("revoke-modal-msg");
     msg.innerHTML =
-      `确认吊销节点 <strong>${escapeHtml(peername)}</strong> 的所有未过期证书吗？<br><br>` +
+      `确认吊销节点 <strong>${escapeHtml(peername)}</strong>${aliasNote} 的所有未过期证书吗？<br><br>` +
       `<span style="color:var(--ink-2)">操作将签发新的 CRL 并通过 member-sync 广播到全网，立即断开该节点的活跃连接。</span>`;
     openBackdrop("revoke-modal-backdrop");
   }
@@ -1883,6 +2020,7 @@ acls: []
       const peer = btn.dataset.peer;
       const action = btn.dataset.action;
       if (action === "drawer") openNodeDrawer(peer);
+      else if (action === "edit-node") openEditNodeModal(peer);
       else if (action === "edit-yaml") openNodeYaml(peer);
       else if (action === "ping") pingNode(peer, btn);
       else if (action === "revoke") openRevokeModal(peer);
@@ -1894,6 +2032,7 @@ acls: []
       const peer = btn.dataset.peer;
       closeBackdrop("node-drawer-backdrop");
       if (btn.dataset.drawerAction === "revoke") openRevokeModal(peer);
+      else if (btn.dataset.drawerAction === "edit-node") openEditNodeModal(peer);
       else if (btn.dataset.drawerAction === "edit-yaml") openNodeYaml(peer);
     });
 
@@ -1925,6 +2064,21 @@ acls: []
       const chip = e.target.closest(".group-chip");
       if (chip) chip.classList.toggle("selected");
     });
+
+    $("edit-node-group-chips").addEventListener("click", (e) => {
+      const chip = e.target.closest(".group-chip");
+      if (chip) chip.classList.toggle("selected");
+    });
+    $("btn-confirm-edit-node").addEventListener("click", confirmEditNode);
+    const onEditNodeEnter = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (!$("btn-confirm-edit-node").disabled) confirmEditNode();
+      }
+    };
+    $("edit-node-display-name").addEventListener("keydown", onEditNodeEnter);
+    $("edit-node-extra-groups").addEventListener("keydown", onEditNodeEnter);
 
     $("authkey-modal-foot").addEventListener("click", (e) => {
       if (e.target.closest("#btn-create-authkey")) submitCreateAuthKey();
@@ -2037,6 +2191,7 @@ acls: []
     $("btn-confirm-apply-group").addEventListener("click", confirmApplyGroup);
     $("btn-confirm-newfile").addEventListener("click", confirmNewFile);
     $("newfile-name").addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter") {
         e.preventDefault();
         confirmNewFile();

@@ -113,11 +113,12 @@ func (r *centerRegistry) listRecords() []registryRecord {
 }
 
 func (r *nodeRuntime) collectPeerStatus() peerStatusSnapshot {
+	localID := r.currentIdentity()
 	snapshot := peerStatusSnapshot{
-		LocalPeerName: r.identity.PeerName,
+		LocalPeerName: localID.PeerName,
 		LocalPeerID:   r.host.ID().String(),
 		LocalVersion:  build.AppVersion(),
-		LocalGroups:   append([]string(nil), r.identity.Groups...),
+		LocalGroups:   append([]string(nil), localID.Groups...),
 		CollectedAt:   time.Now(),
 	}
 	if r.host == nil {

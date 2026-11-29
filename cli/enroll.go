@@ -189,6 +189,27 @@ func EnrollCommand() *cli.Command {
 				},
 			},
 			{
+				Name:      "set-groups",
+				Usage:     "update an active enrolled node's groups, revoking its current certificate(s)",
+				ArgsUsage: "<peername>",
+				Flags: []cli.Flag{
+					configFlag,
+					&cli.StringSliceFlag{Name: "group", Required: true, Usage: "new group(s) for the node; may be specified multiple times"},
+				},
+				Action: func(ctx *cli.Context) error {
+					name, err := oneArg(ctx)
+					if err != nil {
+						return err
+					}
+					var rec enroll.NodeRecord
+					if err := adminCall(ctx, http.MethodPost, "set-groups", enroll.AdminSetGroupsRequest{PeerName: name, Groups: ctx.StringSlice("group")}, &rec); err != nil {
+						return err
+					}
+					_, err = fmt.Fprintf(ctx.App.Writer, "updated %s groups=%s\n", rec.PeerName, strings.Join(rec.Groups, ","))
+					return err
+				},
+			},
+			{
 				Name:  "token",
 				Usage: "print a join token (manual approval required)",
 				Flags: []cli.Flag{configFlag},

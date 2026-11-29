@@ -145,6 +145,57 @@ func (b *mockBackend) PingNode(_ context.Context, _ string) (time.Duration, erro
 	return b.pingRTT, b.pingErr
 }
 
+func (b *mockBackend) UpdateNodeGroups(peerName string, groups []string) (*enroll.NodeRecord, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.enrollEnabled {
+		return nil, ErrDisabled
+	}
+	if len(groups) == 0 {
+		return nil, enroll.ErrInvalid
+	}
+	for i := range b.nodes {
+		if b.nodes[i].PeerName == peerName {
+			if !b.nodes[i].Enrolled {
+				return nil, enroll.ErrNotFound
+			}
+			if b.nodes[i].Status == "revoked" {
+				return nil, enroll.ErrConflict
+			}
+			b.nodes[i].Groups = append([]string(nil), groups...)
+			b.nodes[i].PendingRenew = true
+			b.crlNum++
+			return &enroll.NodeRecord{
+				PeerName: peerName,
+				PeerID:   b.nodes[i].PeerID,
+				Groups:   append([]string(nil), groups...),
+				Status:   enroll.NodeActive,
+			}, nil
+		}
+	}
+	return nil, enroll.ErrNotFound
+}
+
+func (b *mockBackend) SetNodeDisplayName(peerName, displayName string) (string, error) {
+	cleanPeer, err := ValidatePeerPathName(peerName)
+	if err != nil {
+		return "", err
+	}
+	cleanName, err := NormalizeDisplayName(displayName)
+	if err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range b.nodes {
+		if b.nodes[i].PeerName == cleanPeer {
+			b.nodes[i].DisplayName = cleanName
+			return cleanName, nil
+		}
+	}
+	return "", ErrNotFound
+}
+
 func (b *mockBackend) EnrollState() EnrollStateResponse {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1213,5 +1264,167 @@ func TestConfigsACLCRUDValidateSymlinkAndHook(t *testing.T) {
 	rr = doReq(t, srv.Handler(), http.MethodDelete, "/api/v1/configs/acl/_acl.yml", nil, mutHeaders, cookies)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("DELETE symlink _acl.yml status=%d, want 400", rr.Code)
+	}
+}
+
+func TestNodeDisplayNameAndUpdateGroupsEndpoints(t *testing.T) {
+	srv, backend, password, _ := newTestServer(t)
+	backend.mu.Lock()
+	backend.enrollEnabled = true
+	backend.nodes = []NodeItem{
+		{PeerName: "center", PeerID: "12D3KooWCenter", Status: "online", IsLocal: true, Groups: []string{"ops"}},
+		{PeerName: "corp.temp.srv", PeerID: "12D3KooWTemp", Status: "online", Enrolled: true, Groups: []string{"corp_temp"}},
+		{PeerName: "offline-peer", PeerID: "12D3KooWOff", Status: "online", Enrolled: false, Groups: []string{"ops"}},
+		{PeerName: "revoked-peer", PeerID: "12D3KooWRev", Status: "revoked", Enrolled: true, Groups: []string{"ops"}},
+	}
+	backend.mu.Unlock()
+
+	cookies := loginCookie(t, srv, password)
+	mutHeaders := map[string]string{csrfHeaderName: csrfHeaderValue}
+
+	// Missing CSRF header rejected on PUT /display-name and PUT /groups
+	rr := doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/corp.temp.srv/display-name",
+		map[string]string{"display_name": "测试节点"}, nil, cookies)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF display-name status=%d, want 403", rr.Code)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/corp.temp.srv/groups",
+		map[string]any{"groups": []string{"ops"}}, nil, cookies)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF groups status=%d, want 403", rr.Code)
+	}
+
+	// Valid Unicode display name on local or remote node
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/corp.temp.srv/display-name",
+		map[string]string{"display_name": "  公司临时节点 🌐  "}, mutHeaders, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT display-name status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var dnResp NodeDisplayNameResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &dnResp); err != nil {
+		t.Fatal(err)
+	}
+	if dnResp.PeerName != "corp.temp.srv" || dnResp.DisplayName != "公司临时节点 🌐" {
+		t.Fatalf("unexpected display-name resp: %+v", dnResp)
+	}
+
+	// Validation errors: control characters & >64 runes & unknown peername
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/corp.temp.srv/display-name",
+		map[string]string{"display_name": "bad\nname"}, mutHeaders, cookies)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("control char display-name status=%d, want 400", rr.Code)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/corp.temp.srv/display-name",
+		map[string]string{"display_name": strings.Repeat("字", 65)}, mutHeaders, cookies)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("oversized display-name status=%d, want 400", rr.Code)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/missing-node/display-name",
+		map[string]string{"display_name": "ok"}, mutHeaders, cookies)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("unknown node display-name status=%d, want 404", rr.Code)
+	}
+	if _, err := ValidatePeerPathName("."); !errors.Is(err, ErrInvalidName) {
+		t.Fatalf("ValidatePeerPathName(\".\") err = %v, want ErrInvalidName", err)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/%2E/display-name",
+		map[string]string{"display_name": "ok"}, mutHeaders, cookies)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("dot peername status=%d, want 400", rr.Code)
+	}
+
+	// Clearing display name succeeds
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/corp.temp.srv/display-name",
+		map[string]string{"display_name": "   "}, mutHeaders, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("clear display-name status=%d", rr.Code)
+	}
+
+	// Update groups validation & status codes
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/corp.temp.srv/groups",
+		map[string]any{"groups": []string{}}, mutHeaders, cookies)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("empty groups status=%d, want 400", rr.Code)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/offline-peer/groups",
+		map[string]any{"groups": []string{"ops"}}, mutHeaders, cookies)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("non-enrolled node groups status=%d, want 404", rr.Code)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/revoked-peer/groups",
+		map[string]any{"groups": []string{"ops"}}, mutHeaders, cookies)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("revoked node groups status=%d, want 409", rr.Code)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/corp.temp.srv/groups",
+		map[string]any{"groups": []string{"ops", "prod"}}, mutHeaders, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("valid UpdateGroups status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var rec enroll.NodeRecord
+	if err := json.Unmarshal(rr.Body.Bytes(), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Groups) != 2 || rec.Groups[0] != "ops" || rec.Groups[1] != "prod" {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+}
+
+func TestNodeMetaStorePersistenceAndSymlinkProtection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "webui-meta.json")
+	ms, err := NewNodeMetaStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := ms.SetDisplayName("center", " 北京中心节点 ")
+	if err != nil || saved != "北京中心节点" {
+		t.Fatalf("SetDisplayName = (%q, %v)", saved, err)
+	}
+	if got := ms.GetDisplayName("center"); got != "北京中心节点" {
+		t.Fatalf("GetDisplayName = %q", got)
+	}
+
+	reloaded, err := NewNodeMetaStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.GetDisplayName("center"); got != "北京中心节点" {
+		t.Fatalf("reloaded GetDisplayName = %q", got)
+	}
+	if _, err := reloaded.SetDisplayName("center", ""); err != nil {
+		t.Fatal(err)
+	}
+	reloaded2, err := NewNodeMetaStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded2.GetDisplayName("center"); got != "" {
+		t.Fatalf("expected cleared display name, got %q", got)
+	}
+
+	symPath := filepath.Join(t.TempDir(), "sym-meta.json")
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outside, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, symPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if _, err := NewNodeMetaStore(symPath); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("expected ErrSymlink loading symlinked meta file, got %v", err)
+	}
+
+	realDir := t.TempDir()
+	symParent := filepath.Join(t.TempDir(), "sym-dir")
+	if err := os.Symlink(realDir, symParent); err != nil {
+		t.Skipf("symlink dir unsupported: %v", err)
+	}
+	if _, err := NewNodeMetaStore(filepath.Join(symParent, "webui-meta.json")); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("expected ErrSymlink loading meta store inside symlinked dir, got %v", err)
+	}
+	msDirCheck := &NodeMetaStore{path: filepath.Join(symParent, "webui-meta.json"), displayNames: make(map[string]string)}
+	if _, err := msDirCheck.SetDisplayName("center", "alias"); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("expected ErrSymlink saving meta store inside symlinked dir, got %v", err)
 	}
 }

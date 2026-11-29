@@ -26,6 +26,11 @@ type AdminRevokeRequest struct {
 	PeerName string `json:"peername"`
 }
 
+type AdminSetGroupsRequest struct {
+	PeerName string   `json:"peername"`
+	Groups   []string `json:"groups"`
+}
+
 type AdminAuthKeyRequest struct {
 	Groups      []string `json:"groups,omitempty"`
 	Reusable    bool     `json:"reusable,omitempty"`
@@ -79,6 +84,13 @@ func (s *Server) AdminHandler() http.Handler {
 				return
 			}
 			record, err := s.Revoke(req.PeerName)
+			respondAdmin(w, record, err)
+		case r.Method == http.MethodPost && op == "set-groups":
+			var req AdminSetGroupsRequest
+			if !decodeAdmin(w, r, &req) {
+				return
+			}
+			record, err := s.UpdateGroups(req.PeerName, req.Groups)
 			respondAdmin(w, record, err)
 		case r.Method == http.MethodPost && op == "authkey-create":
 			var req AdminAuthKeyRequest

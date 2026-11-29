@@ -148,6 +148,23 @@ func TestWebUIConfigValidate(t *testing.T) {
 			},
 			wantErr: "positive duration",
 		},
+		{
+			name: "valid state_file accepted",
+			cfg: WebUIConfig{
+				Enabled:   true,
+				Token:     "0123456789abcdef",
+				StateFile: "/etc/pnet/state/webui-meta.json",
+			},
+		},
+		{
+			name: "state_file whitespace rejected",
+			cfg: WebUIConfig{
+				Enabled:   true,
+				Token:     "0123456789abcdef",
+				StateFile: " /etc/pnet/state/webui-meta.json",
+			},
+			wantErr: "web_ui.state_file",
+		},
 	}
 
 	for _, tc := range tests {

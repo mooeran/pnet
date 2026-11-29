@@ -123,13 +123,37 @@ func (c *Client) Renew(ctx context.Context, req RenewRequest) (*Bundle, error) {
 	if resp.Bundle == nil {
 		return nil, fmt.Errorf("renew response has no bundle")
 	}
-	if resp.Bundle.ServerPeerName != c.serverPeerName {
-		return nil, fmt.Errorf("server peername %q != expected %q", resp.Bundle.ServerPeerName, c.serverPeerName)
-	}
-	if err := verifyBundleSignature(resp.Bundle, c.roots); err != nil {
+	if err := c.verifyRenewBundle(resp.Bundle); err != nil {
 		return nil, err
 	}
 	return resp.Bundle, nil
+}
+
+// RenewCheck asks the enroll server whether the node's current certificate
+// should be replaced (due to group changes, supersession, or renewal window).
+// It returns (nil, nil) when the certificate is up to date.
+func (c *Client) RenewCheck(ctx context.Context, req RenewRequest) (*Bundle, error) {
+	var resp RenewResponse
+	if err := c.do(ctx, http.MethodPost, PathRenewCheck, "", req, purposeRenew, req.Timestamp, &resp); err != nil {
+		return nil, err
+	}
+	if resp.UpToDate && resp.Bundle == nil {
+		return nil, nil
+	}
+	if resp.Bundle == nil {
+		return nil, fmt.Errorf("renew check response has no bundle")
+	}
+	if err := c.verifyRenewBundle(resp.Bundle); err != nil {
+		return nil, err
+	}
+	return resp.Bundle, nil
+}
+
+func (c *Client) verifyRenewBundle(bundle *Bundle) error {
+	if bundle.ServerPeerName != c.serverPeerName {
+		return fmt.Errorf("server peername %q != expected %q", bundle.ServerPeerName, c.serverPeerName)
+	}
+	return verifyBundleSignature(bundle, c.roots)
 }
 
 // HTTPError is a non-2xx answer from the server.

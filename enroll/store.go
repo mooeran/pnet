@@ -27,16 +27,17 @@ type IssuedCert struct {
 }
 
 type NodeRecord struct {
-	PeerName  string       `json:"peername"`
-	PeerID    string       `json:"peerid"`
-	Groups    []string     `json:"groups,omitempty"`
-	Hostname  string       `json:"hostname,omitempty"`
-	OS        string       `json:"os,omitempty"`
-	Status    NodeStatus   `json:"status"`
-	Certs     []IssuedCert `json:"certs,omitempty"`
-	CreatedAt time.Time    `json:"created_at"`
-	UpdatedAt time.Time    `json:"updated_at"`
-	RevokedAt *time.Time   `json:"revoked_at,omitempty"`
+	PeerName        string       `json:"peername"`
+	PeerID          string       `json:"peerid"`
+	Groups          []string     `json:"groups,omitempty"`
+	Hostname        string       `json:"hostname,omitempty"`
+	OS              string       `json:"os,omitempty"`
+	Status          NodeStatus   `json:"status"`
+	Certs           []IssuedCert `json:"certs,omitempty"`
+	SupersededCerts []IssuedCert `json:"superseded_certs,omitempty"`
+	CreatedAt       time.Time    `json:"created_at"`
+	UpdatedAt       time.Time    `json:"updated_at"`
+	RevokedAt       *time.Time   `json:"revoked_at,omitempty"`
 }
 
 // NotAfter returns the expiry of the newest certificate.
@@ -89,6 +90,8 @@ type RevokedEntry struct {
 	RevokedAt time.Time `json:"revoked_at"`
 	// NotAfter lets expired entries be pruned from the CRL.
 	NotAfter time.Time `json:"not_after"`
+	// Reason optionally distinguishes group-change revocations from full node revocation.
+	Reason string `json:"reason,omitempty"`
 }
 
 type State struct {
@@ -109,6 +112,18 @@ func newState() *State {
 	}
 }
 
+func cloneNodeRecord(n *NodeRecord) NodeRecord {
+	copyRec := *n
+	copyRec.Groups = append([]string(nil), n.Groups...)
+	copyRec.Certs = append([]IssuedCert(nil), n.Certs...)
+	copyRec.SupersededCerts = append([]IssuedCert(nil), n.SupersededCerts...)
+	if n.RevokedAt != nil {
+		ts := *n.RevokedAt
+		copyRec.RevokedAt = &ts
+	}
+	return copyRec
+}
+
 // clone isolates mutations until their state file has been committed. Bundles
 // are immutable after issuance, so pending requests can share their bundle.
 func (s *State) clone() *State {
@@ -117,10 +132,8 @@ func (s *State) clone() *State {
 	out.CRLNumber = s.CRLNumber
 	out.Revoked = append([]RevokedEntry(nil), s.Revoked...)
 	for id, n := range s.Nodes {
-		copy := *n
-		copy.Groups = append([]string(nil), n.Groups...)
-		copy.Certs = append([]IssuedCert(nil), n.Certs...)
-		out.Nodes[id] = &copy
+		copyRec := cloneNodeRecord(n)
+		out.Nodes[id] = &copyRec
 	}
 	for id, p := range s.Pending {
 		copy := *p

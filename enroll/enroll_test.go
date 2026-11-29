@@ -1,6 +1,7 @@
 package enroll
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -585,5 +586,237 @@ func TestMemberLeafCannotImpersonateEnroll(t *testing.T) {
 	joinTok := Token{Server: strings.TrimPrefix(replayed.URL, "http://"), CAFingerprint: pin, ServerPeerName: "center"}
 	if _, err := NewJoinClient(joinTok).Enroll(context.Background(), EnrollRequest{CSRPEM: "x"}); err == nil || !strings.Contains(err.Error(), "purpose/nonce") {
 		t.Fatalf("replayed enroll approval: %v", err)
+	}
+}
+
+func TestUpdateGroupsRevokesOldCertAndAllowsSupersededRenewCheck(t *testing.T) {
+	env := newTestEnv(t)
+	plain, _, err := env.srv.CreateAuthKey([]string{"ops"}, false, time.Hour, "group-change")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	res := waitJoin(t, startJoin(t, env.token(t, plain), dir, "node-g"))
+	cfg, err := config.Load(res.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawKey, err := pki.LoadPrivateKeyFile(cfg.P2P.NodeKeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, err := os.ReadFile(cfg.P2P.NodeCertFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf1, err := pki.ParseCertificates(certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signCheck := func(curPEM []byte) RenewRequest {
+		csr, err := pki.CreateCSR(cfg.P2P.NodeKeyFile, "node-g", nil, res.PeerID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := SignRenewRequest(rawKey.(crypto.Signer), curPEM, csr, "center", time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	client := NewRenewClient(env.addr, "center", []*x509.Certificate{env.root}, false)
+
+	// 1. Fresh cert with matching groups is up to date (no cert minted).
+	bundle, err := client.RenewCheck(context.Background(), signCheck(certPEM))
+	if err != nil || bundle != nil {
+		t.Fatalf("expected UpToDate (nil bundle, nil err), got bundle=%v err=%v", bundle != nil, err)
+	}
+
+	// 2. Validation & no-op behavior of UpdateGroups.
+	if _, err := env.srv.UpdateGroups("", []string{"ci"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty peername err = %v", err)
+	}
+	if _, err := env.srv.UpdateGroups("node-g", nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty groups err = %v", err)
+	}
+	if _, err := env.srv.UpdateGroups("node-g", []string{"bad:group"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("colon group err = %v", err)
+	}
+	if _, err := env.srv.UpdateGroups("missing", []string{"ci"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown node err = %v", err)
+	}
+	if _, err := env.srv.UpdateGroups("node-g", []string{"ops"}); err != nil {
+		t.Fatalf("idempotent UpdateGroups err = %v", err)
+	}
+	env.mu.Lock()
+	crlsBefore := len(env.crls)
+	env.mu.Unlock()
+	if crlsBefore != 0 {
+		t.Fatalf("idempotent UpdateGroups should not publish CRL, got %d", crlsBefore)
+	}
+
+	// 3. Changing groups revokes leaf1 immediately and tracks it in SupersededCerts.
+	updated, err := env.srv.UpdateGroups("node-g", []string{"ci", "dev"})
+	if err != nil {
+		t.Fatalf("UpdateGroups: %v", err)
+	}
+	if len(updated.Groups) != 2 || updated.Groups[0] != "ci" || updated.Groups[1] != "dev" {
+		t.Fatalf("updated groups = %v", updated.Groups)
+	}
+	if !env.set.IsRevoked(leaf1[0]) {
+		t.Fatal("old certificate must be revoked immediately after UpdateGroups")
+	}
+	revokedList, crlNum := env.srv.Revocations()
+	if crlNum <= 0 || len(revokedList) != 1 || revokedList[0].Reason != "group-change" {
+		t.Fatalf("revocations = (%+v, %d), want reason=group-change", revokedList, crlNum)
+	}
+
+	// 4. Chained UpdateGroups before client checks still converges to latest groups.
+	if _, err := env.srv.UpdateGroups("node-g", []string{"db"}); err != nil {
+		t.Fatalf("second UpdateGroups: %v", err)
+	}
+
+	// 5. Client presents revoked superseded leaf1 -> RenewCheck issues leaf2 with latest ["db"].
+	bundle, err = client.RenewCheck(context.Background(), signCheck(certPEM))
+	if err != nil || bundle == nil {
+		t.Fatalf("RenewCheck with superseded cert failed: bundle=%v err=%v", bundle, err)
+	}
+	leaf2, err := pki.ParseCertificates([]byte(bundle.CertPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leaf2[0].SerialNumber.Cmp(leaf1[0].SerialNumber) == 0 {
+		t.Fatal("RenewCheck must issue a new serial")
+	}
+	if id := pki.ExtractIdentity(leaf2[0]); len(id.Groups) != 1 || id.Groups[0] != "db" || id.PeerID != res.PeerID {
+		t.Fatalf("renewed identity = %+v, want groups=[db] peerid=%s", id, res.PeerID)
+	}
+	if env.set.IsRevoked(leaf2[0]) {
+		t.Fatal("new certificate must not be revoked")
+	}
+
+	// 6. Calling RenewCheck with leaf2 returns UpToDate.
+	bundle3, err := client.RenewCheck(context.Background(), signCheck([]byte(bundle.CertPEM)))
+	if err != nil || bundle3 != nil {
+		t.Fatalf("expected UpToDate after renewal, got bundle=%v err=%v", bundle3 != nil, err)
+	}
+
+	// 7. Full Revoke permanently blocks BOTH leaf1 and leaf2 from Renew and RenewCheck.
+	if _, err := env.srv.Revoke("node-g"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.srv.UpdateGroups("node-g", []string{"ops"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateGroups on revoked node err = %v, want ErrConflict", err)
+	}
+	for _, oldPEM := range [][]byte{certPEM, []byte(bundle.CertPEM)} {
+		if _, err := client.Renew(context.Background(), signCheck(oldPEM)); err == nil {
+			t.Fatal("revoked node must be rejected by Renew")
+		}
+		if _, err := client.RenewCheck(context.Background(), signCheck(oldPEM)); err == nil {
+			t.Fatal("revoked node must be rejected by RenewCheck")
+		}
+	}
+}
+
+func TestOfflineRevokedCertCannotRenewWhileNodeActive(t *testing.T) {
+	env := newTestEnv(t)
+	plain, _, err := env.srv.CreateAuthKey([]string{"ops"}, false, time.Hour, "offline-crl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	res := waitJoin(t, startJoin(t, env.token(t, plain), dir, "node-crl"))
+	certPEM, err := os.ReadFile(filepath.Join(dir, "node.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs, err := pki.ParseCertificates(certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark cert as revoked in Revocations WITHOUT going through UpdateGroups/SupersededCerts.
+	env.srv.mu.Lock()
+	env.srv.appendRevokedUniqueLocked(RevokedEntry{
+		Serial:    certs[0].SerialNumber.String(),
+		PeerName:  "node-crl",
+		RevokedAt: time.Now(),
+		NotAfter:  certs[0].NotAfter,
+	})
+	crlDER, err := env.srv.regenerateCRLLocked(time.Now())
+	env.srv.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.srv.publishCRL(crlDER)
+
+	rawKey, err := pki.LoadPrivateKeyFile(filepath.Join(dir, "node.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := pki.CreateCSR(filepath.Join(dir, "node.key"), "node-crl", nil, res.PeerID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := SignRenewRequest(rawKey.(crypto.Signer), certPEM, csr, "center", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewRenewClient(env.addr, "center", []*x509.Certificate{env.root}, false)
+	var httpErr *HTTPError
+	if _, err := client.RenewCheck(context.Background(), req); !errors.As(err, &httpErr) || httpErr.Status != http.StatusUnauthorized {
+		t.Fatalf("offline-revoked cert in RenewCheck err = %v, want 401", err)
+	}
+	if _, err := client.Renew(context.Background(), req); !errors.As(err, &httpErr) || httpErr.Status != http.StatusUnauthorized {
+		t.Fatalf("offline-revoked cert in Renew err = %v, want 401", err)
+	}
+	if _, err := env.srv.UpdateGroups("node-crl", []string{"ci"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateGroups on offline-revoked cert err = %v, want ErrConflict", err)
+	}
+	// Verify leading expired cert + active offline-revoked cert does not corrupt record.Certs on error.
+	env.srv.mu.Lock()
+	expiredDummy := IssuedCert{Serial: "999999999", IssuedAt: time.Now().Add(-2 * time.Hour), NotAfter: time.Now().Add(-time.Hour)}
+	nodeRec := env.srv.state.Nodes["node-crl"]
+	nodeRec.Certs = append([]IssuedCert{expiredDummy}, nodeRec.Certs...)
+	wantCerts := append([]IssuedCert(nil), nodeRec.Certs...)
+	env.srv.mu.Unlock()
+	if _, err := env.srv.UpdateGroups("node-crl", []string{"ci"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateGroups with expired+revoked cert err = %v, want ErrConflict", err)
+	}
+	for _, n := range env.srv.Nodes() {
+		if n.PeerName == "node-crl" {
+			if len(n.SupersededCerts) != 0 {
+				t.Fatalf("offline-revoked cert must not enter SupersededCerts: %+v", n.SupersededCerts)
+			}
+			if len(n.Certs) != len(wantCerts) || n.Certs[0].Serial != wantCerts[0].Serial || n.Certs[1].Serial != wantCerts[1].Serial {
+				t.Fatalf("UpdateGroups error mutated record.Certs: got %+v want %+v", n.Certs, wantCerts)
+			}
+		}
+	}
+}
+
+func TestAdminHandlerSetGroups(t *testing.T) {
+	env := newTestEnvWithListener(t, false)
+	resp := submitLocal(t, env.srv, "node-a", "")
+	if _, err := env.srv.Approve(resp.ID, []string{"ops"}, false); err != nil {
+		t.Fatal(err)
+	}
+	handler := env.srv.AdminHandler()
+	body, err := json.Marshal(AdminSetGroupsRequest{PeerName: "node-a", Groups: []string{"ci", "staging"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, AdminPathPrefix+"set-groups", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("set-groups status=%d body=%s", w.Code, w.Body.String())
+	}
+	var rec NodeRecord
+	if err := json.Unmarshal(w.Body.Bytes(), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Groups) != 2 || rec.Groups[0] != "ci" || rec.Groups[1] != "staging" {
+		t.Fatalf("unexpected record = %+v", rec)
 	}
 }
