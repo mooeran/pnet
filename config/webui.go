@@ -34,6 +34,8 @@ type WebUIConfig struct {
 	Token string `yaml:"token,omitempty"`
 	// SessionTTL controls session cookie lifetime. Defaults to 24h.
 	SessionTTL string `yaml:"session_ttl,omitempty"`
+	// StateFile optionally overrides where UI node metadata (e.g. display names) is persisted.
+	StateFile string `yaml:"state_file,omitempty"`
 }
 
 func (c WebUIConfig) ListenValue() string {
@@ -87,6 +89,9 @@ func (c WebUIConfig) Validate() error {
 		if err != nil || d <= 0 {
 			return fmt.Errorf("web_ui.session_ttl must be a positive duration")
 		}
+	}
+	if c.StateFile != "" && strings.TrimSpace(c.StateFile) != c.StateFile {
+		return fmt.Errorf("web_ui.state_file must not have leading or trailing whitespace")
 	}
 	return nil
 }

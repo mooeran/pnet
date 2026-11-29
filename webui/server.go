@@ -233,6 +233,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/v1/nodes", s.handleNodes)
 	mux.HandleFunc("POST /api/v1/nodes/{peername}/ping", s.handlePingNode)
+	mux.HandleFunc("PUT /api/v1/nodes/{peername}/groups", s.handleUpdateNodeGroups)
+	mux.HandleFunc("PUT /api/v1/nodes/{peername}/display-name", s.handleSetNodeDisplayName)
 
 	mux.HandleFunc("GET /api/v1/enroll/state", s.handleEnrollState)
 	mux.HandleFunc("POST /api/v1/enroll/approve", s.handleEnrollApprove)
@@ -636,6 +638,49 @@ func (s *Server) handlePingNode(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleUpdateNodeGroups(w http.ResponseWriter, r *http.Request) {
+	peerName, err := ValidatePeerPathName(r.PathValue("peername"))
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	var req struct {
+		Groups []string `json:"groups"`
+	}
+	if !decodeJSONBody(w, r, maxJSONBodyBytes, &req) {
+		return
+	}
+	rec, err := s.backend.UpdateNodeGroups(peerName, req.Groups)
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleSetNodeDisplayName(w http.ResponseWriter, r *http.Request) {
+	peerName, err := ValidatePeerPathName(r.PathValue("peername"))
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	var req struct {
+		DisplayName string `json:"display_name"`
+	}
+	if !decodeJSONBody(w, r, maxJSONBodyBytes, &req) {
+		return
+	}
+	saved, err := s.backend.SetNodeDisplayName(peerName, req.DisplayName)
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, NodeDisplayNameResponse{
+		PeerName:    peerName,
+		DisplayName: saved,
+	})
+}
+
 // ─── Enroll handlers ─────────────────────────────────────────────────────────
 
 func (s *Server) handleEnrollState(w http.ResponseWriter, r *http.Request) {
@@ -942,7 +987,7 @@ func writeBackendError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrConflict), errors.Is(err, enroll.ErrConflict):
 		writeAPIError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrInvalidName), errors.Is(err, ErrSymlink):
+	case errors.Is(err, ErrInvalidName), errors.Is(err, ErrSymlink), errors.Is(err, enroll.ErrInvalid):
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 	default:
 		writeAPIError(w, http.StatusBadRequest, err.Error())

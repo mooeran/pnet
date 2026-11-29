@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
+
+	"pnet/enroll"
 )
 
 // fakeRenewClock is a deterministic clock: sleeping advances time instantly.
@@ -227,5 +230,153 @@ func TestRenewSchedulerFiresRealRenewal(t *testing.T) {
 	}
 	if sec.certs.Leaf().SerialNumber.Cmp(original.SerialNumber) == 0 {
 		t.Fatal("certificate was not renewed and hot-swapped")
+	}
+}
+
+func TestRenewSchedulerWakeAndMinGapCoalescing(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := &fakeRenewClock{t: t, now: start}
+	leaf := fakeLeaf(start, thirtyDays)
+	wakeCh := make(chan struct{}, 1)
+	var checkTimes []time.Time
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Pre-program one sleep step to be woken 2s into the 5m wait, then trigger an immediate wake later.
+	step := 0
+	renewScheduler{
+		now:           clock.Now,
+		wake:          wakeCh,
+		leaf:          func() *x509.Certificate { return leaf },
+		checkInterval: 5 * time.Minute,
+		minCheckGap:   10 * time.Second,
+		renew:         func(context.Context) error { t.Fatal("renew must not fire early"); return nil },
+		sleepWake: func(ctx context.Context, d time.Duration, w <-chan struct{}) (bool, bool) {
+			if ctx.Err() != nil {
+				return false, false
+			}
+			step++
+			switch step {
+			case 1:
+				// Interrupted by wake only 2s after startup check (< minCheckGap 10s).
+				clock.now = clock.now.Add(2 * time.Second)
+				return true, true
+			case 2:
+				// Must wait only the remaining 8s (until +10s), NOT full 5m and NOT 0s busy loop.
+				if d != 8*time.Second {
+					t.Fatalf("coalesced sleep = %v, want 8s", d)
+				}
+				clock.now = clock.now.Add(d)
+				return false, true
+			case 3:
+				// Now outside minGap: wake 15s later should check immediately.
+				if d != 5*time.Minute {
+					t.Fatalf("normal wait = %v, want 5m", d)
+				}
+				clock.now = clock.now.Add(15 * time.Second)
+				return true, true
+			default:
+				cancel()
+				return false, false
+			}
+		},
+		check: func(context.Context) error {
+			checkTimes = append(checkTimes, clock.now)
+			if len(checkTimes) == 3 {
+				cancel()
+			}
+			return nil
+		},
+	}.run(ctx)
+
+	if len(checkTimes) != 3 {
+		t.Fatalf("checks = %v, want 3 calls", checkTimes)
+	}
+	if !checkTimes[0].Equal(start) || !checkTimes[1].Equal(start.Add(10*time.Second)) || !checkTimes[2].Equal(start.Add(25*time.Second)) {
+		t.Fatalf("check timestamps = %v", checkTimes)
+	}
+}
+
+func TestRenewScheduler404DisablesProactiveCheck(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := &fakeRenewClock{t: t, now: start}
+	leaf := fakeLeaf(start, thirtyDays)
+	checkCalls := 0
+	renewCalls := 0
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	renewScheduler{
+		now:           clock.Now,
+		sleep:         clock.Sleep,
+		leaf:          func() *x509.Certificate { return leaf },
+		checkInterval: 5 * time.Minute,
+		minCheckGap:   10 * time.Second,
+		check: func(context.Context) error {
+			checkCalls++
+			return &enroll.HTTPError{Status: http.StatusNotFound, Message: "404 page not found"}
+		},
+		renew: func(context.Context) error {
+			renewCalls++
+			cancel()
+			return nil
+		},
+	}.run(ctx)
+
+	if checkCalls != 1 {
+		t.Fatalf("expected 404 to disable future proactive checks after 1 attempt, got %d", checkCalls)
+	}
+	if renewCalls != 1 {
+		t.Fatalf("expected scheduled 2/3 renew to still run, got %d", renewCalls)
+	}
+}
+
+func TestRenewSchedulerCheckFailureBacksOffAcrossWakes(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := &fakeRenewClock{t: t, now: start}
+	leaf := fakeLeaf(start, thirtyDays)
+	wakeCh := make(chan struct{}, 1)
+	var checkTimes []time.Time
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sleepCount := 0
+	renewScheduler{
+		now:           clock.Now,
+		wake:          wakeCh,
+		leaf:          func() *x509.Certificate { return leaf },
+		checkInterval: 5 * time.Minute,
+		minCheckGap:   10 * time.Second,
+		renew:         func(context.Context) error { t.Fatal("unexpected renew"); return nil },
+		sleepWake: func(ctx context.Context, d time.Duration, _ <-chan struct{}) (bool, bool) {
+			if ctx.Err() != nil {
+				return false, false
+			}
+			sleepCount++
+			if sleepCount == 1 {
+				// Simulate a wake arriving 30s into the 5m backoff; scheduler must finish remaining 4m30s before retrying.
+				clock.now = clock.now.Add(30 * time.Second)
+				return true, true
+			}
+			clock.now = clock.now.Add(d)
+			return false, true
+		},
+		check: func(context.Context) error {
+			checkTimes = append(checkTimes, clock.now)
+			if len(checkTimes) == 3 {
+				cancel()
+			}
+			return &enroll.HTTPError{Status: http.StatusForbidden, Message: "revoked"}
+		},
+	}.run(ctx)
+
+	if len(checkTimes) != 3 {
+		t.Fatalf("checkTimes = %v", checkTimes)
+	}
+	if gap1 := checkTimes[1].Sub(checkTimes[0]); gap1 != 5*time.Minute {
+		t.Fatalf("first backoff gap = %v, want 5m", gap1)
+	}
+	if gap2 := checkTimes[2].Sub(checkTimes[1]); gap2 != 10*time.Minute {
+		t.Fatalf("second backoff gap = %v, want 10m", gap2)
 	}
 }

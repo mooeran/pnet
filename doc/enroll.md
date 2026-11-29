@@ -178,12 +178,13 @@ daemon 会在证书用掉 2/3 寿命时续期（30 天证书大约在第 20 天�
 `pnet join` 在前面有 TLS 终结时会把 `enroll.tls: true` 写进配置，续期沿用同样的拨号方式。
 
 - 带 roles 的证书不参与自动续期（服务端也会拒绝），需要离线续签；
-- 如果管理员修改了节点 groups，续期时会写进新证书，但本节点的本地身份要重启后才会更新（日志会提示）；
+- 如需在线修改已入网节点的分组，可在 Web UI 编辑节点或在服务端执行 `pnet enroll set-groups -c center.yml --group <group> <peername>`：服务端会立即吊销该节点当前证书并广播 CRL，节点保持原有 `PeerID` 并通过 `/v1/renew-check` 自动获取新分组证书后热生效，无需人工 SSH 重启；
 - 节点离线超过证书有效期后，直接用同一私钥重新执行 `pnet join` 即可。
 
-## 6. 吊销
+## 6. 吊销与修改分组
 
 ```bash
+pnet enroll set-groups -c center.yml --group ops --group db web-01
 pnet enroll revoke -c center.yml web-01
 pnet enroll nodes -c center.yml
 ```

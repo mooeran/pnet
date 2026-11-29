@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"pnet/config"
+	"pnet/enroll"
 	"pnet/pki"
 	"pnet/webui"
 )
@@ -213,7 +215,10 @@ web_ui:
 	}, nil)
 
 	capturedCtxCh := make(chan context.Context, 1)
-	backend := newWebUIBackend(daemonCtx, rt, nil, ctrlPath)
+	backend, err := newWebUIBackend(daemonCtx, rt, nil, ctrlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	backend.publishHook = func(ctx context.Context, peerName string) error {
 		if peerName != "web-01" {
 			t.Errorf("unexpected peerName %q", peerName)
@@ -279,5 +284,212 @@ web_ui:
 	case <-capturedCtx.Done():
 	case <-time.After(time.Second):
 		t.Fatal("captured context did not cancel when daemon context cancelled")
+	}
+}
+
+func TestServiceWebUIDisplayNameAndUpdateGroups(t *testing.T) {
+	dir := t.TempDir()
+	rootCert, rootKey := filepath.Join(dir, "root.crt"), filepath.Join(dir, "root.key")
+	interCert, interKey := filepath.Join(dir, "inter.crt"), filepath.Join(dir, "inter.key")
+	if _, err := pki.GenerateCA(rootCert, rootKey, "root", []string{"ops"}, 365, -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pki.GenerateIntermediateCA(interCert, interKey, "issuer", []string{"ops"}, rootCert, rootKey, 365, 0); err != nil {
+		t.Fatal(err)
+	}
+	roots, _, err := pki.LoadCertPool([]string{rootCert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlSet := pki.NewCRLSet()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(dir, "state", "enroll.json")
+	enrollSrv, err := enroll.NewServer(enroll.ServerOptions{
+		Listen: ln.Addr().String(), PublicAddr: ln.Addr().String(),
+		IssuerCertFile: interCert, IssuerKeyFile: interKey,
+		CAFiles: []string{rootCert}, StateFile: stateFile,
+		CertValidity: 24 * time.Hour, PendingTTL: time.Hour, MaxPending: 10,
+		NamePattern: config.DefaultEnrollNamePattern, DefaultGroups: []string{"ops"},
+		ServerPeerName: "center",
+		Revocations:    crlSet,
+		OnCRL: func(der []byte, chain []*x509.Certificate) {
+			_, _ = crlSet.Add(der, chain, roots)
+		},
+		ClientConfig: func(string, []string) ([]byte, error) { return []byte("p2p: {}\n"), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enrollSrv.Serve(ctx, ln); err != nil {
+		t.Fatal(err)
+	}
+	plain, _, err := enrollSrv.CreateAuthKey([]string{"ops"}, false, time.Hour, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := enroll.ParseToken(enrollSrv.JoinToken(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeDir := filepath.Join(dir, "node1")
+	if _, err := enroll.Join(ctx, enroll.JoinOptions{Token: tok, Dir: nodeDir, PeerName: "node1"}); err != nil {
+		t.Fatal(err)
+	}
+	joinedCerts, err := pki.LoadCertificateFile(filepath.Join(nodeDir, "node.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctrlPath := filepath.Join(dir, "center.yml")
+	ctrlYAML := `p2p:
+  ca_files: [` + rootCert + `]
+  node_cert_file: ` + interCert + `
+  node_key_file: ` + interKey + `
+enroll_server:
+  enabled: true
+  state_file: ` + stateFile + `
+web_ui:
+  enabled: true
+  listen: "127.0.0.1:0"
+  token: "webui-groups-test-token-123456"
+`
+	if err := os.WriteFile(ctrlPath, []byte(ctrlYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(ctrlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := newNodeRuntime(cfg, nil, pki.Identity{
+		PeerName: "center",
+		PeerID:   "12D3KooWCenter",
+		Groups:   []string{"ops"},
+		Roles:    []string{"config-admin"},
+	}, nil)
+	// Seed a stale registry record to verify PendingRenew still reflects newly assigned groups and "待重签证书".
+	rt.registry.upsert(registryRecord{
+		PeerName:  "node1",
+		PeerID:    "12D3KooWNode1",
+		Groups:    []string{"ops"},
+		ExpiresAt: time.Now().Add(10 * time.Minute),
+	})
+
+	backend, err := newWebUIBackend(ctx, rt, enrollSrv, ctrlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := webui.NewServer(cfg.WebUI, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Serve(ctx, uiLn); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutdownCancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	doAPI := func(method, path, body string) *http.Response {
+		req, err := http.NewRequestWithContext(ctx, method, "http://"+uiLn.Addr().String()+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.WebUI.Token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Set display name and verify persistence across reload of webuiBackend.
+	r := doAPI(http.MethodPut, "/api/v1/nodes/node1/display-name", `{"display_name":"测试边缘节点"}`)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PUT display-name status=%d", r.StatusCode)
+	}
+
+	// Update groups and confirm old cert revoked + Nodes() shows PendingRenew & new groups.
+	r = doAPI(http.MethodPut, "/api/v1/nodes/node1/groups", `{"groups":["ci","edge"]}`)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PUT groups status=%d", r.StatusCode)
+	}
+	if !crlSet.IsRevoked(joinedCerts[0]) {
+		t.Fatal("UpdateNodeGroups must immediately revoke the node's old certificate")
+	}
+
+	r = doAPI(http.MethodGet, "/api/v1/nodes", "")
+	defer r.Body.Close()
+	var nodesResp webui.NodesResponse
+	if err := json.NewDecoder(r.Body).Decode(&nodesResp); err != nil {
+		t.Fatal(err)
+	}
+	var found *webui.NodeItem
+	for i := range nodesResp.Nodes {
+		if nodesResp.Nodes[i].PeerName == "node1" {
+			found = &nodesResp.Nodes[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("node1 missing from Nodes(): %+v", nodesResp.Nodes)
+	}
+	if found.DisplayName != "测试边缘节点" || !found.PendingRenew || found.ConnSummary != "待重签证书" {
+		t.Fatalf("unexpected node1 view: %+v", *found)
+	}
+	if len(found.Groups) != 2 || found.Groups[0] != "ci" || found.Groups[1] != "edge" {
+		t.Fatalf("node1 groups = %v, want [ci edge]", found.Groups)
+	}
+
+	// Reload backend from disk and verify display name persisted in webui-meta.json alongside enroll.json.
+	reloadedBackend, err := newWebUIBackend(ctx, rt, enrollSrv, ctrlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloadedBackend.metaStore.GetDisplayName("node1"); got != "测试边缘节点" {
+		t.Fatalf("persisted display name after reload = %q", got)
+	}
+}
+
+func TestResolveWebUIMetaPath(t *testing.T) {
+	if got := resolveWebUIMetaPath(&config.Config{
+		WebUI:        config.WebUIConfig{StateFile: "/custom/meta.json"},
+		EnrollServer: config.EnrollServerConfig{StateFile: "/es/enroll.json"},
+		P2P:          config.P2PConfig{ConfigDir: "/cfgdir"},
+	}, "/etc/pnet/pnet.yml"); got != "/custom/meta.json" {
+		t.Fatalf("web_ui.state_file precedence got %q", got)
+	}
+	if got := resolveWebUIMetaPath(&config.Config{
+		EnrollServer: config.EnrollServerConfig{StateFile: "/es/enroll.json"},
+		P2P:          config.P2PConfig{ConfigDir: "/cfgdir"},
+	}, "/etc/pnet/pnet.yml"); got != filepath.Join("/es", "webui-meta.json") {
+		t.Fatalf("enroll_server.state_file precedence got %q", got)
+	}
+	if got := resolveWebUIMetaPath(&config.Config{
+		P2P: config.P2PConfig{ConfigDir: "/cfgdir"},
+	}, "/etc/pnet/pnet.yml"); got != filepath.Join("/cfgdir", "_webui_meta.json") {
+		t.Fatalf("config_dir precedence got %q", got)
+	}
+	if got := resolveWebUIMetaPath(&config.Config{}, "/etc/pnet/pnet.yml"); got != filepath.Join("/etc/pnet", "webui-meta.json") {
+		t.Fatalf("configPath fallback got %q", got)
+	}
+	if got := resolveWebUIMetaPath(&config.Config{}, ""); got != "" {
+		t.Fatalf("empty fallback got %q", got)
 	}
 }

@@ -411,6 +411,39 @@
   </div>
 </div>
 
+<!-- ======================== MODAL: EDIT NODE ======================== -->
+<div class="backdrop" id="edit-node-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title" id="edit-node-modal-title">编辑节点</h3>
+      <button type="button" class="btn btn-sm btn-ghost" data-close="edit-node-modal-backdrop">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="edit-node-display-name">显示名称（可选，最多 64 字）</label>
+        <input class="input" id="edit-node-display-name" maxlength="64" placeholder="留空则显示默认节点名" />
+        <div style="font-size:12px;color:var(--ink-3);margin-top:6px">仅用于界面展示与搜索，不影响证书 CN、隧道地址与 ACL 规则。</div>
+      </div>
+      <div id="edit-node-groups-section">
+        <div class="field">
+          <label>证书分组 (groups)</label>
+          <div class="group-chips" id="edit-node-group-chips"></div>
+        </div>
+        <div class="field">
+          <label for="edit-node-extra-groups">额外分组（逗号分隔，可选）</label>
+          <input class="input mono" id="edit-node-extra-groups" placeholder="例如 ops,db" />
+        </div>
+        <div class="notice-banner amber" style="margin-bottom:0">修改分组会立即吊销该节点当前证书并广播 CRL，在线客户端将自动续签新分组证书并热生效（PeerID 不变）。</div>
+      </div>
+      <div id="edit-node-groups-disabled-hint" class="hidden" style="font-size:12.5px;color:var(--ink-2)"></div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close="edit-node-modal-backdrop">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-confirm-edit-node">保存修改</button>
+    </div>
+  </div>
+</div>
+
 <!-- ======================== MODAL: REVOKE CONFIRM ======================== -->
 <div class="backdrop" id="revoke-modal-backdrop">
   <div class="modal">

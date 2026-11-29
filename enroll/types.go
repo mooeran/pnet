@@ -17,6 +17,7 @@ const (
 	PathEnroll       = "/v1/enroll"
 	PathEnrollStatus = "/v1/enroll/" // + request id
 	PathRenew        = "/v1/renew"
+	PathRenewCheck   = "/v1/renew-check"
 
 	maxRequestBody = 64 << 10
 	maxPollWait    = 60 * time.Second
@@ -65,7 +66,8 @@ type RenewRequest struct {
 }
 
 type RenewResponse struct {
-	Bundle *Bundle `json:"bundle"`
+	Bundle   *Bundle `json:"bundle,omitempty"`
+	UpToDate bool    `json:"up_to_date,omitempty"`
 }
 
 // Bundle is everything a node needs to join the mesh.

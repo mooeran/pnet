@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,10 +26,13 @@ import (
 )
 
 const (
-	renewCheckMax = time.Hour
-	renewRetryMin = 5 * time.Minute
-	renewRetryMax = time.Hour
-	renewTimeout  = time.Minute
+	renewCheckMax       = time.Hour
+	renewRetryMin       = 5 * time.Minute
+	renewRetryMax       = time.Hour
+	renewTimeout        = time.Minute
+	startupRenewTimeout = 10 * time.Second
+	renewCheckInterval  = 5 * time.Minute
+	renewCheckMinGap    = 10 * time.Second
 	// groupTemplateDir under p2p.config_dir holds <group>.yml files copied to
 	// <peername>.yml when a node of that group is approved.
 	groupTemplateDir = "_groups"
@@ -51,7 +55,7 @@ func startEnrollServer(ctx context.Context, r *nodeRuntime) (*enroll.Server, err
 		MaxPending:     sc.MaxPendingValue(),
 		NamePattern:    sc.NamePatternValue(),
 		DefaultGroups:  sc.DefaultGroups,
-		ServerPeerName: r.identity.PeerName,
+		ServerPeerName: r.currentIdentity().PeerName,
 		PublicTLS:      sc.PublicTLS,
 		Revocations:    r.revocations,
 		ClientConfig:   r.enrollClientConfig,
@@ -76,7 +80,7 @@ func startEnrollServer(ctx context.Context, r *nodeRuntime) (*enroll.Server, err
 // different peerID, so the enroll server does not hand out a name owned by an
 // offline-issued node (registry entries are keyed by peername; newest wins).
 func (r *nodeRuntime) peerNameInUse(peerName, peerID string) bool {
-	if peerName == r.identity.PeerName {
+	if peerName == r.currentIdentity().PeerName {
 		return true
 	}
 	if rec, ok := r.registry.get(peerName); ok && rec.PeerID != peerID {
@@ -118,8 +122,9 @@ func (r *nodeRuntime) enrollClientConfig(peerName string, groups []string) ([]by
 	if len(cfg.P2P.BootAddrs) == 0 {
 		return nil, fmt.Errorf("no boot address for clients; set enroll_server.boot_addrs or p2p.external_addrs")
 	}
-	if cfg.P2P.ConfigSyncPeer == "" && r.identity.HasRole("config-admin") {
-		cfg.P2P.ConfigSyncPeer = r.identity.PeerName
+	localID := r.currentIdentity()
+	if cfg.P2P.ConfigSyncPeer == "" && localID.HasRole("config-admin") {
+		cfg.P2P.ConfigSyncPeer = localID.PeerName
 	}
 	if cfg.P2P.Obfs == nil && !r.cfg.P2P.ObfsEnabled() {
 		disabled := false
@@ -177,7 +182,7 @@ func (r *nodeRuntime) seedEnrolledNodeConfig(rec enroll.NodeRecord) {
 			return
 		}
 		log.WithFields(log.Fields{"peername": rec.PeerName, "group": group}).Info("enroll: seeded node config from group template")
-		if !r.identity.HasRole("config-admin") {
+		if !r.currentIdentity().HasRole("config-admin") {
 			log.Warn("enroll: this node lacks the config-admin role, so seeded configs are not distributed")
 		}
 		return
@@ -186,29 +191,54 @@ func (r *nodeRuntime) seedEnrolledNodeConfig(rec enroll.NodeRecord) {
 
 // ─── renewal ─────────────────────────────────────────────────────────────────
 
+func (r *nodeRuntime) canAutoRenewStartup() bool {
+	if r == nil || r.cfg == nil || r.localCerts == nil {
+		return false
+	}
+	if !r.cfg.Enroll.AutoRenewEnabled() || strings.TrimSpace(r.cfg.P2P.NodeKeyFile) == "" {
+		return false
+	}
+	return len(r.currentIdentity().Roles) == 0
+}
+
+func (r *nodeRuntime) tryStartupRenewCheck(ctx context.Context) (bool, error) {
+	return r.doRenewCertificateWithStatus(ctx, true, startupRenewTimeout)
+}
+
 func (r *nodeRuntime) certRenewLoop(ctx context.Context) {
 	if r.localCerts == nil {
 		return
 	}
-	if len(r.identity.Roles) > 0 {
-		log.WithField("roles", r.identity.Roles).Info("enroll: auto-renew disabled for certificates with roles; renew them offline")
+	localID := r.currentIdentity()
+	if len(localID.Roles) > 0 {
+		log.WithField("roles", localID.Roles).Info("enroll: auto-renew disabled for certificates with roles; renew them offline")
 		return
 	}
 	renewScheduler{
-		now:   time.Now,
-		sleep: sleepCtx,
-		leaf:  r.localCerts.Leaf,
-		renew: r.renewCertificate,
+		now:           time.Now,
+		sleep:         sleepCtx,
+		sleepWake:     sleepCtxWake,
+		wake:          r.certRenewWakeCh,
+		leaf:          r.localCerts.Leaf,
+		renew:         r.renewCertificate,
+		check:         r.checkAndRenewCertificate,
+		checkInterval: renewCheckInterval,
+		minCheckGap:   renewCheckMinGap,
 	}.run(ctx)
 }
 
 // renewScheduler decides when to renew. Its clock, sleep and renew steps are
 // injected so the multi-week schedule can be tested with a fake clock.
 type renewScheduler struct {
-	now   func() time.Time
-	sleep func(context.Context, time.Duration) bool
-	leaf  func() *x509.Certificate
-	renew func(context.Context) error
+	now           func() time.Time
+	sleep         func(context.Context, time.Duration) bool
+	sleepWake     func(context.Context, time.Duration, <-chan struct{}) (woken bool, ok bool)
+	wake          <-chan struct{}
+	leaf          func() *x509.Certificate
+	renew         func(context.Context) error
+	check         func(context.Context) error
+	checkInterval time.Duration
+	minCheckGap   time.Duration
 }
 
 // renewAt is 2/3 into the certificate lifetime.
@@ -217,6 +247,10 @@ func renewAt(leaf *x509.Certificate) time.Time {
 }
 
 func (s renewScheduler) run(ctx context.Context) {
+	if s.check != nil || s.wake != nil {
+		s.runWithCheck(ctx)
+		return
+	}
 	backoff := renewRetryMin
 	for {
 		leaf := s.leaf()
@@ -247,34 +281,185 @@ func (s renewScheduler) run(ctx context.Context) {
 	}
 }
 
+func (s renewScheduler) runWithCheck(ctx context.Context) {
+	backoff := renewRetryMin
+	checkInterval := s.checkInterval
+	if checkInterval <= 0 {
+		checkInterval = renewCheckInterval
+	}
+	minGap := s.minCheckGap
+	if minGap <= 0 {
+		minGap = renewCheckMinGap
+	}
+	sleepWake := s.sleepWake
+	if sleepWake == nil {
+		sleepWake = func(ctx context.Context, d time.Duration, _ <-chan struct{}) (bool, bool) {
+			if s.sleep != nil {
+				return false, s.sleep(ctx, d)
+			}
+			return false, sleepCtx(ctx, d)
+		}
+	}
+
+	var (
+		lastCheckAt   time.Time
+		checkBackoff  time.Duration
+		checkDisabled bool
+		pendingWake   bool
+		nextCheckAt   = s.now()
+	)
+
+	for {
+		now := s.now()
+		leaf := s.leaf()
+		dueAt := renewAt(leaf)
+		if !dueAt.After(now) {
+			if err := s.renew(ctx); err != nil {
+				log.WithError(err).WithField("not_after", leaf.NotAfter).Warn("enroll: certificate renewal failed; will retry")
+				if _, ok := sleepWake(ctx, backoff, nil); !ok {
+					return
+				}
+				backoff = min(backoff*2, renewRetryMax)
+				continue
+			}
+			backoff = renewRetryMin
+			lastCheckAt = s.now()
+			checkBackoff = 0
+			pendingWake = false
+			nextCheckAt = lastCheckAt.Add(checkInterval)
+			if !renewAt(s.leaf()).After(s.now()) {
+				log.WithField("not_after", s.leaf().NotAfter).Warn("enroll: renewed certificate is already due for renewal; check enroll_server.cert_days and clock skew")
+				if _, ok := sleepWake(ctx, renewRetryMin, nil); !ok {
+					return
+				}
+			}
+			continue
+		}
+
+		if s.check != nil && !checkDisabled {
+			shouldCheck := !now.Before(nextCheckAt) ||
+				(pendingWake && checkBackoff == 0 && (lastCheckAt.IsZero() || !now.Before(lastCheckAt.Add(minGap))))
+			if shouldCheck {
+				pendingWake = false
+				lastCheckAt = now
+				err := s.check(ctx)
+				if err == nil {
+					checkBackoff = 0
+					backoff = renewRetryMin
+					nextCheckAt = s.now().Add(checkInterval)
+					continue
+				}
+				var httpErr *enroll.HTTPError
+				if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
+					checkDisabled = true
+					log.WithError(err).Debug("enroll: /v1/renew-check unsupported by server; falling back to periodic renewal")
+					continue
+				}
+				if checkBackoff == 0 {
+					checkBackoff = renewRetryMin
+				} else {
+					checkBackoff = min(checkBackoff*2, renewRetryMax)
+				}
+				nextCheckAt = s.now().Add(checkBackoff)
+				log.WithError(err).WithField("retry_in", checkBackoff).Warn("enroll: certificate renewal check failed; will retry")
+				continue
+			}
+		}
+
+		wait := min(dueAt.Sub(now), renewCheckMax)
+		var wakeCh <-chan struct{}
+		if s.check != nil && !checkDisabled {
+			target := nextCheckAt
+			if pendingWake && checkBackoff == 0 && !lastCheckAt.IsZero() {
+				earliest := lastCheckAt.Add(minGap)
+				if earliest.Before(target) {
+					target = earliest
+				}
+			}
+			if d := target.Sub(now); d > 0 && d < wait {
+				wait = d
+			} else if d <= 0 {
+				wait = min(minGap, wait)
+			}
+			if !pendingWake {
+				wakeCh = s.wake
+			}
+		}
+		if wait <= 0 {
+			wait = time.Millisecond
+		}
+		woken, ok := sleepWake(ctx, wait, wakeCh)
+		if !ok {
+			return
+		}
+		if woken {
+			pendingWake = true
+		}
+	}
+}
+
 func (r *nodeRuntime) renewCertificate(ctx context.Context) error {
+	_, err := r.doRenewCertificateWithStatus(ctx, false, renewTimeout)
+	return err
+}
+
+func (r *nodeRuntime) checkAndRenewCertificate(ctx context.Context) error {
+	_, err := r.doRenewCertificateWithStatus(ctx, true, renewTimeout)
+	return err
+}
+
+func (r *nodeRuntime) doRenewCertificateWithStatus(ctx context.Context, checkOnly bool, rpcTimeout time.Duration) (bool, error) {
+	r.renewMu.Lock()
+	defer r.renewMu.Unlock()
+
+	if r.localCerts == nil {
+		return false, fmt.Errorf("local certificate holder is not initialized")
+	}
 	_, caCerts, err := pki.LoadCertPool(r.caFiles)
 	if err != nil {
-		return err
+		return false, err
 	}
-	peerID := r.host.ID().String()
-	csr, err := pki.CreateCSR(r.cfg.P2P.NodeKeyFile, r.identity.PeerName, nil, peerID, nil)
+	localID := r.currentIdentity()
+	peerID := localID.PeerID
+	if r.host != nil {
+		peerID = r.host.ID().String()
+	}
+	csr, err := pki.CreateCSR(r.cfg.P2P.NodeKeyFile, localID.PeerName, nil, peerID, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	rawKey, err := pki.LoadPrivateKeyFile(r.cfg.P2P.NodeKeyFile)
 	if err != nil {
-		return err
+		return false, err
 	}
 	signer, ok := rawKey.(crypto.Signer)
 	if !ok {
-		return fmt.Errorf("node key %T cannot sign", rawKey)
+		return false, fmt.Errorf("node key %T cannot sign", rawKey)
 	}
 	req, err := enroll.SignRenewRequest(signer, r.localCerts.CertPEM(), csr, r.cfg.Enroll.ServerPeerName, time.Now())
 	if err != nil {
-		return err
+		return false, err
 	}
 	client := enroll.NewRenewClient(r.cfg.Enroll.Server, r.cfg.Enroll.ServerPeerName, caCerts, r.cfg.Enroll.TLS)
-	reqCtx, cancel := context.WithTimeout(ctx, renewTimeout)
+	if rpcTimeout <= 0 {
+		rpcTimeout = renewTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
-	bundle, err := client.Renew(reqCtx, req)
-	if err != nil {
-		return err
+	var bundle *enroll.Bundle
+	if checkOnly {
+		bundle, err = client.RenewCheck(reqCtx, req)
+		if err != nil {
+			return false, err
+		}
+		if bundle == nil {
+			return false, nil
+		}
+	} else {
+		bundle, err = client.Renew(reqCtx, req)
+		if err != nil {
+			return false, err
+		}
 	}
 	// Verify against our own trust anchors and CRLs, not the bundle's CA list.
 	result, err := pki.VerifyCertificatePEM([]byte(bundle.CertPEM), pki.VerifyOptions{
@@ -282,26 +467,43 @@ func (r *nodeRuntime) renewCertificate(ctx context.Context) error {
 		Revocations: r.revocations,
 	})
 	if err != nil {
-		return fmt.Errorf("renewed certificate: %w", err)
+		return false, fmt.Errorf("renewed certificate: %w", err)
 	}
-	if current := r.localCerts.Leaf(); current != nil && !result.Identity.NotAfter.After(current.NotAfter) {
-		return fmt.Errorf("renewed certificate does not extend the current one")
+	current := r.localCerts.Leaf()
+	groupsChanged := !equalStringSlices(result.Identity.Groups, localID.Groups)
+	wasRevoked := current != nil && r.revocations != nil && r.revocations.IsRevoked(current)
+	if !wasRevoked && current != nil && len(bundle.CRLs) > 0 {
+		wasRevoked = verifiedBundleCRLsRevokeCert(bundle.CRLs, r.caFiles, current)
 	}
-	if result.Identity.PeerName != r.identity.PeerName || result.Identity.PeerID != peerID {
-		return fmt.Errorf("renewed certificate identity %s/%s does not match %s/%s", result.Identity.PeerName, result.Identity.PeerID, r.identity.PeerName, peerID)
+	now := time.Now()
+	if !result.Identity.NotAfter.After(now) {
+		return false, fmt.Errorf("renewed certificate is already expired")
+	}
+	if current != nil && result.Identity.Serial == current.SerialNumber.String() {
+		return false, fmt.Errorf("renewed certificate has the same serial")
+	}
+	if current != nil && !result.Identity.NotAfter.After(current.NotAfter) && !groupsChanged && !wasRevoked {
+		return false, fmt.Errorf("renewed certificate does not extend the current one")
+	}
+	if result.Identity.PeerName != localID.PeerName || result.Identity.PeerID != peerID {
+		return false, fmt.Errorf("renewed certificate identity %s/%s does not match %s/%s", result.Identity.PeerName, result.Identity.PeerID, localID.PeerName, peerID)
 	}
 	certFile := r.localCerts.CertFile()
 	previous, err := os.ReadFile(certFile)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := enroll.WriteFileAtomic(certFile, []byte(bundle.CertPEM), 0o600); err != nil {
-		return err
+		return false, err
 	}
 	if err := r.localCerts.Reload(); err != nil {
 		_ = enroll.WriteFileAtomic(certFile, previous, 0o600)
-		return fmt.Errorf("reload renewed certificate: %w", err)
+		return false, fmt.Errorf("reload renewed certificate: %w", err)
 	}
+	newID := result.Identity
+	newID.PeerID = peerID
+	r.updateLocalIdentity(newID)
+
 	for _, blob := range bundle.CRLs {
 		der, chain, err := pki.DecodeCRLBundle([]byte(blob.CRLPEM + blob.IssuerChainPEM))
 		if err == nil {
@@ -311,23 +513,81 @@ func (r *nodeRuntime) renewCertificate(ctx context.Context) error {
 			log.WithError(err).Debug("enroll: CRL from renewal rejected")
 		}
 	}
-	if !equalStringSlices(result.Identity.Groups, r.identity.Groups) {
-		log.WithFields(log.Fields{"old": r.identity.Groups, "new": result.Identity.Groups}).Warn("enroll: groups changed on renewal; restart to apply them locally")
+	wasRevoked = wasRevoked || (current != nil && r.revocations != nil && r.revocations.IsRevoked(current))
+	if groupsChanged || wasRevoked {
+		log.WithFields(log.Fields{
+			"old_groups":  localID.Groups,
+			"new_groups":  result.Identity.Groups,
+			"was_revoked": wasRevoked,
+		}).Info("enroll: certificate updated on renewal; applying new identity live")
+		r.registerSelf()
+		if r.host != nil {
+			peers := r.host.Network().Peers()
+			for _, pid := range peers {
+				_ = r.host.Network().ClosePeer(pid)
+			}
+			r.clearPeerDialBackoff(peers...)
+		}
+		r.clearBootDialBackoff()
+		r.enforcePolicy(ctx)
+		r.triggerBootRefresh(bootRefreshAnnounceNow)
 	}
 	if r.memberSyncMgr != nil {
 		r.memberSyncMgr.TriggerAnnounce(ctx, true)
 	}
 	log.WithField("not_after", result.Identity.NotAfter).Info("enroll: certificate renewed")
-	return nil
+	return true, nil
 }
 
-func sleepCtx(ctx context.Context, d time.Duration) bool {
+func verifiedBundleCRLsRevokeCert(blobs []enroll.CRLBlob, caFiles []string, cert *x509.Certificate) bool {
+	roots, _, err := pki.LoadCertPool(caFiles)
+	if err != nil {
+		return false
+	}
+	scratch := pki.NewCRLSet()
+	for _, blob := range blobs {
+		der, chain, err := pki.DecodeCRLBundle([]byte(blob.CRLPEM + blob.IssuerChainPEM))
+		if err != nil {
+			continue
+		}
+		_, _ = scratch.Add(der, chain, roots)
+	}
+	return scratch.IsRevoked(cert)
+}
+
+func sleepCtxWake(ctx context.Context, d time.Duration, wake <-chan struct{}) (woken bool, ok bool) {
+	if ctx.Err() != nil {
+		return false, false
+	}
+	if wake != nil {
+		select {
+		case <-wake:
+			if ctx.Err() != nil {
+				return false, false
+			}
+			return true, true
+		default:
+		}
+	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return false
+		return false, false
+	case <-wake:
+		if ctx.Err() != nil {
+			return false, false
+		}
+		return true, true
 	case <-timer.C:
-		return true
+		if ctx.Err() != nil {
+			return false, false
+		}
+		return false, true
 	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	_, ok := sleepCtxWake(ctx, d, nil)
+	return ok
 }

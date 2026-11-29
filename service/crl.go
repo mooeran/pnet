@@ -131,7 +131,8 @@ func (r *nodeRuntime) disconnectRevokedPeers() {
 		_ = r.host.Network().ClosePeer(peerID)
 	}
 	if r.localCerts != nil && r.revocations.IsRevoked(r.localCerts.Leaf()) {
-		log.WithField("peername", r.identity.PeerName).Error("crl: this node's own certificate is revoked")
+		log.WithField("peername", r.currentIdentity().PeerName).Warn("crl: this node's own certificate is revoked; triggering renewal check")
+		r.triggerCertRenewCheck()
 	}
 }
 

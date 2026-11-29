@@ -3,11 +3,13 @@ package service
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"pnet/build"
+	"pnet/config"
 	"pnet/configmerge"
 	"pnet/enroll"
 	"pnet/webui"
@@ -21,19 +23,43 @@ type webuiBackend struct {
 	runtime     *nodeRuntime
 	enrollSrv   *enroll.Server
 	store       *webui.ConfigStore
+	metaStore   *webui.NodeMetaStore
 	publishHook func(ctx context.Context, peerName string) error
 	aclHook     func(ctx context.Context) error
 }
 
-func newWebUIBackend(baseCtx context.Context, r *nodeRuntime, enrollSrv *enroll.Server, configPath string) *webuiBackend {
+func resolveWebUIMetaPath(cfg *config.Config, configPath string) string {
+	if cfg != nil {
+		if path := strings.TrimSpace(cfg.WebUI.StateFile); path != "" {
+			return path
+		}
+		if esPath := strings.TrimSpace(cfg.EnrollServer.StateFile); esPath != "" {
+			return filepath.Join(filepath.Dir(esPath), "webui-meta.json")
+		}
+		if cfgDir := strings.TrimSpace(cfg.P2P.ConfigDir); cfgDir != "" {
+			return filepath.Join(cfgDir, "_webui_meta.json")
+		}
+	}
+	if cp := strings.TrimSpace(configPath); cp != "" {
+		return filepath.Join(filepath.Dir(cp), "webui-meta.json")
+	}
+	return ""
+}
+
+func newWebUIBackend(baseCtx context.Context, r *nodeRuntime, enrollSrv *enroll.Server, configPath string) (*webuiBackend, error) {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	hasAdmin := r.identity.HasRole("config-admin")
+	metaStore, err := webui.NewNodeMetaStore(resolveWebUIMetaPath(r.cfg, configPath))
+	if err != nil {
+		return nil, err
+	}
+	hasAdmin := r.currentIdentity().HasRole("config-admin")
 	b := &webuiBackend{
 		baseCtx:   baseCtx,
 		runtime:   r,
 		enrollSrv: enrollSrv,
+		metaStore: metaStore,
 	}
 	b.store = &webui.ConfigStore{
 		ConfigDir:         r.cfg.P2P.ConfigDir,
@@ -46,14 +72,14 @@ func newWebUIBackend(baseCtx context.Context, r *nodeRuntime, enrollSrv *enroll.
 			return b.publishACLConfig()
 		},
 	}
-	return b
+	return b, nil
 }
 
 func (b *webuiBackend) publishNodeConfig(peerName string) error {
 	if b.publishHook != nil {
 		return b.publishHook(b.baseCtx, peerName)
 	}
-	if !b.runtime.identity.HasRole("config-admin") || b.runtime.memberSyncMgr == nil {
+	if !b.runtime.currentIdentity().HasRole("config-admin") || b.runtime.memberSyncMgr == nil {
 		return nil
 	}
 	return b.runtime.memberSyncMgr.publishTargetConfigIfChanged(b.baseCtx, peerName)
@@ -63,11 +89,12 @@ func (b *webuiBackend) publishACLConfig() error {
 	if b.aclHook != nil {
 		return b.aclHook(b.baseCtx)
 	}
-	if !b.runtime.identity.HasRole("config-admin") {
+	localID := b.runtime.currentIdentity()
+	if !localID.HasRole("config-admin") {
 		return nil
 	}
 	if b.runtime.memberSyncMgr == nil {
-		supplement, err := b.runtime.buildConfigSupplement(b.runtime.identity.PeerName)
+		supplement, err := b.runtime.buildConfigSupplement(localID.PeerName)
 		if err != nil {
 			return err
 		}
@@ -75,14 +102,17 @@ func (b *webuiBackend) publishACLConfig() error {
 		b.runtime.applyMergedConfig(b.baseCtx, merged, "config-dir:self")
 		return nil
 	}
-	if err := b.runtime.memberSyncMgr.publishTargetConfigIfChanged(b.baseCtx, b.runtime.identity.PeerName); err != nil {
+	if err := b.runtime.memberSyncMgr.publishTargetConfigIfChanged(b.baseCtx, localID.PeerName); err != nil {
 		return err
 	}
 	return b.runtime.memberSyncMgr.publishAllKnownConfigs(b.baseCtx)
 }
 
 func startWebUIServer(ctx context.Context, r *nodeRuntime, enrollSrv *enroll.Server, configPath string) (*webui.Server, error) {
-	backend := newWebUIBackend(ctx, r, enrollSrv, configPath)
+	backend, err := newWebUIBackend(ctx, r, enrollSrv, configPath)
+	if err != nil {
+		return nil, fmt.Errorf("web_ui: %w", err)
+	}
 	srv, err := webui.NewServer(r.cfg.WebUI, backend)
 	if err != nil {
 		return nil, fmt.Errorf("web_ui: %w", err)
@@ -101,11 +131,12 @@ func startWebUIServer(ctx context.Context, r *nodeRuntime, enrollSrv *enroll.Ser
 
 func (b *webuiBackend) Overview() webui.OverviewResponse {
 	r := b.runtime
+	localID := r.currentIdentity()
 	var peerID string
 	if r.host != nil {
 		peerID = r.host.ID().String()
 	} else {
-		peerID = r.identity.PeerID
+		peerID = localID.PeerID
 	}
 	var crlNum int64
 	if b.enrollSrv != nil {
@@ -127,13 +158,13 @@ func (b *webuiBackend) Overview() webui.OverviewResponse {
 		relayMax = 512
 	}
 	return webui.OverviewResponse{
-		PeerName: r.identity.PeerName,
+		PeerName: localID.PeerName,
 		PeerID:   peerID,
-		Groups:   append([]string(nil), r.identity.Groups...),
-		Roles:    append([]string(nil), r.identity.Roles...),
+		Groups:   append([]string(nil), localID.Groups...),
+		Roles:    append([]string(nil), localID.Roles...),
 		Capabilities: webui.Capabilities{
 			HasEnroll:      b.enrollSrv != nil,
-			HasConfigAdmin: r.identity.HasRole("config-admin"),
+			HasConfigAdmin: localID.HasRole("config-admin"),
 			HasConfigDir:   strings.TrimSpace(r.cfg.P2P.ConfigDir) != "",
 		},
 		CRLNumber: crlNum,
@@ -160,10 +191,11 @@ func (b *webuiBackend) Overview() webui.OverviewResponse {
 
 func (b *webuiBackend) Nodes() []webui.NodeItem {
 	r := b.runtime
+	localIdentity := r.currentIdentity()
 	byName := make(map[string]*webui.NodeItem)
 
 	// 1. Local node
-	localPeerID := r.identity.PeerID
+	localPeerID := localIdentity.PeerID
 	var localAddrs []string
 	if r.host != nil {
 		localPeerID = r.host.ID().String()
@@ -176,17 +208,17 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 		localConnSummary = "local · relay:ON"
 	}
 	localNode := &webui.NodeItem{
-		PeerName:    r.identity.PeerName,
+		PeerName:    localIdentity.PeerName,
 		PeerID:      localPeerID,
 		Version:     build.AppVersion(),
 		Status:      "online",
 		IsLocal:     true,
-		Groups:      append([]string(nil), r.identity.Groups...),
-		Roles:       append([]string(nil), r.identity.Roles...),
+		Groups:      append([]string(nil), localIdentity.Groups...),
+		Roles:       append([]string(nil), localIdentity.Roles...),
 		ConnSummary: localConnSummary,
 		Transport:   "local",
 		RemoteAddrs: localAddrs,
-		Serial:      r.identity.Serial,
+		Serial:      localIdentity.Serial,
 	}
 	if r.localCerts != nil {
 		if leaf := r.localCerts.Leaf(); leaf != nil {
@@ -194,8 +226,8 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 			localNode.NotAfter = &na
 			localNode.Serial = leaf.SerialNumber.String()
 		}
-	} else if !r.identity.NotAfter.IsZero() {
-		na := r.identity.NotAfter
+	} else if !localIdentity.NotAfter.IsZero() {
+		na := localIdentity.NotAfter
 		localNode.NotAfter = &na
 	}
 	if localNode.PeerName != "" {
@@ -222,7 +254,7 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 		if name == "" {
 			name = p.PeerID
 		}
-		if name == r.identity.PeerName {
+		if name == localIdentity.PeerName {
 			continue
 		}
 		conns := make([]webui.NodeConn, 0, len(p.Conns))
@@ -267,7 +299,7 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 	}
 
 	for _, rec := range snap.Registry {
-		if rec.PeerName == "" || rec.PeerName == r.identity.PeerName {
+		if rec.PeerName == "" || rec.PeerName == localIdentity.PeerName {
 			continue
 		}
 		exp := rec.ExpiresAt
@@ -319,7 +351,11 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 			if rec.OS != "" {
 				item.OS = rec.OS
 			}
-			if len(item.Groups) == 0 && len(rec.Groups) > 0 {
+			pendingRenew := rec.Status == enroll.NodeActive && len(rec.Certs) == 0 && len(rec.SupersededCerts) > 0
+			if pendingRenew {
+				item.PendingRenew = true
+				item.Groups = append([]string(nil), rec.Groups...)
+			} else if len(item.Groups) == 0 && len(rec.Groups) > 0 {
 				item.Groups = append([]string(nil), rec.Groups...)
 			}
 			if item.PeerID == "" {
@@ -336,6 +372,10 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 				item.Status = "revoked"
 				item.ConnSummary = "已吊销"
 				item.Transport = ""
+			} else if pendingRenew && len(item.Conns) == 0 {
+				item.Status = "offline"
+				item.ConnSummary = "待重签证书"
+				item.Transport = ""
 			} else if item.Status == "" {
 				item.Status = "offline"
 				item.ConnSummary = "离线"
@@ -347,6 +387,9 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 	for _, item := range byName {
 		if item.Groups == nil {
 			item.Groups = []string{}
+		}
+		if b.metaStore != nil {
+			item.DisplayName = b.metaStore.GetDisplayName(item.PeerName)
 		}
 		if item.Version == "" && r.host != nil && item.PeerID != "" {
 			if pid, err := libp2ppeer.Decode(item.PeerID); err == nil {
@@ -434,6 +477,40 @@ func (b *webuiBackend) PingNode(ctx context.Context, peerName string) (time.Dura
 	return b.runtime.pingPeer(ctx, peerName)
 }
 
+func (b *webuiBackend) UpdateNodeGroups(peerName string, groups []string) (*enroll.NodeRecord, error) {
+	if b.enrollSrv == nil {
+		return nil, webui.ErrDisabled
+	}
+	return b.enrollSrv.UpdateGroups(peerName, groups)
+}
+
+func (b *webuiBackend) SetNodeDisplayName(peerName, displayName string) (string, error) {
+	if b.metaStore == nil {
+		return "", webui.ErrDisabled
+	}
+	cleanPeer, err := webui.ValidatePeerPathName(peerName)
+	if err != nil {
+		return "", err
+	}
+	cleanName, err := webui.NormalizeDisplayName(displayName)
+	if err != nil {
+		return "", err
+	}
+	if cleanName != "" && !b.hasKnownNode(cleanPeer) {
+		return "", fmt.Errorf("%w: node %q", webui.ErrNotFound, cleanPeer)
+	}
+	return b.metaStore.SetDisplayName(cleanPeer, cleanName)
+}
+
+func (b *webuiBackend) hasKnownNode(peerName string) bool {
+	for _, n := range b.Nodes() {
+		if n.PeerName == peerName {
+			return true
+		}
+	}
+	return b.store != nil && b.store.HasNodeConfig(peerName)
+}
+
 func (b *webuiBackend) EnrollState() webui.EnrollStateResponse {
 	if b.enrollSrv == nil {
 		return webui.EnrollStateResponse{Enabled: false}
@@ -460,7 +537,7 @@ func (b *webuiBackend) ApproveEnroll(ref string, groups []string, force bool) (*
 	if err != nil {
 		return nil, err
 	}
-	if b.runtime.identity.HasRole("config-admin") && b.store.HasNodeConfig(rec.PeerName) {
+	if b.runtime.currentIdentity().HasRole("config-admin") && b.store.HasNodeConfig(rec.PeerName) {
 		_ = b.publishNodeConfig(rec.PeerName)
 	}
 	return rec, nil

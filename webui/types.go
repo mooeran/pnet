@@ -22,6 +22,8 @@ type Backend interface {
 	Overview() OverviewResponse
 	Nodes() []NodeItem
 	PingNode(ctx context.Context, peerName string) (time.Duration, error)
+	UpdateNodeGroups(peerName string, groups []string) (*enroll.NodeRecord, error)
+	SetNodeDisplayName(peerName, displayName string) (string, error)
 
 	EnrollState() EnrollStateResponse
 	ApproveEnroll(ref string, groups []string, force bool) (*enroll.NodeRecord, error)
@@ -102,11 +104,13 @@ type NodeConn struct {
 }
 
 type NodeItem struct {
-	PeerName    string     `json:"peername"`
-	PeerID      string     `json:"peerid"`
-	Version     string     `json:"version,omitempty"`
-	Status      string     `json:"status"` // online | offline | revoked
-	IsLocal     bool       `json:"is_local"`
+	PeerName     string     `json:"peername"`
+	DisplayName  string     `json:"display_name,omitempty"`
+	PeerID       string     `json:"peerid"`
+	Version      string     `json:"version,omitempty"`
+	Status       string     `json:"status"` // online | offline | revoked
+	PendingRenew bool       `json:"pending_renew,omitempty"`
+	IsLocal      bool       `json:"is_local"`
 	Groups      []string   `json:"groups"`
 	Roles       []string   `json:"roles,omitempty"`
 	Hostname    string     `json:"hostname,omitempty"`
@@ -130,6 +134,11 @@ type NodesResponse struct {
 type PingResponse struct {
 	PeerName string  `json:"peername"`
 	RTTMs    float64 `json:"rtt_ms"`
+}
+
+type NodeDisplayNameResponse struct {
+	PeerName    string `json:"peername"`
+	DisplayName string `json:"display_name"`
 }
 
 type EnrollStateResponse struct {

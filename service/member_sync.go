@@ -250,7 +250,7 @@ func (gm *memberSyncManager) start(ctx context.Context) {
 		gm.syncPeers(ctx, gm.runtime.host.Network().Peers())
 
 		go gm.announceLoop(ctx)
-		if gm.runtime.identity.HasRole("config-admin") {
+		if gm.runtime.currentIdentity().HasRole("config-admin") {
 			go gm.configPublishLoop(ctx)
 		}
 	})
@@ -424,7 +424,7 @@ func (gm *memberSyncManager) requestMemberSummary(ctx context.Context, peerID li
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(syncStreamTimeout))
 
-	if err := json.NewEncoder(stream).Encode(MemberSyncRequest{PeerName: gm.runtime.identity.PeerName}); err != nil {
+	if err := json.NewEncoder(stream).Encode(MemberSyncRequest{PeerName: gm.runtime.currentIdentity().PeerName}); err != nil {
 		return MemberSummary{}, err
 	}
 	var resp MemberSyncResponse
@@ -444,7 +444,7 @@ func (gm *memberSyncManager) pushMemberSummary(ctx context.Context, peerID libp2
 	}
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(syncStreamTimeout))
-	return json.NewEncoder(stream).Encode(MemberSyncPush{PeerName: gm.runtime.identity.PeerName, Snapshot: snapshot})
+	return json.NewEncoder(stream).Encode(MemberSyncPush{PeerName: gm.runtime.currentIdentity().PeerName, Snapshot: snapshot})
 }
 
 func (gm *memberSyncManager) memberSummarySnapshot() MemberSummary {
@@ -872,7 +872,7 @@ func (gm *memberSyncManager) announceSelf(ctx context.Context, force bool) {
 	gm.runtime.relayMu.RUnlock()
 	addrs, _ := addrInfoStrings(host.ID(), allAddrs)
 	rec := RegistryRecord{
-		PeerName:  gm.runtime.identity.PeerName,
+		PeerName:  gm.runtime.currentIdentity().PeerName,
 		PeerID:    host.ID().String(),
 		Addrs:     addrs,
 		X25519Pub: x25519Pub[:],
@@ -948,8 +948,10 @@ func (gm *memberSyncManager) publishOwnRegistryRecord(ctx context.Context, signe
 	gm.regCache[signed.Record.PeerName] = signed
 	gm.regMu.Unlock()
 	if gm.runtime != nil && gm.runtime.registry != nil {
+		localID := gm.runtime.currentIdentity()
 		gm.runtime.registry.upsert(registryRecord{
 			PeerName:  signed.Record.PeerName,
+			Groups:    localID.Groups,
 			PeerID:    signed.Record.PeerID,
 			Addrs:     append([]string(nil), signed.Record.Addrs...),
 			ExpiresAt: time.Now().Add(registryRecordTTL),
@@ -1014,7 +1016,7 @@ func (gm *memberSyncManager) allKnownConfigTargets() []string {
 		}
 	}
 	if gm.runtime != nil {
-		add(gm.runtime.identity.PeerName)
+		add(gm.runtime.currentIdentity().PeerName)
 		if cfgDir := gm.runtime.cfg.P2P.ConfigDir; cfgDir != "" {
 			if entries, err := os.ReadDir(cfgDir); err == nil {
 				for _, entry := range entries {
@@ -1048,8 +1050,9 @@ func (gm *memberSyncManager) allKnownConfigTargets() []string {
 }
 
 func (gm *memberSyncManager) publishAllKnownConfigs(ctx context.Context) error {
-	if !gm.runtime.identity.HasRole("config-admin") {
-		return fmt.Errorf("member-sync: peer %q lacks config-admin role", gm.runtime.identity.PeerName)
+	localID := gm.runtime.currentIdentity()
+	if !localID.HasRole("config-admin") {
+		return fmt.Errorf("member-sync: peer %q lacks config-admin role", localID.PeerName)
 	}
 	targets := gm.allKnownConfigTargets()
 
@@ -1198,7 +1201,7 @@ func (gm *memberSyncManager) publishTargetConfigIfChanged(ctx context.Context, t
 	}
 	gm.cfgPublishMu.Unlock()
 
-	if targetPeerName == gm.runtime.identity.PeerName {
+	if targetPeerName == gm.runtime.currentIdentity().PeerName {
 		var remote config.Config
 		if err := yaml.Unmarshal(configYAML, &remote); err != nil {
 			return fmt.Errorf("parse self config for %q: %w", targetPeerName, err)
@@ -1258,9 +1261,10 @@ func (gm *memberSyncManager) processRegistryRecord(ctx context.Context, rec Sign
 
 	// config-admin: immediately push config to newly-seen peers so they do not
 	// have to wait for the next configPublishLoop tick (up to 30 s).
+	localID := gm.runtime.currentIdentity()
 	if isNew &&
-		gm.runtime.identity.HasRole("config-admin") &&
-		rec.Record.PeerName != gm.runtime.identity.PeerName {
+		localID.HasRole("config-admin") &&
+		rec.Record.PeerName != localID.PeerName {
 		targetName := rec.Record.PeerName
 		go func() {
 			if err := gm.publishTargetConfigIfChanged(ctx, targetName); err != nil {
@@ -1321,7 +1325,7 @@ func (gm *memberSyncManager) processConfigEnvelope(ctx context.Context, env *Con
 	// Apply only when this node is the intended target AND the issuer matches
 	// the configured config_sync_peer.
 	syncPeer := gm.runtime.cfg.P2P.ConfigSyncPeer
-	if env.TargetPeerName != gm.runtime.identity.PeerName {
+	if env.TargetPeerName != gm.runtime.currentIdentity().PeerName {
 		return
 	}
 	if syncPeer == "" {
@@ -1590,8 +1594,8 @@ func (gm *memberSyncManager) identityForPeerName(peerName string) (pki.Identity,
 	if gm == nil || gm.runtime == nil || peerName == "" {
 		return pki.Identity{}, false
 	}
-	if gm.runtime.identity.PeerName == peerName {
-		return gm.runtime.identity, true
+	if localID := gm.runtime.currentIdentity(); localID.PeerName == peerName {
+		return localID, true
 	}
 	gm.regMu.RLock()
 	rec, ok := gm.regCache[peerName]
@@ -1678,8 +1682,9 @@ func configEnvelopeSignable(env ConfigEnvelope) []byte {
 // The caller must ensure this node's certificate carries the config-admin role
 // and that config_sync_peer matches this node's peername on the target node.
 func (gm *memberSyncManager) PublishConfig(ctx context.Context, targetPeerName string, configYAML []byte) error {
-	if !gm.runtime.identity.HasRole("config-admin") {
-		return fmt.Errorf("member-sync: peer %q lacks config-admin role", gm.runtime.identity.PeerName)
+	localID := gm.runtime.currentIdentity()
+	if !localID.HasRole("config-admin") {
+		return fmt.Errorf("member-sync: peer %q lacks config-admin role", localID.PeerName)
 	}
 	// Look up the target's X25519 public key from the registry cache.
 	gm.regMu.RLock()
@@ -1700,7 +1705,7 @@ func (gm *memberSyncManager) PublishConfig(ctx context.Context, targetPeerName s
 	env := ConfigEnvelope{
 		Version:        1,
 		TargetPeerName: targetPeerName,
-		IssuerPeerName: gm.runtime.identity.PeerName,
+		IssuerPeerName: localID.PeerName,
 		EncryptedBlob:  blob,
 		Timestamp:      gm.nextConfigTimestamp(targetPeerName, time.Now()),
 		IssuerCertPEM:  gm.localCertPEM(),
