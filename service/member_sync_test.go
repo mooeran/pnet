@@ -807,4 +807,310 @@ func TestProcessRegistryRecordUpdatesRegistry(t *testing.T) {
 	if _, ok := gm.regCache["node-a"]; !ok {
 		t.Fatal("regCache missing node-a")
 	}
+	if want := time.Unix(1, 0); !stored.SeenAt.Equal(want) {
+		t.Fatalf("SeenAt = %v, want announcement time %v", stored.SeenAt, want)
+	}
+}
+
+func TestProcessRegistryRecordStaleAnnouncementDoesNotRefreshPresence(t *testing.T) {
+	caDir := t.TempDir()
+	caCert := filepath.Join(caDir, "ca.crt")
+	caKey := filepath.Join(caDir, "ca.key")
+	if _, err := pki.GenerateCA(caCert, caKey, "test-ca", nil, 1, -1); err != nil {
+		t.Fatal(err)
+	}
+	nodeCert := filepath.Join(caDir, "node.crt")
+	nodeKey := filepath.Join(caDir, "node.key")
+	peerID, err := pki.IssueNodeCert(nodeKey, nodeCert, "gone-peer", nil, caCert, caKey, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawKey, err := pki.LoadPrivateKeyFile(nodeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv := rawKey.(ed25519.PrivateKey)
+	_, x25519Pub, err := pki.DeriveX25519FromEd25519(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, err := os.ReadFile(nodeCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCerts, err := pki.LoadCertificateFile(caCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	for _, cert := range caCerts {
+		pool.AddCert(cert)
+	}
+	runtime := &nodeRuntime{registry: newCenterRegistry()}
+	gm := &memberSyncManager{
+		runtime:  runtime,
+		caPool:   pool,
+		regCache: map[string]SignedRegistryRecord{},
+	}
+	oldTS := time.Now().Add(-2 * time.Hour).Unix()
+	rec := RegistryRecord{
+		PeerName:  "gone-peer",
+		PeerID:    peerID,
+		Addrs:     []string{"/ip4/127.0.0.1/tcp/4101/p2p/" + peerID},
+		X25519Pub: x25519Pub[:],
+		Timestamp: oldTS,
+	}
+	recBytes, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := SignedRegistryRecord{Record: rec, CertPEM: certPEM, Signature: ed25519.Sign(priv, recBytes)}
+
+	gm.processRegistryRecord(t.Context(), signed)
+
+	stored, ok := runtime.registry.get("gone-peer")
+	if !ok {
+		t.Fatal("registry missing gone-peer")
+	}
+	wantSeen := time.Unix(oldTS, 0)
+	if !stored.SeenAt.Equal(wantSeen) {
+		t.Fatalf("SeenAt = %v, want signed announcement time %v", stored.SeenAt, wantSeen)
+	}
+	if presenceFresh(stored.SeenAt, time.Now()) {
+		t.Fatal("stale signed announcement should not count as present")
+	}
+	if stored.ExpiresAt.Before(time.Now()) {
+		t.Fatalf("dial cache should still be usable: expires=%v", stored.ExpiresAt)
+	}
+
+	ctrlPath := filepath.Join(t.TempDir(), "center.yml")
+	ctrlYAML := `p2p:
+  ca_files: [/etc/pnet/ca.crt]
+  node_cert_file: /etc/pnet/center.crt
+  node_key_file: /etc/pnet/center.key
+web_ui:
+  enabled: true
+  listen: "127.0.0.1:0"
+  token: "stale-announce-test-token-12"
+`
+	if err := os.WriteFile(ctrlPath, []byte(ctrlYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(ctrlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	rt := newNodeRuntime(cfg, nil, pki.Identity{PeerName: "center", PeerID: "12D3KooWCenter"}, nil)
+	rt.registry = runtime.registry
+	backend, err := newWebUIBackend(context.Background(), rt, nil, ctrlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range backend.Nodes() {
+		if n.PeerName != "gone-peer" {
+			continue
+		}
+		if n.Status != "offline" || n.ConnSummary != "离线" {
+			t.Fatalf("stale gossip peer should be offline in UI: %+v", n)
+		}
+		return
+	}
+	t.Fatal("gone-peer not found in Web UI nodes")
+}
+
+func setupSignedRegistryTestPeer(t *testing.T, peerName string) (*memberSyncManager, *nodeRuntime, ed25519.PrivateKey, []byte, string, []byte) {
+	t.Helper()
+	caDir := t.TempDir()
+	caCert := filepath.Join(caDir, "ca.crt")
+	caKey := filepath.Join(caDir, "ca.key")
+	if _, err := pki.GenerateCA(caCert, caKey, "test-ca", nil, 1, -1); err != nil {
+		t.Fatal(err)
+	}
+	nodeCert := filepath.Join(caDir, "node.crt")
+	nodeKey := filepath.Join(caDir, "node.key")
+	peerID, err := pki.IssueNodeCert(nodeKey, nodeCert, peerName, nil, caCert, caKey, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawKey, err := pki.LoadPrivateKeyFile(nodeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv := rawKey.(ed25519.PrivateKey)
+	_, x25519Pub, err := pki.DeriveX25519FromEd25519(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, err := os.ReadFile(nodeCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCerts, err := pki.LoadCertificateFile(caCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	for _, cert := range caCerts {
+		pool.AddCert(cert)
+	}
+	runtime := &nodeRuntime{registry: newCenterRegistry()}
+	gm := &memberSyncManager{
+		runtime:  runtime,
+		caPool:   pool,
+		regCache: map[string]SignedRegistryRecord{},
+	}
+	return gm, runtime, priv, certPEM, peerID, x25519Pub[:]
+}
+
+func signedRegistryRecordForTest(t *testing.T, priv ed25519.PrivateKey, certPEM []byte, peerName, peerID string, x25519Pub []byte, timestamp int64) SignedRegistryRecord {
+	t.Helper()
+	rec := RegistryRecord{
+		PeerName:  peerName,
+		PeerID:    peerID,
+		Addrs:     []string{"/ip4/127.0.0.1/tcp/4101/p2p/" + peerID},
+		X25519Pub: x25519Pub,
+		Timestamp: timestamp,
+	}
+	recBytes, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return SignedRegistryRecord{Record: rec, CertPEM: certPEM, Signature: ed25519.Sign(priv, recBytes)}
+}
+
+func TestProcessRegistryRecordRejectsInvalidAnnouncementTimestamp(t *testing.T) {
+	gm, runtime, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "ts-peer")
+
+	cases := []struct {
+		name string
+		ts   int64
+	}{
+		{name: "zero", ts: 0},
+		{name: "negative", ts: -1},
+		{name: "far_future", ts: time.Now().Add(2 * time.Hour).Unix()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gm.regCache = map[string]SignedRegistryRecord{}
+			runtime.registry = newCenterRegistry()
+			signed := signedRegistryRecordForTest(t, priv, certPEM, "ts-peer", peerID, x25519Pub, tc.ts)
+			gm.processRegistryRecord(t.Context(), signed)
+			if _, ok := gm.regCache["ts-peer"]; ok {
+				t.Fatal("invalid timestamp should not advance regCache")
+			}
+			if _, ok := runtime.registry.get("ts-peer"); ok {
+				t.Fatal("invalid timestamp should not upsert registry record")
+			}
+		})
+	}
+}
+
+func TestProcessRegistryRecordReplacesUnusableCachedTimestamp(t *testing.T) {
+	gm, runtime, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "skew-peer")
+	poisonTS := time.Now().Add(2 * time.Hour).Unix()
+	gm.regCache["skew-peer"] = SignedRegistryRecord{
+		Record: RegistryRecord{
+			PeerName:  "skew-peer",
+			PeerID:    peerID,
+			Addrs:     []string{"/ip4/127.0.0.1/tcp/4101/p2p/" + peerID},
+			X25519Pub: x25519Pub,
+			Timestamp: poisonTS,
+		},
+	}
+
+	goodTS := time.Now().Add(-10 * time.Minute).Unix()
+	signed := signedRegistryRecordForTest(t, priv, certPEM, "skew-peer", peerID, x25519Pub, goodTS)
+	gm.processRegistryRecord(t.Context(), signed)
+
+	if got, ok := gm.regCache["skew-peer"]; !ok || got.Record.Timestamp != goodTS {
+		t.Fatalf("regCache = %+v, want timestamp %d", got.Record, goodTS)
+	}
+	stored, ok := runtime.registry.get("skew-peer")
+	if !ok {
+		t.Fatal("registry missing skew-peer")
+	}
+	wantSeen := time.Unix(goodTS, 0)
+	if !stored.SeenAt.Equal(wantSeen) {
+		t.Fatalf("SeenAt = %v, want %v", stored.SeenAt, wantSeen)
+	}
+	if presenceFresh(stored.SeenAt, time.Now()) {
+		t.Fatal("replaced stale announcement should not count as present")
+	}
+}
+
+func TestMemberSummaryFetchRecoversUnusableCachedRegistryTimestamp(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gm, runtime, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "skew-peer")
+	poisonTS := time.Now().Add(2 * time.Hour).Unix()
+	gm.regCache["skew-peer"] = SignedRegistryRecord{
+		Record: RegistryRecord{
+			PeerName:  "skew-peer",
+			PeerID:    peerID,
+			Addrs:     []string{"/ip4/127.0.0.1/tcp/4101/p2p/" + peerID},
+			X25519Pub: x25519Pub,
+			Timestamp: poisonTS,
+		},
+	}
+
+	goodTS := time.Now().Add(-10 * time.Minute).Unix()
+	signed := signedRegistryRecordForTest(t, priv, certPEM, "skew-peer", peerID, x25519Pub, goodTS)
+	regDigest, err := registryDigestFor(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gm.fetchTaskQueue = make(chan memberFetchTask, 8)
+	gm.fetchTaskSeen = make(map[string]struct{})
+	go gm.fetchTaskWorkerLoop(ctx)
+
+	var fetched int
+	var wg sync.WaitGroup
+	wg.Add(1)
+	gm.fetchRegistry = func(_ context.Context, _ libp2ppeer.ID, digest RegistryDigest) (*SignedRegistryRecord, error) {
+		defer wg.Done()
+		fetched++
+		if digest.PeerName != "skew-peer" {
+			t.Fatalf("unexpected digest: %+v", digest)
+		}
+		return &signed, nil
+	}
+
+	gm.reconcileMemberSummary(t.Context(), libp2ppeer.ID("peer-upstream"), MemberSummary{
+		Registry: []RegistryDigest{regDigest},
+	})
+	wg.Wait()
+
+	if fetched != 1 {
+		t.Fatalf("fetchRegistry called %d times, want 1", fetched)
+	}
+	deadline := time.Now().Add(time.Second)
+	var got SignedRegistryRecord
+	var ok bool
+	for {
+		gm.regMu.RLock()
+		got, ok = gm.regCache["skew-peer"]
+		gm.regMu.RUnlock()
+		if ok && got.Record.Timestamp == goodTS {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !ok || got.Record.Timestamp != goodTS {
+		t.Fatalf("regCache = %+v, want timestamp %d", got.Record, goodTS)
+	}
+	stored, ok := runtime.registry.get("skew-peer")
+	if !ok {
+		t.Fatal("registry missing skew-peer")
+	}
+	if stored.SeenAt.IsZero() || presenceFresh(stored.SeenAt, time.Now()) {
+		t.Fatalf("recovered stale announcement should not look present: SeenAt=%v", stored.SeenAt)
+	}
 }

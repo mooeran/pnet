@@ -44,6 +44,7 @@ type registrySnapshot struct {
 	Groups    []string  `json:"groups,omitempty"`
 	Addrs     []string  `json:"addrs,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
+	SeenAt    time.Time `json:"seen_at,omitempty"`
 }
 
 type peerStatusSnapshot struct {
@@ -174,16 +175,21 @@ func (r *nodeRuntime) collectPeerStatus() peerStatusSnapshot {
 
 	if r.registry != nil {
 		for _, rec := range r.registry.listRecords() {
-			snapshot.Registry = append(snapshot.Registry, registrySnapshot{
-				PeerName:  rec.PeerName,
-				PeerID:    rec.PeerID,
-				Groups:    append([]string(nil), rec.Groups...),
-				Addrs:     append([]string(nil), rec.Addrs...),
-				ExpiresAt: rec.ExpiresAt,
-			})
+			snapshot.Registry = append(snapshot.Registry, registrySnapshotFrom(rec))
 		}
 	}
 	return snapshot
+}
+
+func registrySnapshotFrom(rec registryRecord) registrySnapshot {
+	return registrySnapshot{
+		PeerName:  rec.PeerName,
+		PeerID:    rec.PeerID,
+		Groups:    append([]string(nil), rec.Groups...),
+		Addrs:     append([]string(nil), rec.Addrs...),
+		ExpiresAt: rec.ExpiresAt,
+		SeenAt:    rec.SeenAt,
+	}
 }
 
 func writePeerStatus(w fmtWriter, snapshot peerStatusSnapshot, asJSON bool) error {

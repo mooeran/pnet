@@ -39,9 +39,16 @@ const (
 	// request may be proxied before the search is abandoned.  This prevents
 	// loops in ring/mesh topologies.
 	resolveProxyMaxHops = 5
-	// registryRecordTTL is the local freshness window for member-sync derived
-	// registry entries.
+	// registryRecordTTL is how long a member-sync record stays usable for
+	// dialing. It is not the Web UI online window.
 	registryRecordTTL = 20 * time.Minute
+	// presenceOnlineTTL is how long the Web UI keeps a peer online after its
+	// last signed announcement. Three heartbeats tolerates one missed gossip
+	// round without flapping the badge.
+	presenceOnlineTTL = 3 * registryFallbackInterval
+	// registryAnnouncementMaxSkew is how far ahead of local time a signed
+	// registry timestamp may be while still advancing cache and presence.
+	registryAnnouncementMaxSkew = presenceOnlineTTL
 	aclFileName       = "_acl.yml"
 	maxACLFileBytes   = 1 << 20
 )
@@ -72,6 +79,10 @@ type registryRecord struct {
 	PeerID    string
 	Addrs     []string
 	ExpiresAt time.Time
+	// SeenAt is the time embedded in the peer's last accepted signed registry
+	// announcement. The Web UI uses it for online/offline; ExpiresAt stays the
+	// dial TTL.
+	SeenAt time.Time
 }
 
 type bootRefreshReason uint8
@@ -90,9 +101,59 @@ func newCenterRegistry() *centerRegistry {
 	return &centerRegistry{records: make(map[string]registryRecord)}
 }
 
+// presenceFresh reports whether a signed announcement is recent enough for
+// the Web UI to show that peer as online.
+func presenceFresh(seen, now time.Time) bool {
+	return !seen.IsZero() && !now.After(seen.Add(presenceOnlineTTL))
+}
+
+func registryMaxAcceptableUnix(now time.Time) int64 {
+	return now.Add(registryAnnouncementMaxSkew).Unix()
+}
+
+// registryTimestampAcceptable reports whether a signed registry timestamp may
+// advance the member-sync cache and populate presence.
+func registryTimestampAcceptable(timestamp int64, now time.Time) bool {
+	if timestamp <= 0 {
+		return false
+	}
+	if timestamp > registryMaxAcceptableUnix(now) {
+		return false
+	}
+	return !time.Unix(timestamp, 0).After(now.Add(registryAnnouncementMaxSkew))
+}
+
+// registryCacheTimestampUnusable reports whether a cached registry timestamp
+// should not block replacement by an acceptable announcement.
+func registryCacheTimestampUnusable(timestamp int64, now time.Time) bool {
+	if timestamp <= 0 {
+		return false
+	}
+	if timestamp > registryMaxAcceptableUnix(now) {
+		return true
+	}
+	return time.Unix(timestamp, 0).After(now.Add(registryAnnouncementMaxSkew))
+}
+
+// registrySeenAtFromAnnouncement maps an acceptable signed timestamp to the
+// presence clock. Callers must validate with registryTimestampAcceptable first.
+// Future timestamps within skew are clamped to now so presenceFresh stays
+// within presenceOnlineTTL from acceptance, not from the peer's clock.
+func registrySeenAtFromAnnouncement(timestamp int64, now time.Time) time.Time {
+	if timestamp <= 0 || !registryTimestampAcceptable(timestamp, now) {
+		return time.Time{}
+	}
+	seen := time.Unix(timestamp, 0)
+	if seen.After(now) {
+		return now
+	}
+	return seen
+}
+
 func (r *centerRegistry) upsert(record registryRecord) {
+	now := time.Now()
 	if record.ExpiresAt.IsZero() {
-		record.ExpiresAt = time.Now().Add(registryRecordTTL)
+		record.ExpiresAt = now.Add(registryRecordTTL)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

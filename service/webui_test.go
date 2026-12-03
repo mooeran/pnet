@@ -493,3 +493,58 @@ func TestResolveWebUIMetaPath(t *testing.T) {
 		t.Fatalf("empty fallback got %q", got)
 	}
 }
+
+func TestWebUINodeStatusUsesPresenceWindow(t *testing.T) {
+	dir := t.TempDir()
+	ctrlPath := filepath.Join(dir, "center.yml")
+	ctrlYAML := `p2p:
+  ca_files: [/etc/pnet/ca.crt]
+  node_cert_file: /etc/pnet/center.crt
+  node_key_file: /etc/pnet/center.key
+web_ui:
+  enabled: true
+  listen: "127.0.0.1:0"
+  token: "presence-window-test-token-1234"
+`
+	if err := os.WriteFile(ctrlPath, []byte(ctrlYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(ctrlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	rt := newNodeRuntime(cfg, nil, pki.Identity{PeerName: "center", PeerID: "12D3KooWCenter"}, nil)
+	rt.registry.upsert(registryRecord{
+		PeerName:  "fresh-peer",
+		PeerID:    "peer-fresh",
+		ExpiresAt: time.Now().Add(registryRecordTTL),
+		SeenAt:    time.Now(),
+	})
+	rt.registry.upsert(registryRecord{
+		PeerName:  "stale-peer",
+		PeerID:    "peer-stale",
+		ExpiresAt: time.Now().Add(registryRecordTTL),
+		SeenAt:    time.Now().Add(-2 * presenceOnlineTTL),
+	})
+
+	backend, err := newWebUIBackend(context.Background(), rt, nil, ctrlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]webui.NodeItem{}
+	for _, n := range backend.Nodes() {
+		got[n.PeerName] = n
+	}
+	if got["center"].Status != "online" || !got["center"].IsLocal {
+		t.Fatalf("local node: %+v", got["center"])
+	}
+	if got["fresh-peer"].Status != "online" || got["fresh-peer"].ConnSummary != "已注册 (mesh)" {
+		t.Fatalf("fresh registry peer: %+v", got["fresh-peer"])
+	}
+	if got["stale-peer"].Status != "offline" || got["stale-peer"].ConnSummary != "离线" {
+		t.Fatalf("stale registry peer still looks online: %+v", got["stale-peer"])
+	}
+}

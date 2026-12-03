@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"path/filepath"
 	"testing"
@@ -50,6 +51,38 @@ func (c testPeerConnState) IsClosed() bool {
 	return c.closed
 }
 
+func TestRegistryTimestampAcceptableRejectsInt64UpperBoundary(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	maxOK := registryMaxAcceptableUnix(now)
+	if !registryTimestampAcceptable(maxOK, now) {
+		t.Fatalf("timestamp %d at skew limit should be acceptable", maxOK)
+	}
+	if registryTimestampAcceptable(maxOK+1, now) {
+		t.Fatalf("timestamp %d above skew limit should be rejected", maxOK+1)
+	}
+	if registryTimestampAcceptable(math.MaxInt64, now) {
+		t.Fatal("max int64 timestamp must be rejected before time.Unix wrap")
+	}
+	if !registryCacheTimestampUnusable(math.MaxInt64, now) {
+		t.Fatal("max int64 cached timestamp must be unusable")
+	}
+}
+
+func TestRegistrySeenAtClampsFutureSkewForPresence(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	futureTS := now.Add(registryAnnouncementMaxSkew).Unix()
+	seen := registrySeenAtFromAnnouncement(futureTS, now)
+	if !seen.Equal(now) {
+		t.Fatalf("SeenAt = %v, want local now %v", seen, now)
+	}
+	if !presenceFresh(seen, now) {
+		t.Fatal("clamped announcement should count as present at acceptance")
+	}
+	if presenceFresh(seen, now.Add(presenceOnlineTTL+time.Second)) {
+		t.Fatal("presence should expire about presenceOnlineTTL after acceptance, not after peer clock")
+	}
+}
+
 func TestCenterRegistryUpsertAssignsExpiryByDefault(t *testing.T) {
 	registry := newCenterRegistry()
 	before := time.Now()
@@ -63,6 +96,9 @@ func TestCenterRegistryUpsertAssignsExpiryByDefault(t *testing.T) {
 	}
 	if record.ExpiresAt.Before(before.Add(registryRecordTTL - time.Minute)) {
 		t.Fatalf("record expiry too early: %v", record.ExpiresAt)
+	}
+	if !record.SeenAt.IsZero() {
+		t.Fatalf("registry upsert should not infer presence; SeenAt=%v", record.SeenAt)
 	}
 }
 

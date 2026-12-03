@@ -240,13 +240,7 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 		snap = r.collectPeerStatus()
 	} else if r.registry != nil {
 		for _, rec := range r.registry.listRecords() {
-			snap.Registry = append(snap.Registry, registrySnapshot{
-				PeerName:  rec.PeerName,
-				PeerID:    rec.PeerID,
-				Groups:    append([]string(nil), rec.Groups...),
-				Addrs:     append([]string(nil), rec.Addrs...),
-				ExpiresAt: rec.ExpiresAt,
-			})
+			snap.Registry = append(snap.Registry, registrySnapshotFrom(rec))
 		}
 	}
 	for _, p := range snap.Connected {
@@ -305,12 +299,18 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 		exp := rec.ExpiresAt
 		item, ok := byName[rec.PeerName]
 		if !ok {
+			status := "offline"
+			summary := "离线"
+			if presenceFresh(rec.SeenAt, time.Now()) {
+				status = "online"
+				summary = "已注册 (mesh)"
+			}
 			item = &webui.NodeItem{
 				PeerName:    rec.PeerName,
 				PeerID:      rec.PeerID,
-				Status:      "online",
+				Status:      status,
 				Groups:      append([]string(nil), rec.Groups...),
-				ConnSummary: "已注册 (mesh)",
+				ConnSummary: summary,
 				RemoteAddrs: append([]string(nil), rec.Addrs...),
 				RegExpires:  &exp,
 			}
