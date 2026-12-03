@@ -6,6 +6,7 @@ import (
 	"net"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,10 @@ func newEnrolledRuntime(t *testing.T, ctx context.Context) (*nodeRuntime, *hostS
 }
 
 func newEnrolledRuntimeWithServer(t *testing.T, ctx context.Context) (*nodeRuntime, *hostSecurity, *config.Config, *enroll.Server, *pki.CRLSet) {
+	return newEnrolledRuntimeWithServerCertValidity(t, ctx, 24*time.Hour)
+}
+
+func newEnrolledRuntimeWithServerCertValidity(t *testing.T, ctx context.Context, certValidity time.Duration) (*nodeRuntime, *hostSecurity, *config.Config, *enroll.Server, *pki.CRLSet) {
 	t.Helper()
 	dir := t.TempDir()
 	rootCert, rootKey := filepath.Join(dir, "root.crt"), filepath.Join(dir, "root.key")
@@ -45,7 +50,7 @@ func newEnrolledRuntimeWithServer(t *testing.T, ctx context.Context) (*nodeRunti
 		Listen: ln.Addr().String(), PublicAddr: ln.Addr().String(),
 		IssuerCertFile: interCert, IssuerKeyFile: interKey,
 		CAFiles: []string{rootCert}, StateFile: filepath.Join(dir, "enroll.json"),
-		CertValidity: 24 * time.Hour, PendingTTL: time.Hour, MaxPending: 10,
+		CertValidity: certValidity, PendingTTL: time.Hour, MaxPending: 10,
 		NamePattern: config.DefaultEnrollNamePattern, DefaultGroups: []string{"ops"},
 		ServerPeerName: "center",
 		Revocations:    srvCRLSet,
@@ -104,6 +109,74 @@ func newEnrolledRuntimeWithServer(t *testing.T, ctx context.Context) (*nodeRunti
 		t.Fatal(err)
 	}
 	return runtime, sec, cfg, srv, srvCRLSet
+}
+
+func TestRenewCertificateRejectsShorterNotAfterDespiteSupersession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const longValidity = 72 * time.Hour
+	const shortValidity = time.Hour
+	runtime, sec, cfg, srv, srvCRL := newEnrolledRuntimeWithServerCertValidity(t, ctx, longValidity)
+	current := sec.certs.Leaf()
+
+	if _, err := srv.UpdateGroups("node1", []string{"alpha", "beta"}); err != nil {
+		t.Fatal(err)
+	}
+	if !srvCRL.IsRevoked(current) {
+		t.Fatal("UpdateGroups must revoke the superseded certificate")
+	}
+
+	workDir := filepath.Dir(filepath.Dir(cfg.P2P.NodeCertFile))
+	rootCert := filepath.Join(workDir, "root.crt")
+	interCert := filepath.Join(workDir, "inter.crt")
+	interKey := filepath.Join(workDir, "inter.key")
+	stateFile := filepath.Join(workDir, "enroll.json")
+	roots, _, err := pki.LoadCertPool([]string{rootCert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortCRL := pki.NewCRLSet()
+	shortLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortSrv, err := enroll.NewServer(enroll.ServerOptions{
+		Listen: shortLn.Addr().String(), PublicAddr: shortLn.Addr().String(),
+		IssuerCertFile: interCert, IssuerKeyFile: interKey,
+		CAFiles: []string{rootCert}, StateFile: stateFile,
+		CertValidity: shortValidity, PendingTTL: time.Hour, MaxPending: 10,
+		NamePattern: config.DefaultEnrollNamePattern, DefaultGroups: []string{"ops"},
+		ServerPeerName: "center",
+		Revocations:    shortCRL,
+		OnCRL: func(der []byte, chain []*x509.Certificate) {
+			if _, err := shortCRL.Add(der, chain, roots); err != nil {
+				t.Errorf("short server OnCRL invalid: %v", err)
+			}
+		},
+		ClientConfig: func(string, []string) ([]byte, error) { return []byte("p2p: {}\n"), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shortSrv.Serve(ctx, shortLn); err != nil {
+		t.Fatal(err)
+	}
+	runtime.cfg.Enroll.Server = shortLn.Addr().String()
+
+	err = runtime.renewCertificate(ctx)
+	if err == nil || !strings.Contains(err.Error(), "does not extend") {
+		t.Fatalf("renewCertificate() = %v, want shorter NotAfter rejection", err)
+	}
+	if sec.certs.Leaf().SerialNumber.Cmp(current.SerialNumber) != 0 {
+		t.Fatal("shorter renewal must not hot-swap the holder")
+	}
+	onDisk, err := pki.LoadCertificateFile(cfg.P2P.NodeCertFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if onDisk[0].SerialNumber.Cmp(current.SerialNumber) != 0 {
+		t.Fatal("shorter renewal must not replace node_cert_file")
+	}
 }
 
 // TestRenewCertificateHotSwapsLocalCert drives renewCertificate against a

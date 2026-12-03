@@ -37,8 +37,11 @@ import (
 )
 
 const (
-	registryScanInterval      = 5 * time.Second
-	registryFallbackInterval  = 10 * time.Minute
+	registryScanInterval = 5 * time.Second
+	// registryFallbackInterval republishes this node's signed registry record
+	// even when its addresses are unchanged. Receivers use that announcement
+	// as liveness for the Web UI (see presenceOnlineTTL).
+	registryFallbackInterval  = 30 * time.Second
 	configScanInterval        = 5 * time.Second
 	configFallbackInterval    = 10 * time.Minute
 	policyScanInterval        = 5 * time.Second
@@ -797,7 +800,12 @@ func (gm *memberSyncManager) needsRegistryFetch(remote RegistryDigest) bool {
 	if !ok {
 		return true
 	}
+	now := time.Now()
 	if remote.Timestamp > local.Record.Timestamp {
+		return true
+	}
+	if registryCacheTimestampUnusable(local.Record.Timestamp, now) &&
+		registryTimestampAcceptable(remote.Timestamp, now) {
 		return true
 	}
 	if remote.Timestamp == local.Record.Timestamp {
@@ -947,6 +955,7 @@ func (gm *memberSyncManager) publishOwnRegistryRecord(ctx context.Context, signe
 	gm.regMu.Lock()
 	gm.regCache[signed.Record.PeerName] = signed
 	gm.regMu.Unlock()
+	now := time.Now()
 	if gm.runtime != nil && gm.runtime.registry != nil {
 		localID := gm.runtime.currentIdentity()
 		gm.runtime.registry.upsert(registryRecord{
@@ -954,7 +963,8 @@ func (gm *memberSyncManager) publishOwnRegistryRecord(ctx context.Context, signe
 			Groups:    localID.Groups,
 			PeerID:    signed.Record.PeerID,
 			Addrs:     append([]string(nil), signed.Record.Addrs...),
-			ExpiresAt: time.Now().Add(registryRecordTTL),
+			ExpiresAt: now.Add(registryRecordTTL),
+			SeenAt:    registrySeenAtFromAnnouncement(signed.Record.Timestamp, now),
 		})
 	}
 	if gm.runtime != nil && gm.runtime.proxyMgr != nil {
@@ -1233,11 +1243,21 @@ func (gm *memberSyncManager) processRegistryRecord(ctx context.Context, rec Sign
 		log.WithError(err).Debug("member-sync: registry record rejected")
 		return
 	}
+	now := time.Now()
+	if !registryTimestampAcceptable(rec.Record.Timestamp, now) {
+		log.WithFields(log.Fields{
+			"peername":  rec.Record.PeerName,
+			"timestamp": rec.Record.Timestamp,
+		}).Debug("member-sync: registry record rejected: timestamp out of acceptable range")
+		return
+	}
 	gm.regMu.Lock()
 	existing, ok := gm.regCache[rec.Record.PeerName]
 	if ok && rec.Record.Timestamp <= existing.Record.Timestamp {
-		gm.regMu.Unlock()
-		return // not newer
+		if !registryCacheTimestampUnusable(existing.Record.Timestamp, now) {
+			gm.regMu.Unlock()
+			return // not newer
+		}
 	}
 	isNew := !ok
 	gm.regCache[rec.Record.PeerName] = rec
@@ -1248,7 +1268,8 @@ func (gm *memberSyncManager) processRegistryRecord(ctx context.Context, rec Sign
 		PeerName:  rec.Record.PeerName,
 		PeerID:    rec.Record.PeerID,
 		Addrs:     append([]string(nil), rec.Record.Addrs...),
-		ExpiresAt: time.Now().Add(registryRecordTTL),
+		ExpiresAt: now.Add(registryRecordTTL),
+		SeenAt:    registrySeenAtFromAnnouncement(rec.Record.Timestamp, now),
 	})
 	log.WithFields(log.Fields{
 		"peername":  rec.Record.PeerName,
@@ -1500,9 +1521,12 @@ func (gm *memberSyncManager) fetchRegistryFromPeer(ctx context.Context, peerID l
 	_ = stream.SetDeadline(time.Now().Add(syncStreamTimeout))
 
 	minTimestamp := int64(0)
+	now := time.Now()
 	gm.regMu.RLock()
 	if local, ok := gm.regCache[digest.PeerName]; ok {
-		minTimestamp = local.Record.Timestamp
+		if !registryCacheTimestampUnusable(local.Record.Timestamp, now) {
+			minTimestamp = local.Record.Timestamp
+		}
 	}
 	gm.regMu.RUnlock()
 
