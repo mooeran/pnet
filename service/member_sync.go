@@ -12,6 +12,7 @@ package service
 //     cache and forward the blob without being able to read it.
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -86,6 +87,13 @@ type memberFetchTask struct {
 	crlDigest      *CRLDigest
 }
 
+// supersededRegistryRecord identifies one signed registry announcement that was
+// displaced and must not be fetched or applied again.
+type supersededRegistryRecord struct {
+	timestamp int64
+	hash      [32]byte
+}
+
 // memberSyncManager owns the member-sync state and all related caches.
 type memberSyncManager struct {
 	runtime   *nodeRuntime
@@ -111,6 +119,10 @@ type memberSyncManager struct {
 	// regCache: peername → latest verified SignedRegistryRecord
 	regMu    sync.RWMutex
 	regCache map[string]SignedRegistryRecord
+	// regSuperseded: peername → registry announcements that must not be refetched
+	// or re-ingested after a corrected lower timestamp displaces an unusable future.
+	regSupersededMu sync.Mutex
+	regSuperseded    map[string][]supersededRegistryRecord
 	// regPublishMu serializes change-driven registry publication decisions.
 	regPublishMu    sync.Mutex
 	regPublishedSum [32]byte
@@ -180,6 +192,7 @@ func newMemberSyncManager(ctx context.Context, runtime *nodeRuntime, keyFile, ce
 		pendingReg:      make(map[string]pendingRegistryFetch),
 		pendingCfg:      make(map[string]pendingConfigFetch),
 		regCache:        make(map[string]SignedRegistryRecord),
+		regSuperseded:   make(map[string][]supersededRegistryRecord),
 		cfgCache:        make(map[string]*ConfigEnvelope),
 		cfgPublishedSum: make(map[string][32]byte),
 		cfgFileState:    make(map[string]configFileState),
@@ -661,13 +674,38 @@ func (gm *memberSyncManager) processRegistryFetchTask(ctx context.Context, peerI
 		return
 	}
 	if rec != nil {
+		if gm.isSupersededRegistryRecord(rec.Record.PeerName, rec.Record) {
+			gm.clearPendingRegistryFetch(peerID, digest)
+			return
+		}
 		gm.processRegistryRecord(ctx, *rec)
+		if gm.needsRegistryFetch(digest) && !registryRecordSatisfiesDigest(*rec, digest) {
+			gm.clearPendingRegistryFetch(peerID, digest)
+			return
+		}
 	}
 	if gm.needsRegistryFetch(digest) {
 		gm.schedulePendingRegistryFetch(peerID, digest, now)
 		return
 	}
 	gm.clearPendingRegistryFetch(peerID, digest)
+}
+
+func registryRecordSatisfiesDigest(rec SignedRegistryRecord, digest RegistryDigest) bool {
+	if rec.Record.PeerName != digest.PeerName {
+		return false
+	}
+	if digest.Timestamp > 0 && rec.Record.Timestamp != digest.Timestamp {
+		return false
+	}
+	if len(digest.Hash) == 0 {
+		return true
+	}
+	sum, err := registryRecordContentHash(rec.Record)
+	if err != nil {
+		return false
+	}
+	return equalDigestHash(digest.Hash, sum[:])
 }
 
 func (gm *memberSyncManager) processConfigFetchTask(ctx context.Context, peerID libp2ppeer.ID, digest ConfigDigest, now time.Time) {
@@ -793,7 +831,317 @@ func (gm *memberSyncManager) reconcileMemberSummary(ctx context.Context, peerID 
 	}
 }
 
+func (gm *memberSyncManager) rememberSupersededRegistry(peerName string, rec RegistryRecord) {
+	if gm == nil || peerName == "" {
+		return
+	}
+	sum, err := registryRecordContentHash(rec)
+	if err != nil {
+		return
+	}
+	entry := supersededRegistryRecord{timestamp: rec.Timestamp, hash: sum}
+	gm.regSupersededMu.Lock()
+	defer gm.regSupersededMu.Unlock()
+	if gm.regSuperseded == nil {
+		gm.regSuperseded = make(map[string][]supersededRegistryRecord)
+	}
+	for _, existing := range gm.regSuperseded[peerName] {
+		if existing.timestamp == entry.timestamp && existing.hash == entry.hash {
+			return
+		}
+	}
+	gm.regSuperseded[peerName] = append(gm.regSuperseded[peerName], entry)
+}
+
+func (gm *memberSyncManager) isSupersededRegistry(peerName string, timestamp int64, hash []byte) bool {
+	if gm == nil || peerName == "" || len(hash) == 0 {
+		return false
+	}
+	gm.regSupersededMu.Lock()
+	defer gm.regSupersededMu.Unlock()
+	for _, entry := range gm.regSuperseded[peerName] {
+		if entry.timestamp == timestamp && equalDigestHash(hash, entry.hash[:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (gm *memberSyncManager) isSupersededRegistryRecord(peerName string, rec RegistryRecord) bool {
+	sum, err := registryRecordContentHash(rec)
+	if err != nil {
+		return false
+	}
+	return gm.isSupersededRegistry(peerName, rec.Timestamp, sum[:])
+}
+
+func (gm *memberSyncManager) isSupersededRegistryDigest(digest RegistryDigest) bool {
+	return gm.isSupersededRegistry(digest.PeerName, digest.Timestamp, digest.Hash)
+}
+
+func certValidityOverlapStart(a, b *x509.Certificate) time.Time {
+	if a.NotBefore.After(b.NotBefore) {
+		return a.NotBefore
+	}
+	return b.NotBefore
+}
+
+func certValidityOverlapEnd(a, b *x509.Certificate) time.Time {
+	if a.NotAfter.Before(b.NotAfter) {
+		return a.NotAfter
+	}
+	return b.NotAfter
+}
+
+func certIssuerCandidates(cur *x509.Certificate, pemChain, localCAs []*x509.Certificate) []*x509.Certificate {
+	if cur == nil {
+		return nil
+	}
+	var out []*x509.Certificate
+	for _, c := range pemChain {
+		if c == nil {
+			continue
+		}
+		if bytes.Equal(cur.RawIssuer, c.RawSubject) && cur.CheckSignatureFrom(c) == nil {
+			out = append(out, c)
+		}
+	}
+	for _, c := range localCAs {
+		if c == nil {
+			continue
+		}
+		if bytes.Equal(cur.RawIssuer, c.RawSubject) && cur.CheckSignatureFrom(c) == nil {
+			out = append(out, c)
+		}
+	}
+	return dedupeCertCandidates(out)
+}
+
+func dedupeCertCandidates(certs []*x509.Certificate) []*x509.Certificate {
+	if len(certs) <= 1 {
+		return certs
+	}
+	out := make([]*x509.Certificate, 0, len(certs))
+	for _, c := range certs {
+		if c == nil {
+			continue
+		}
+		dup := false
+		for _, prior := range out {
+			if prior != nil && bytes.Equal(prior.Raw, c.Raw) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func certIsLocalTrustAnchor(c *x509.Certificate, localCAs []*x509.Certificate) bool {
+	if c == nil {
+		return false
+	}
+	for _, anchor := range localCAs {
+		if anchor != nil && anchor.Equal(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func certAlreadyInIssuerPath(c *x509.Certificate, path []*x509.Certificate) bool {
+	if c == nil {
+		return true
+	}
+	for _, p := range path {
+		if p == nil {
+			continue
+		}
+		if p.Equal(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCertIssuerPaths(leaf *x509.Certificate, pemChain, localCAs []*x509.Certificate) [][]*x509.Certificate {
+	if leaf == nil {
+		return nil
+	}
+	var paths [][]*x509.Certificate
+	var walk func(cur *x509.Certificate, path []*x509.Certificate, depth int)
+	walk = func(cur *x509.Certificate, path []*x509.Certificate, depth int) {
+		if depth > len(pemChain)+len(localCAs)+2 {
+			return
+		}
+		parents := certIssuerCandidates(cur, pemChain, localCAs)
+		var next []*x509.Certificate
+		for _, parent := range parents {
+			if certAlreadyInIssuerPath(parent, path) {
+				continue
+			}
+			next = append(next, parent)
+		}
+		if len(next) == 0 {
+			if len(path) > 0 {
+				paths = append(paths, append([]*x509.Certificate(nil), path...))
+			}
+			return
+		}
+		for _, parent := range next {
+			newPath := append(path, parent)
+			if certIsLocalTrustAnchor(parent, localCAs) {
+				paths = append(paths, append([]*x509.Certificate(nil), newPath...))
+			}
+			walk(parent, newPath, depth+1)
+		}
+	}
+	walk(leaf, nil, 0)
+	return paths
+}
+
+func certVerifyTimesInOverlap(leaf *x509.Certificate, issuerPath []*x509.Certificate) []time.Time {
+	if leaf == nil {
+		return nil
+	}
+	start, end := leaf.NotBefore, leaf.NotAfter
+	for _, ic := range issuerPath {
+		if ic == nil {
+			continue
+		}
+		overlapStart := certValidityOverlapStart(leaf, ic)
+		overlapEnd := certValidityOverlapEnd(leaf, ic)
+		if !overlapStart.Before(overlapEnd) {
+			continue
+		}
+		if overlapStart.After(start) {
+			start = overlapStart
+		}
+		if overlapEnd.Before(end) {
+			end = overlapEnd
+		}
+	}
+	if !start.Before(end) {
+		return nil
+	}
+	now := time.Now()
+	var out []time.Time
+	if !now.Before(start) && !now.After(end) {
+		out = append(out, now)
+	}
+	out = append(out,
+		start.Add(time.Minute),
+		end.Add(-time.Second),
+		start.Add(end.Sub(start)/2),
+	)
+	return out
+}
+
+func certChainsToCA(leaf *x509.Certificate, roots *x509.CertPool, issuerPath []*x509.Certificate, localCAs []*x509.Certificate) bool {
+	if leaf == nil || roots == nil {
+		return false
+	}
+	intermediates := x509.NewCertPool()
+	for _, c := range issuerPath {
+		if certIsLocalTrustAnchor(c, localCAs) {
+			continue
+		}
+		intermediates.AddCert(c)
+	}
+	opts := x509.VerifyOptions{Roots: roots, Intermediates: intermediates}
+	for _, verifyTime := range certVerifyTimesInOverlap(leaf, issuerPath) {
+		if verifyTime.Before(leaf.NotBefore) || verifyTime.After(leaf.NotAfter) {
+			continue
+		}
+		opts.CurrentTime = verifyTime
+		if _, err := leaf.Verify(opts); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (gm *memberSyncManager) leafChainsToLocalCA(leaf *x509.Certificate, chain []*x509.Certificate) bool {
+	if leaf == nil || gm == nil {
+		return false
+	}
+	localCAs := gm.trustedCACandidates()
+	for _, issuerPath := range buildCertIssuerPaths(leaf, chain, localCAs) {
+		if certChainsToCA(leaf, gm.caPool, issuerPath, localCAs) {
+			return true
+		}
+	}
+	for _, parent := range localCAs {
+		if !bytes.Equal(leaf.RawIssuer, parent.RawSubject) {
+			continue
+		}
+		if err := leaf.CheckSignatureFrom(parent); err != nil {
+			continue
+		}
+		if certChainsToCA(parent, gm.caPool, nil, localCAs) {
+			return true
+		}
+	}
+	return false
+}
+
+func (gm *memberSyncManager) trustedCACandidates() []*x509.Certificate {
+	if gm == nil {
+		return nil
+	}
+	var files []string
+	if gm.runtime != nil {
+		files = gm.runtime.caFiles
+	}
+	var out []*x509.Certificate
+	for _, path := range files {
+		certs, err := pki.LoadCertificateFile(path)
+		if err != nil {
+			continue
+		}
+		out = append(out, certs...)
+	}
+	return out
+}
+
+func (gm *memberSyncManager) registryPeerCertRevoked(peerName string) bool {
+	if gm == nil || gm.runtime == nil || gm.runtime.revocations == nil {
+		return false
+	}
+	gm.regMu.RLock()
+	signed, ok := gm.regCache[peerName]
+	gm.regMu.RUnlock()
+	if !ok {
+		return false
+	}
+	return gm.certPEMRevoked(signed.CertPEM)
+}
+
+// certPEMRevoked checks whether certPEM chains to the local CA and is listed
+// on the runtime CRL. Revoked certificates are still parsed; parseTrustedCert
+// must not be used here because it rejects revoked certs before inspection.
+func (gm *memberSyncManager) certPEMRevoked(certPEM []byte) bool {
+	if gm == nil || gm.runtime == nil || gm.runtime.revocations == nil {
+		return false
+	}
+	certs, err := pki.ParseCertificates(certPEM)
+	if err != nil || len(certs) == 0 {
+		return false
+	}
+	chain := append([]*x509.Certificate(nil), certs[1:]...)
+	if !gm.leafChainsToLocalCA(certs[0], chain) {
+		return false
+	}
+	return gm.runtime.revocations.IsRevoked(certs[0])
+}
+
 func (gm *memberSyncManager) needsRegistryFetch(remote RegistryDigest) bool {
+	if gm.isSupersededRegistryDigest(remote) {
+		return false
+	}
 	gm.regMu.RLock()
 	local, ok := gm.regCache[remote.PeerName]
 	gm.regMu.RUnlock()
@@ -805,8 +1153,17 @@ func (gm *memberSyncManager) needsRegistryFetch(remote RegistryDigest) bool {
 		return true
 	}
 	if registryCacheTimestampUnusable(local.Record.Timestamp, now) &&
-		registryTimestampAcceptable(remote.Timestamp, now) {
-		return true
+		registryTimestampCacheAcceptable(remote.Timestamp, now) {
+		if remote.Timestamp < local.Record.Timestamp {
+			return true
+		}
+		if remote.Timestamp == local.Record.Timestamp {
+			localDigest, err := registryDigestFor(local)
+			if err == nil && equalDigestHash(remote.Hash, localDigest.Hash) {
+				return false
+			}
+			return true
+		}
 	}
 	if remote.Timestamp == local.Record.Timestamp {
 		localDigest, err := registryDigestFor(local)
@@ -940,6 +1297,7 @@ func (gm *memberSyncManager) publishOwnRegistryRecord(ctx context.Context, signe
 		return fmt.Errorf("hash own registry record: %w", err)
 	}
 
+	addrsChanged := true
 	gm.regPublishMu.Lock()
 	if !force && gm.regPublishedSum == sum {
 		gm.regPublishMu.Unlock()
@@ -951,11 +1309,16 @@ func (gm *memberSyncManager) publishOwnRegistryRecord(ctx context.Context, signe
 	gm.regPublishedSum = sum
 	gm.regPublishMu.Unlock()
 
+	now := time.Now()
+	if gm.runtime != nil && gm.runtime.registry != nil {
+		if prior, ok := gm.runtime.registry.get(signed.Record.PeerName); ok {
+			addrsChanged = !equalStringSlices(prior.Addrs, signed.Record.Addrs)
+		}
+	}
 	// Cache our own record so it is included in summaries and fetch responses.
 	gm.regMu.Lock()
 	gm.regCache[signed.Record.PeerName] = signed
 	gm.regMu.Unlock()
-	now := time.Now()
 	if gm.runtime != nil && gm.runtime.registry != nil {
 		localID := gm.runtime.currentIdentity()
 		gm.runtime.registry.upsert(registryRecord{
@@ -964,10 +1327,10 @@ func (gm *memberSyncManager) publishOwnRegistryRecord(ctx context.Context, signe
 			PeerID:    signed.Record.PeerID,
 			Addrs:     append([]string(nil), signed.Record.Addrs...),
 			ExpiresAt: now.Add(registryRecordTTL),
-			SeenAt:    registrySeenAtFromAnnouncement(signed.Record.Timestamp, now),
+			SeenAt:    registrySeenAtFromAnnouncement(signed.Record.Timestamp, now, false, true),
 		})
 	}
-	if gm.runtime != nil && gm.runtime.proxyMgr != nil {
+	if addrsChanged && gm.runtime != nil && gm.runtime.proxyMgr != nil {
 		gm.runtime.proxyMgr.RefreshVPNExcludes()
 	}
 	gm.queueConnectedPeerSyncs(ctx)
@@ -1239,29 +1602,60 @@ func (gm *memberSyncManager) publishTargetConfigIfChanged(ctx context.Context, t
 // ─── registry ────────────────────────────────────────────────────────────────
 
 func (gm *memberSyncManager) processRegistryRecord(ctx context.Context, rec SignedRegistryRecord) {
+	gm.processRegistryRecordAt(ctx, rec, time.Now())
+}
+
+func (gm *memberSyncManager) processRegistryRecordAt(ctx context.Context, rec SignedRegistryRecord, now time.Time) {
 	if err := gm.verifyRegistryRecord(&rec); err != nil {
 		log.WithError(err).Debug("member-sync: registry record rejected")
 		return
 	}
-	now := time.Now()
-	if !registryTimestampAcceptable(rec.Record.Timestamp, now) {
+	if !registryTimestampCacheAcceptable(rec.Record.Timestamp, now) {
 		log.WithFields(log.Fields{
 			"peername":  rec.Record.PeerName,
 			"timestamp": rec.Record.Timestamp,
 		}).Debug("member-sync: registry record rejected: timestamp out of acceptable range")
 		return
 	}
+	if gm.isSupersededRegistryRecord(rec.Record.PeerName, rec.Record) {
+		return
+	}
 	gm.regMu.Lock()
 	existing, ok := gm.regCache[rec.Record.PeerName]
+	if ok && rec.Record.Timestamp == existing.Record.Timestamp {
+		newSum, errNew := registryRecordContentHash(rec.Record)
+		oldSum, errOld := registryRecordContentHash(existing.Record)
+		if errNew == nil && errOld == nil && newSum == oldSum {
+			gm.regMu.Unlock()
+			return
+		}
+	}
+	replacedUnusableFuture := false
 	if ok && rec.Record.Timestamp <= existing.Record.Timestamp {
 		if !registryCacheTimestampUnusable(existing.Record.Timestamp, now) {
 			gm.regMu.Unlock()
 			return // not newer
 		}
+		replacedUnusableFuture = true
+	} else if ok && rec.Record.Timestamp > existing.Record.Timestamp &&
+		registryCacheTimestampUnusable(existing.Record.Timestamp, now) {
+		replacedUnusableFuture = true
+	}
+	if replacedUnusableFuture {
+		gm.rememberSupersededRegistry(rec.Record.PeerName, existing.Record)
 	}
 	isNew := !ok
+	newerThanCached := !ok || rec.Record.Timestamp > existing.Record.Timestamp
+	addrsChanged := true
+	if gm.runtime != nil && gm.runtime.registry != nil {
+		if prior, priorOK := gm.runtime.registry.get(rec.Record.PeerName); priorOK {
+			addrsChanged = !equalStringSlices(prior.Addrs, rec.Record.Addrs)
+		}
+	}
 	gm.regCache[rec.Record.PeerName] = rec
 	gm.regMu.Unlock()
+
+	seenAt := registrySeenAtFromAnnouncement(rec.Record.Timestamp, now, isNew, newerThanCached)
 
 	// Propagate to the existing center registry so resolve queries benefit.
 	gm.runtime.registry.upsert(registryRecord{
@@ -1269,14 +1663,18 @@ func (gm *memberSyncManager) processRegistryRecord(ctx context.Context, rec Sign
 		PeerID:    rec.Record.PeerID,
 		Addrs:     append([]string(nil), rec.Record.Addrs...),
 		ExpiresAt: now.Add(registryRecordTTL),
-		SeenAt:    registrySeenAtFromAnnouncement(rec.Record.Timestamp, now),
+		SeenAt:    seenAt,
 	})
+	signedAt := registryAnnouncementPresenceTime(rec.Record.Timestamp, now)
+	if !seenAt.IsZero() && !signedAt.IsZero() {
+		gm.runtime.notifyRegistryPresence(rec.Record.PeerName, seenAt, signedAt)
+	}
 	log.WithFields(log.Fields{
 		"peername":  rec.Record.PeerName,
 		"timestamp": rec.Record.Timestamp,
 	}).Debug("member-sync: registry record updated")
 
-	if gm.runtime != nil && gm.runtime.proxyMgr != nil {
+	if addrsChanged && gm.runtime != nil && gm.runtime.proxyMgr != nil {
 		gm.runtime.proxyMgr.RefreshVPNExcludes()
 	}
 
@@ -1521,14 +1919,18 @@ func (gm *memberSyncManager) fetchRegistryFromPeer(ctx context.Context, peerID l
 	_ = stream.SetDeadline(time.Now().Add(syncStreamTimeout))
 
 	minTimestamp := int64(0)
-	now := time.Now()
-	gm.regMu.RLock()
-	if local, ok := gm.regCache[digest.PeerName]; ok {
-		if !registryCacheTimestampUnusable(local.Record.Timestamp, now) {
-			minTimestamp = local.Record.Timestamp
+	if digest.Timestamp > 0 {
+		minTimestamp = digest.Timestamp - 1
+	} else {
+		now := time.Now()
+		gm.regMu.RLock()
+		if local, ok := gm.regCache[digest.PeerName]; ok {
+			if !registryCacheTimestampUnusable(local.Record.Timestamp, now) {
+				minTimestamp = local.Record.Timestamp
+			}
 		}
+		gm.regMu.RUnlock()
 	}
-	gm.regMu.RUnlock()
 
 	req := RegistryFetchRequest{PeerName: digest.PeerName, MinTimestamp: minTimestamp}
 	if err := json.NewEncoder(stream).Encode(req); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
+	"sync/atomic"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,8 +48,11 @@ const (
 	// round without flapping the badge.
 	presenceOnlineTTL = 3 * registryFallbackInterval
 	// registryAnnouncementMaxSkew is how far ahead of local time a signed
-	// registry timestamp may be while still advancing cache and presence.
+	// registry timestamp may be while still counting as present in the Web UI.
 	registryAnnouncementMaxSkew = presenceOnlineTTL
+	// registryCacheMaxFutureSkew is how far ahead of local time a signed
+	// registry timestamp may be while still updating dial cache addresses.
+	registryCacheMaxFutureSkew = 24 * time.Hour
 	aclFileName       = "_acl.yml"
 	maxACLFileBytes   = 1 << 20
 )
@@ -111,16 +115,30 @@ func registryMaxAcceptableUnix(now time.Time) int64 {
 	return now.Add(registryAnnouncementMaxSkew).Unix()
 }
 
-// registryTimestampAcceptable reports whether a signed registry timestamp may
-// advance the member-sync cache and populate presence.
-func registryTimestampAcceptable(timestamp int64, now time.Time) bool {
+func registryCacheMaxAcceptableUnix(now time.Time) int64 {
+	return now.Add(registryCacheMaxFutureSkew).Unix()
+}
+
+func registryUnixWithinFutureBound(timestamp int64, now time.Time, bound time.Duration) bool {
 	if timestamp <= 0 {
 		return false
 	}
-	if timestamp > registryMaxAcceptableUnix(now) {
+	if timestamp > now.Add(bound).Unix() {
 		return false
 	}
-	return !time.Unix(timestamp, 0).After(now.Add(registryAnnouncementMaxSkew))
+	return !time.Unix(timestamp, 0).After(now.Add(bound))
+}
+
+// registryTimestampCacheAcceptable reports whether a signed registry timestamp
+// may advance the member-sync cache and dial registry.
+func registryTimestampCacheAcceptable(timestamp int64, now time.Time) bool {
+	return registryUnixWithinFutureBound(timestamp, now, registryCacheMaxFutureSkew)
+}
+
+// registryTimestampAcceptable reports whether a signed registry timestamp may
+// populate Web UI presence (SeenAt / online window).
+func registryTimestampAcceptable(timestamp int64, now time.Time) bool {
+	return registryUnixWithinFutureBound(timestamp, now, registryAnnouncementMaxSkew)
 }
 
 // registryCacheTimestampUnusable reports whether a cached registry timestamp
@@ -129,22 +147,24 @@ func registryCacheTimestampUnusable(timestamp int64, now time.Time) bool {
 	if timestamp <= 0 {
 		return false
 	}
-	if timestamp > registryMaxAcceptableUnix(now) {
+	if !registryTimestampCacheAcceptable(timestamp, now) {
 		return true
 	}
-	return time.Unix(timestamp, 0).After(now.Add(registryAnnouncementMaxSkew))
+	return !registryTimestampAcceptable(timestamp, now)
 }
 
 // registrySeenAtFromAnnouncement maps an acceptable signed timestamp to the
-// presence clock. Callers must validate with registryTimestampAcceptable first.
-// Future timestamps within skew are clamped to now so presenceFresh stays
-// within presenceOnlineTTL from acceptance, not from the peer's clock.
-func registrySeenAtFromAnnouncement(timestamp int64, now time.Time) time.Time {
+// presence clock. Presence must use registryTimestampAcceptable; firstForName
+// and newerThanCached implement slow-peer clock compensation on updates.
+func registrySeenAtFromAnnouncement(timestamp int64, now time.Time, firstForName, newerThanCached bool) time.Time {
 	if timestamp <= 0 || !registryTimestampAcceptable(timestamp, now) {
 		return time.Time{}
 	}
 	seen := time.Unix(timestamp, 0)
 	if seen.After(now) {
+		return now
+	}
+	if !firstForName && newerThanCached && now.Sub(seen) <= presenceOnlineTTL {
 		return now
 	}
 	return seen
@@ -248,6 +268,45 @@ type nodeRuntime struct {
 	localCerts *certholder.Holder
 	// revocations holds CRLs learned from member-sync / the enroll server.
 	revocations *pki.CRLSet
+	// registryPresenceHook is invoked when an accepted signed registry
+	// announcement contributes mesh presence (Web UI online window).
+	registryPresenceHook atomic.Pointer[func(peerName string, sinceSeen, signedAt time.Time)]
+}
+
+func (r *nodeRuntime) setRegistryPresenceHook(fn func(peerName string, sinceSeen, signedAt time.Time)) {
+	if r == nil {
+		return
+	}
+	if fn == nil {
+		r.registryPresenceHook.Store(nil)
+		return
+	}
+	r.registryPresenceHook.Store(&fn)
+}
+
+func (r *nodeRuntime) notifyRegistryPresence(peerName string, sinceSeen, signedAt time.Time) {
+	if r == nil || peerName == "" || (sinceSeen.IsZero() && signedAt.IsZero()) {
+		return
+	}
+	ptr := r.registryPresenceHook.Load()
+	if ptr == nil || *ptr == nil {
+		return
+	}
+	(*ptr)(peerName, sinceSeen, signedAt)
+}
+
+// registryAnnouncementPresenceTime maps a signed registry timestamp to the
+// mesh presence clock without slow-peer compensation. Heartbeat hooks use this
+// so intermediate announcements extend the online window predictably.
+func registryAnnouncementPresenceTime(timestamp int64, now time.Time) time.Time {
+	if timestamp <= 0 || !registryTimestampAcceptable(timestamp, now) {
+		return time.Time{}
+	}
+	seen := time.Unix(timestamp, 0)
+	if seen.After(now) {
+		return now
+	}
+	return seen
 }
 
 type verifiedIdentityProvider interface {

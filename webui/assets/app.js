@@ -155,6 +155,23 @@ acls: []
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  function formatPresence(node) {
+    if (!node || (node.status !== "online" && node.status !== "offline") || !node.status_since) return "-";
+    const start = new Date(node.status_since).getTime();
+    if (!Number.isFinite(start)) return "-";
+    let sec = Math.max(0, Math.floor((Date.now() - start) / 1000));
+    const day = Math.floor(sec / 86400);
+    sec %= 86400;
+    const hr = Math.floor(sec / 3600);
+    sec %= 3600;
+    const min = Math.floor(sec / 60);
+    let span = `${sec}秒`;
+    if (day > 0) span = hr > 0 ? `${day}天${hr}小时` : `${day}天`;
+    else if (hr > 0) span = min > 0 ? `${hr}小时${min}分` : `${hr}小时`;
+    else if (min > 0) span = `${min}分`;
+    return (node.status === "online" ? "在线 " : "离线 ") + span;
+  }
+
   function formatRelativeAge(iso) {
     if (!iso) return "-";
     const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
@@ -586,7 +603,7 @@ acls: []
     const tbody = $("nodes-tbody");
 
     if (!filtered.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="empty-row">没有匹配的节点</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" class="empty-row">没有匹配的节点</td></tr>`;
       return;
     }
 
@@ -624,6 +641,7 @@ acls: []
             <div class="node-sub">${escapeHtml(subText)}</div>
           </td>
           <td><span class="tag ${statusTag}">${escapeHtml(statusLabel)}</span></td>
+          <td style="font-size:12.5px;color:var(--ink-2)" title="${escapeHtml(n.status_since ? formatDateTime(n.status_since) : "")}">${escapeHtml(formatPresence(n))}</td>
           <td>${verHtml}</td>
           <td>${groupsHtml}</td>
           <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${escapeHtml(n.conn_summary || "-")}</td>
@@ -700,6 +718,7 @@ acls: []
         <div class="kv-row"><span class="kv-key">客户端版本</span><span class="kv-val">${escapeHtml(n.version || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">主机 / 系统</span><span class="kv-val">${escapeHtml(hostOs)}</span></div>
         <div class="kv-row"><span class="kv-key">连接状态</span><span class="kv-val">${escapeHtml(n.conn_summary || "-")}</span></div>
+        ${n.status === "online" || n.status === "offline" ? `<div class="kv-row"><span class="kv-key">${n.status === "online" ? "在线时长" : "离线时长"}</span><span class="kv-val" title="${escapeHtml(n.status_since ? formatDateTime(n.status_since) : "")}">${escapeHtml(formatPresence(n))}</span></div>` : ""}
         <div class="kv-row"><span class="kv-key">远端 Multiaddr</span><span class="kv-val">${escapeHtml(remoteAddrText)}</span></div>
         <div class="kv-row"><span class="kv-key">证书序列号</span><span class="kv-val">${escapeHtml(n.serial || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">证书有效期</span><span class="kv-val">${escapeHtml(formatCertExpiry(n))}${n.not_after ? " (" + escapeHtml(formatDateTime(n.not_after)) + ")" : ""}</span></div>

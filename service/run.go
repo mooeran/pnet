@@ -142,6 +142,15 @@ func Run(ctx *cli.Context) error {
 		log.WithField("resource_count", len(cfg.Resources)).Info("pnet tunnel service started")
 	}
 
+	var webUIBackend *webuiBackend
+	if cfg.WebUI.Enabled {
+		webUIBackend, err = newWebUIBackend(ctx.Context, runtime, nil, configPath)
+		if err != nil {
+			return fmt.Errorf("web_ui: %w", err)
+		}
+		runtime.setRegistryPresenceHook(webUIBackend.noteRegistryPresenceHeartbeat)
+	}
+
 	if err := runtime.start(ctx.Context); err != nil {
 		return err
 	}
@@ -173,8 +182,9 @@ func Run(ctx *cli.Context) error {
 			log.Warn("enroll: admin commands unavailable because the local status endpoint failed to start")
 		}
 	}
-	if cfg.WebUI.Enabled {
-		webUISrv, err := startWebUIServer(ctx.Context, runtime, enrollSrv, configPath)
+	if webUIBackend != nil {
+		webUIBackend.enrollSrv = enrollSrv
+		webUISrv, err := serveWebUIServer(ctx.Context, runtime, webUIBackend)
 		if err != nil {
 			return err
 		}

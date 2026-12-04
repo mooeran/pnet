@@ -68,10 +68,45 @@ func TestRegistryTimestampAcceptableRejectsInt64UpperBoundary(t *testing.T) {
 	}
 }
 
+func TestRegistrySeenAtCompensatesSlowPeerClock(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	slowTS := now.Add(-time.Minute).Unix()
+	seen := registrySeenAtFromAnnouncement(slowTS, now, false, true)
+	if !seen.Equal(now) {
+		t.Fatalf("SeenAt = %v, want local now %v", seen, now)
+	}
+	if !presenceFresh(seen, now) {
+		t.Fatal("slow but recent announcement should count as present")
+	}
+	oldTS := now.Add(-2 * time.Hour).Unix()
+	first := registrySeenAtFromAnnouncement(oldTS, now, true, true)
+	if !first.Equal(time.Unix(oldTS, 0)) {
+		t.Fatalf("first record SeenAt = %v, want signed time", first)
+	}
+	if presenceFresh(first, now) {
+		t.Fatal("two-hour-old first record must not look present")
+	}
+}
+
+func TestRegistryTimestampCacheAcceptableUses24hBound(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	ts2h := now.Add(2 * time.Hour).Unix()
+	if !registryTimestampCacheAcceptable(ts2h, now) {
+		t.Fatal("2h future should update dial cache")
+	}
+	if registryTimestampAcceptable(ts2h, now) {
+		t.Fatal("2h future must not count as present")
+	}
+	ts25h := now.Add(25 * time.Hour).Unix()
+	if registryTimestampCacheAcceptable(ts25h, now) {
+		t.Fatal("timestamp beyond 24h must be rejected for cache")
+	}
+}
+
 func TestRegistrySeenAtClampsFutureSkewForPresence(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	futureTS := now.Add(registryAnnouncementMaxSkew).Unix()
-	seen := registrySeenAtFromAnnouncement(futureTS, now)
+	seen := registrySeenAtFromAnnouncement(futureTS, now, true, true)
 	if !seen.Equal(now) {
 		t.Fatalf("SeenAt = %v, want local now %v", seen, now)
 	}

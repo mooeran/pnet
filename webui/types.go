@@ -109,22 +109,23 @@ type NodeItem struct {
 	PeerID       string     `json:"peerid"`
 	Version      string     `json:"version,omitempty"`
 	Status       string     `json:"status"` // online | offline | revoked
+	StatusSince  *time.Time `json:"status_since,omitempty"`
 	PendingRenew bool       `json:"pending_renew,omitempty"`
 	IsLocal      bool       `json:"is_local"`
-	Groups      []string   `json:"groups"`
-	Roles       []string   `json:"roles,omitempty"`
-	Hostname    string     `json:"hostname,omitempty"`
-	OS          string     `json:"os,omitempty"`
-	ConnSummary string     `json:"conn_summary"`
-	Transport   string     `json:"transport,omitempty"` // local | direct | relay | ""
-	RemoteAddrs []string   `json:"remote_addrs,omitempty"`
-	Conns       []NodeConn `json:"conns,omitempty"`
-	Serial      string     `json:"serial,omitempty"`
-	NotAfter    *time.Time `json:"not_after,omitempty"`
-	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
-	Enrolled    bool       `json:"enrolled"`
-	HasConfig   bool       `json:"has_config"`
-	RegExpires  *time.Time `json:"reg_expires_at,omitempty"`
+	Groups       []string   `json:"groups"`
+	Roles        []string   `json:"roles,omitempty"`
+	Hostname     string     `json:"hostname,omitempty"`
+	OS           string     `json:"os,omitempty"`
+	ConnSummary  string     `json:"conn_summary"`
+	Transport    string     `json:"transport,omitempty"` // local | direct | relay | ""
+	RemoteAddrs  []string   `json:"remote_addrs,omitempty"`
+	Conns        []NodeConn `json:"conns,omitempty"`
+	Serial       string     `json:"serial,omitempty"`
+	NotAfter     *time.Time `json:"not_after,omitempty"`
+	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	Enrolled     bool       `json:"enrolled"`
+	HasConfig    bool       `json:"has_config"`
+	RegExpires   *time.Time `json:"reg_expires_at,omitempty"`
 }
 
 type NodesResponse struct {
