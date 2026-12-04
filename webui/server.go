@@ -234,6 +234,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/nodes", s.handleNodes)
 	mux.HandleFunc("POST /api/v1/nodes/{peername}/ping", s.handlePingNode)
 	mux.HandleFunc("PUT /api/v1/nodes/{peername}/groups", s.handleUpdateNodeGroups)
+	mux.HandleFunc("PUT /api/v1/nodes/{peername}/peername", s.handleRenameNodePeer)
 	mux.HandleFunc("PUT /api/v1/nodes/{peername}/display-name", s.handleSetNodeDisplayName)
 
 	mux.HandleFunc("GET /api/v1/enroll/state", s.handleEnrollState)
@@ -638,6 +639,31 @@ func (s *Server) handlePingNode(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleRenameNodePeer(w http.ResponseWriter, r *http.Request) {
+	peerName, err := ValidatePeerPathName(r.PathValue("peername"))
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	var req struct {
+		PeerName string `json:"peername"`
+	}
+	if !decodeJSONBody(w, r, maxJSONBodyBytes, &req) {
+		return
+	}
+	newName, err := ValidatePeerPathName(req.PeerName)
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	rec, err := s.backend.RenameNodePeer(peerName, newName)
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, rec)
+}
+
 func (s *Server) handleUpdateNodeGroups(w http.ResponseWriter, r *http.Request) {
 	peerName, err := ValidatePeerPathName(r.PathValue("peername"))
 	if err != nil {
@@ -1002,6 +1028,7 @@ type ConfigStore struct {
 	ConfigDir         string
 	ControlConfigPath string
 	HasConfigAdmin    bool
+	NodeYAMLLock      func() (unlock func())
 	OnNodeChanged     func(ctx context.Context, peerName string) error
 	OnACLChanged      func(ctx context.Context) error
 }
@@ -1413,6 +1440,12 @@ func (cs *ConfigStore) Write(ctx context.Context, scope, name, content string) (
 	if err != nil {
 		return ConfigWriteResponse{}, err
 	}
+	holdNodeLock := scope == "node" && cs.NodeYAMLLock != nil
+	var unlock func()
+	if holdNodeLock {
+		unlock = cs.NodeYAMLLock()
+		defer unlock()
+	}
 	root, baseAbs, err := cs.openConfigRoot(true)
 	if err != nil {
 		return ConfigWriteResponse{}, err
@@ -1504,7 +1537,15 @@ func (cs *ConfigStore) Delete(ctx context.Context, scope, name string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%w: not a regular file", ErrInvalidName)
 	}
-	if err := root.Remove(rel); err != nil {
+	removeFn := func() error { return root.Remove(rel) }
+	if scope == "node" && cs.NodeYAMLLock != nil {
+		unlock := cs.NodeYAMLLock()
+		err := removeFn()
+		unlock()
+		if err != nil {
+			return err
+		}
+	} else if err := removeFn(); err != nil {
 		return err
 	}
 	if scope == "node" && cs.HasConfigAdmin && cs.OnNodeChanged != nil {

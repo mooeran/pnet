@@ -425,6 +425,11 @@
         <input class="input" id="edit-node-display-name" maxlength="64" placeholder="留空则显示默认节点名" />
         <div style="font-size:12px;color:var(--ink-3);margin-top:6px">仅用于界面展示与搜索，不影响证书 CN、隧道地址与 ACL 规则。</div>
       </div>
+      <div class="field" id="edit-node-cert-peername-section">
+        <label for="edit-node-cert-peername">证书 PeerName</label>
+        <input class="input mono" id="edit-node-cert-peername" placeholder="证书 CN / 隧道寻址名" />
+        <div style="font-size:12px;color:var(--ink-3);margin-top:6px">与显示名称分离；修改后节点需通过自动续期安装新证书，config_dir 下节点 YAML 会同步改名。</div>
+      </div>
       <div id="edit-node-groups-section">
         <div class="field">
           <label>证书分组 (groups)</label>

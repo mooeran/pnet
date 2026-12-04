@@ -88,6 +88,9 @@ type Bundle struct {
 	ServerPeerName string `json:"server_peername,omitempty"`
 	// Signature is the issuing CA's signature over the bundle contents.
 	Signature string `json:"signature,omitempty"`
+	// Rename authorization (transport only; ordinary join/renew leave empty).
+	RenameFromPeerName string `json:"rename_from_peername,omitempty"`
+	RenameFromSerial   string `json:"rename_from_serial,omitempty"`
 }
 
 // CRLBlob carries a CRL with its issuer chain (issuer first) so receivers can

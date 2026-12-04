@@ -43,7 +43,24 @@ type bundleAuth struct {
 	ServerPeerName string    `json:"server_peername"`
 }
 
+type bundleAuthRename struct {
+	PeerName           string    `json:"peername"`
+	PeerID             string    `json:"peerid"`
+	Groups             []string  `json:"groups"`
+	NotAfter           int64     `json:"not_after"`
+	CertPEM            string    `json:"cert"`
+	CAFiles            []string  `json:"ca_files"`
+	CRLs               []CRLBlob `json:"crls"`
+	ConfigYAML         string    `json:"config"`
+	ServerPeerName     string    `json:"server_peername"`
+	RenameFromPeerName string    `json:"rename_from_peername"`
+	RenameFromSerial   string    `json:"rename_from_serial"`
+}
+
 func bundlePayload(b *Bundle) ([]byte, error) {
+	if b.RenameFromPeerName != "" || b.RenameFromSerial != "" {
+		return bundlePayloadRename(b)
+	}
 	groups, crls, cas := b.Groups, b.CRLs, b.CAFiles
 	if groups == nil {
 		groups = []string{}
@@ -64,6 +81,32 @@ func bundlePayload(b *Bundle) ([]byte, error) {
 		CRLs:           crls,
 		ConfigYAML:     b.ConfigYAML,
 		ServerPeerName: b.ServerPeerName,
+	})
+}
+
+func bundlePayloadRename(b *Bundle) ([]byte, error) {
+	groups, crls, cas := b.Groups, b.CRLs, b.CAFiles
+	if groups == nil {
+		groups = []string{}
+	}
+	if crls == nil {
+		crls = []CRLBlob{}
+	}
+	if cas == nil {
+		cas = []string{}
+	}
+	return json.Marshal(bundleAuthRename{
+		PeerName:           b.PeerName,
+		PeerID:             b.PeerID,
+		Groups:             groups,
+		NotAfter:           b.NotAfter.Unix(),
+		CertPEM:            b.CertPEM,
+		CAFiles:            cas,
+		CRLs:               crls,
+		ConfigYAML:         b.ConfigYAML,
+		ServerPeerName:     b.ServerPeerName,
+		RenameFromPeerName: b.RenameFromPeerName,
+		RenameFromSerial:   b.RenameFromSerial,
 	})
 }
 
@@ -139,6 +182,52 @@ func verifySignerChain(certs []*x509.Certificate, pin string, roots []*x509.Cert
 	}); err != nil {
 		return fmt.Errorf("enroll signer certificate: %w", err)
 	}
+	return nil
+}
+
+// AttachBundleSignature signs the bundle payload with priv (tests and tooling).
+// MarshalSignedEnrollResponse encodes a signed HTTP enroll/poll response body (tests and tooling).
+func MarshalSignedEnrollResponse(resp *EnrollResponse, issuerKey ed25519.PrivateKey, signerPEM string, nonce int64) ([]byte, error) {
+	body, err := json.Marshal(resp)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := signBytes(issuerKey, responsePayload(purposeEnroll, nonce, body))
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(signedResponse{
+		Purpose: purposeEnroll, Nonce: nonce, Body: body,
+		SignerCertPEM: signerPEM, Signature: sig,
+	})
+}
+
+// MarshalSignedRenewResponse encodes a signed HTTP renew-check/renew response body.
+func MarshalSignedRenewResponse(bundle *Bundle, issuerKey ed25519.PrivateKey, signerPEM string, nonce int64) ([]byte, error) {
+	body, err := json.Marshal(RenewResponse{Bundle: bundle})
+	if err != nil {
+		return nil, err
+	}
+	sig, err := signBytes(issuerKey, responsePayload(purposeRenew, nonce, body))
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(signedResponse{
+		Purpose: purposeRenew, Nonce: nonce, Body: body,
+		SignerCertPEM: signerPEM, Signature: sig,
+	})
+}
+
+func AttachBundleSignature(b *Bundle, priv ed25519.PrivateKey) error {
+	payload, err := bundlePayload(b)
+	if err != nil {
+		return err
+	}
+	sig, err := signBytes(priv, payload)
+	if err != nil {
+		return err
+	}
+	b.Signature = sig
 	return nil
 }
 

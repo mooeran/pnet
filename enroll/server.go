@@ -78,6 +78,24 @@ type ServerOptions struct {
 	OnApproved func(NodeRecord)
 	// OnCRL receives every newly signed CRL with its issuer chain.
 	OnCRL func(crlDER []byte, issuerChain []*x509.Certificate)
+	// NodeConfigRenamer renames config_dir/<peer>.yml during RenamePeer; nil skips file ops.
+	NodeConfigRenamer NodeConfigRenamer
+	// Clock overrides time.Now for tests; nil uses the wall clock.
+	Clock func() time.Time
+	// IssueSerial, when set, fixes leaf certificate serials from issueLocked (tests).
+	IssueSerial func() *big.Int
+}
+
+// SignerCertificatePEM returns the PEM chain used to sign enroll HTTP responses.
+func (s *Server) SignerCertificatePEM() string {
+	return s.signerCertPEM
+}
+
+func (s *Server) now() time.Time {
+	if s == nil || s.opts.Clock == nil {
+		return time.Now()
+	}
+	return s.opts.Clock()
 }
 
 type Server struct {
@@ -331,7 +349,7 @@ func (s *Server) enroll(req EnrollRequest, csr *x509.CertificateRequest, peerNam
 		}
 		// Same key re-joining (lost cert, expired while offline): possession
 		// of the enrolled key is sufficient.
-		bundle, err := s.issueLocked(csr, peerName, peerID, existing.Groups, req.Hostname, req.OS, true)
+		bundle, err := s.issueLocked(csr, peerName, peerID, existing.Groups, req.Hostname, req.OS, true, "", "")
 		if err != nil {
 			return nil, http.StatusInternalServerError, nil, err
 		}
@@ -358,7 +376,7 @@ func (s *Server) enroll(req EnrollRequest, csr *x509.CertificateRequest, peerNam
 		if len(groups) == 0 {
 			groups = s.opts.DefaultGroups
 		}
-		bundle, err := s.issueLocked(csr, peerName, peerID, groups, req.Hostname, req.OS, true)
+		bundle, err := s.issueLocked(csr, peerName, peerID, groups, req.Hostname, req.OS, true, "", "")
 		if err != nil {
 			return nil, http.StatusInternalServerError, nil, err
 		}
@@ -502,7 +520,7 @@ func (s *Server) serveRenew(w http.ResponseWriter, r *http.Request, checkOnly bo
 		writeError(w, http.StatusBadRequest, "invalid certificate")
 		return
 	}
-	if err := verifyRenewRequest(req, certs[0], time.Now()); err != nil {
+	if err := verifyRenewRequest(req, certs[0], s.now()); err != nil {
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
@@ -522,26 +540,31 @@ func (s *Server) serveRenew(w http.ResponseWriter, r *http.Request, checkOnly bo
 		return
 	}
 
+	oldCN := certs[0].Subject.CommonName
+	serial := certs[0].SerialNumber.String()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	record := s.state.Nodes[identity.PeerName]
-	if record == nil || record.Status != NodeActive || record.PeerID != identity.PeerID {
+	s.reconcileIndependentRevocationsLocked()
+	record := s.findRenewRecordLocked(oldCN, serial, identity.PeerID)
+	if record == nil || record.Status != NodeActive {
 		writeError(w, http.StatusForbidden, "certificate was not issued by this enroll server or the node is revoked")
 		return
 	}
-	isActive := record.hasSerial(identity.Serial)
-	isSuperseded := record.hasSupersededSerial(identity.Serial)
+	isActive := record.hasSerial(serial)
+	isSuperseded := record.hasSupersededSerial(serial)
 	if !isActive && !isSuperseded {
 		writeError(w, http.StatusForbidden, "certificate was not issued by this enroll server or the node is revoked")
 		return
 	}
-	if revoked && !isSuperseded {
+	if revoked && (!isSuperseded || s.isSerialRevokedOutsideSupersedeLocked(serial)) {
 		writeError(w, http.StatusUnauthorized, "client certificate revoked")
 		return
 	}
 	if checkOnly {
 		now := time.Now()
 		needsRenew := isSuperseded ||
+			oldCN != record.PeerName ||
 			!equalStringSlices(identity.Groups, record.Groups) ||
 			!now.Before(certRenewAt(certs[0]))
 		if !needsRenew {
@@ -549,8 +572,17 @@ func (s *Server) serveRenew(w http.ResponseWriter, r *http.Request, checkOnly bo
 			return
 		}
 	}
+	if record.PeerName != oldCN && (!record.hasRenameSupersededSerial(serial) || s.isSerialRevokedOutsideSupersedeLocked(serial)) {
+		writeError(w, http.StatusForbidden, "peername rename is not authorized for this certificate")
+		return
+	}
+	var renameFromPeerName, renameFromSerial string
+	if record.PeerName != oldCN && record.hasRenameSupersededSerial(serial) {
+		renameFromPeerName = oldCN
+		renameFromSerial = serial
+	}
 	previous := s.state.clone()
-	bundle, err := s.issueLocked(csr, record.PeerName, record.PeerID, record.Groups, record.Hostname, record.OS, false)
+	bundle, err := s.issueLocked(csr, record.PeerName, record.PeerID, record.Groups, record.Hostname, record.OS, false, renameFromPeerName, renameFromSerial)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -621,7 +653,7 @@ func (n *NodeRecord) hasSupersededSerial(serial string) bool {
 
 // ─── issuance and revocation (callers hold s.mu) ─────────────────────────────
 
-func (s *Server) issueLocked(csr *x509.CertificateRequest, peerName, peerID string, groups []string, hostname, osName string, withConfig bool) (*Bundle, error) {
+func (s *Server) issueLocked(csr *x509.CertificateRequest, peerName, peerID string, groups []string, hostname, osName string, withConfig bool, renameFromPeerName, renameFromSerial string) (*Bundle, error) {
 	// Nodes only talk to peers sharing a group, so a group-less certificate
 	// would be useless.
 	if len(groups) == 0 {
@@ -636,16 +668,23 @@ func (s *Server) issueLocked(csr *x509.CertificateRequest, peerName, peerID stri
 			return nil, fmt.Errorf("render client config: %w", err)
 		}
 	}
-	cert, err := pki.IssueLeafFromCSR(s.issuer, s.issuerKey, csr, pki.LeafRequest{
+	leafReq := pki.LeafRequest{
 		PeerName: peerName,
 		PeerID:   peerID,
 		Groups:   groups,
 		Validity: s.opts.CertValidity,
-	})
+		NotBefore: s.now(),
+	}
+	if s.opts.IssueSerial != nil {
+		if serial := s.opts.IssueSerial(); serial != nil {
+			leafReq.Serial = serial
+		}
+	}
+	cert, err := pki.IssueLeafFromCSR(s.issuer, s.issuerKey, csr, leafReq)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
+	now := s.now()
 	record := s.state.Nodes[peerName]
 	if record == nil || record.PeerID != peerID {
 		record = &NodeRecord{PeerName: peerName, PeerID: peerID, CreatedAt: now}
@@ -684,6 +723,10 @@ func (s *Server) issueLocked(csr *x509.CertificateRequest, peerName, peerID stri
 		}}
 	}
 	bundle.ConfigYAML = string(clientConfig)
+	if renameFromPeerName != "" {
+		bundle.RenameFromPeerName = renameFromPeerName
+		bundle.RenameFromSerial = renameFromSerial
+	}
 	payload, err := bundlePayload(bundle)
 	if err != nil {
 		return nil, err
@@ -725,13 +768,108 @@ func (s *Server) appendRevokedUniqueLocked(entry RevokedEntry) {
 	s.state.Revoked = append(s.state.Revoked, entry)
 }
 
-func (s *Server) isSerialRevokedOutsideGroupChangeLocked(serial string) bool {
+func (s *Server) markSerialIndependentlyRevokedLocked(serial string) {
+	for i := range s.state.Revoked {
+		if s.state.Revoked[i].Serial == serial {
+			s.state.Revoked[i].Independent = true
+			return
+		}
+	}
+}
+
+// reconcileIndependentRevocationsLocked marks supersede-audit revocations as
+// Independent when a held CRL newer than our published CRL lists the serial.
+// ReconcileRevocationsFromHeldCRL marks supersede-audit revocations as independent
+// when the shared CRL set has a newer CRL than our published CRL, then persists state.
+func (s *Server) ReconcileRevocationsFromHeldCRL() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reconcileIndependentRevocationsLocked()
+	return s.saveLocked()
+}
+
+// publishedCRLNumberLocked returns the CRL list number of our last locally published CRL.
+func (s *Server) publishedCRLNumberLocked() *big.Int {
+	if len(s.currentCRL) > 0 {
+		if n := crlListNumber(s.currentCRL); n != nil {
+			return n
+		}
+	}
+	if s.state.CRLNumber > 0 {
+		return big.NewInt(s.state.CRLNumber)
+	}
+	return big.NewInt(0)
+}
+
+func (s *Server) reconcileIndependentRevocationsLocked() {
+	if s.opts.Revocations == nil {
+		return
+	}
+	localNum := s.publishedCRLNumberLocked()
+	held, ok := s.opts.Revocations.Get(pki.CRLIssuerKey(s.issuer.RawSubject))
+	if !ok || held.Number.Cmp(localNum) <= 0 {
+		return
+	}
+	for i := range s.state.Revoked {
+		r := &s.state.Revoked[i]
+		if r.Independent {
+			continue
+		}
+		switch r.Reason {
+		case "group-change", crlReasonPeerNameRename:
+			if s.opts.Revocations.IsSerialRevoked(r.Serial) {
+				r.Independent = true
+			}
+		}
+	}
+}
+
+func (s *Server) isSerialRevokedOutsideSupersedeLocked(serial string) bool {
+	supersedeAudit := false
 	for _, r := range s.state.Revoked {
-		if r.Serial == serial {
+		if r.Serial != serial {
+			continue
+		}
+		if r.Independent {
+			return true
+		}
+		switch r.Reason {
+		case "group-change", crlReasonPeerNameRename:
+			supersedeAudit = true
+		default:
 			return true
 		}
 	}
-	return s.opts.Revocations != nil && s.opts.Revocations.IsSerialRevoked(serial)
+	if s.opts.Revocations == nil || !s.opts.Revocations.IsSerialRevoked(serial) {
+		return false
+	}
+	if !supersedeAudit {
+		return true
+	}
+	held, ok := s.opts.Revocations.Get(pki.CRLIssuerKey(s.issuer.RawSubject))
+	if !ok {
+		return false
+	}
+	localNum := s.publishedCRLNumberLocked()
+	if held.Number.Cmp(localNum) > 0 {
+		s.markSerialIndependentlyRevokedLocked(serial)
+		return true
+	}
+	return false
+}
+
+func crlListNumber(der []byte) *big.Int {
+	if len(der) == 0 {
+		return nil
+	}
+	crl, err := x509.ParseRevocationList(der)
+	if err != nil {
+		return nil
+	}
+	if crl.Number == nil {
+		return big.NewInt(0)
+	}
+	return new(big.Int).Set(crl.Number)
 }
 
 func (s *Server) revokeCertsLocked(record *NodeRecord, now time.Time) {
@@ -774,6 +912,7 @@ func (s *Server) supersedeCertsLocked(record *NodeRecord, now time.Time) int {
 // regenerateCRLLocked signs a fresh CRL; the caller must publish it via
 // publishCRL after releasing the lock.
 func (s *Server) regenerateCRLLocked(now time.Time) ([]byte, error) {
+	s.reconcileIndependentRevocationsLocked()
 	kept := s.state.Revoked[:0]
 	entries := make([]pki.RevokedSerial, 0, len(s.state.Revoked))
 	for _, r := range s.state.Revoked {
@@ -1031,7 +1170,7 @@ func (s *Server) approveLocked(ref string, groups []string, force bool) (*NodeRe
 	if err != nil {
 		return nil, nil, err
 	}
-	bundle, err := s.issueLocked(csr, p.PeerName, p.PeerID, groups, p.Hostname, p.OS, true)
+	bundle, err := s.issueLocked(csr, p.PeerName, p.PeerID, groups, p.Hostname, p.OS, true, "", "")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1134,7 +1273,7 @@ func (s *Server) UpdateGroups(peerName string, groups []string) (*NodeRecord, er
 		if !c.NotAfter.After(now) {
 			continue
 		}
-		if s.isSerialRevokedOutsideGroupChangeLocked(c.Serial) {
+		if s.isSerialRevokedOutsideSupersedeLocked(c.Serial) {
 			s.mu.Unlock()
 			return nil, fmt.Errorf("%w: certificate %s for %q is already revoked", ErrConflict, c.Serial, peerName)
 		}

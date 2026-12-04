@@ -79,6 +79,10 @@ func newWebUIBackend(baseCtx context.Context, r *nodeRuntime, enrollSrv *enroll.
 		ConfigDir:         r.cfg.P2P.ConfigDir,
 		ControlConfigPath: configPath,
 		HasConfigAdmin:    hasAdmin,
+		NodeYAMLLock: func() func() {
+			r.configNodeYAMLMu.Lock()
+			return r.configNodeYAMLMu.Unlock
+		},
 		OnNodeChanged: func(_ context.Context, peerName string) error {
 			return b.publishNodeConfig(peerName)
 		},
@@ -750,6 +754,13 @@ func (b *webuiBackend) UpdateNodeGroups(peerName string, groups []string) (*enro
 		return nil, webui.ErrDisabled
 	}
 	return b.enrollSrv.UpdateGroups(peerName, groups)
+}
+
+func (b *webuiBackend) RenameNodePeer(old, new string) (*enroll.NodeRecord, error) {
+	if b.enrollSrv == nil {
+		return nil, webui.ErrDisabled
+	}
+	return b.enrollSrv.RenamePeer(old, new)
 }
 
 func (b *webuiBackend) SetNodeDisplayName(peerName, displayName string) (string, error) {

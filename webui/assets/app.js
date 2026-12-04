@@ -319,7 +319,7 @@ acls: []
     ];
     clearHtml.forEach(id => { const el = $(id); if (el) el.innerHTML = ""; });
     [
-      "yaml-textarea", "edit-node-display-name", "edit-node-extra-groups",
+      "yaml-textarea", "edit-node-display-name", "edit-node-cert-peername", "edit-node-cert-peername-section", "edit-node-extra-groups",
       "node-search", "approve-extra-groups", "authkey-extra-groups",
       "authkey-desc", "join-name-input", "newfile-name"
     ].forEach(id => {
@@ -1060,6 +1060,10 @@ acls: []
     nameInput.placeholder = n.peername;
 
     const editable = canEditNodeGroups(n);
+    $("edit-node-cert-peername-section").classList.toggle("hidden", !editable);
+    const certPeerInput = $("edit-node-cert-peername");
+    certPeerInput.value = n.peername;
+    certPeerInput.disabled = !editable;
     $("edit-node-groups-section").classList.toggle("hidden", !editable);
     const hint = $("edit-node-groups-disabled-hint");
     hint.classList.toggle("hidden", editable);
@@ -1077,11 +1081,14 @@ acls: []
     const n = state.nodes.find(x => x.peername === peername);
     if (!n) return;
 
-    const newName = $("edit-node-display-name").value.trim();
-    const oldName = (n.display_name || "").trim();
-    const nameChanged = newName !== oldName;
+    const newDisplayName = $("edit-node-display-name").value.trim();
+    const oldDisplayName = (n.display_name || "").trim();
+    const displayNameChanged = newDisplayName !== oldDisplayName;
 
     const editable = canEditNodeGroups(n);
+    const newCertPeer = editable ? $("edit-node-cert-peername").value.trim() : n.peername;
+    const certPeerChanged = editable && newCertPeer !== "" && newCertPeer !== n.peername;
+
     const newGroups = editable ? collectSelectedGroups("edit-node-group-chips", "edit-node-extra-groups") : [];
     const groupsChanged = editable && !sameStringArray(n.groups || [], newGroups);
 
@@ -1089,7 +1096,7 @@ acls: []
       showToast("请至少保留一个分组");
       return;
     }
-    if (!nameChanged && !groupsChanged) {
+    if (!displayNameChanged && !certPeerChanged && !groupsChanged) {
       closeBackdrop("edit-node-modal-backdrop");
       showToast("无变更");
       return;
@@ -1097,29 +1104,53 @@ acls: []
 
     const btn = $("btn-confirm-edit-node");
     btn.disabled = true;
-    let updatedName = false;
+    let updatedDisplayName = false;
+    let renamedPeer = null;
+    let groupsPeer = peername;
     try {
-      if (nameChanged) {
-        await api("PUT", `/api/v1/nodes/${encodeURIComponent(peername)}/display-name`, { display_name: newName });
-        updatedName = true;
+      if (certPeerChanged) {
+        const rec = await api("PUT", `/api/v1/nodes/${encodeURIComponent(peername)}/peername`, { peername: newCertPeer });
+        renamedPeer = rec;
+        groupsPeer = rec.peername || newCertPeer;
+      }
+      if (displayNameChanged) {
+        await api("PUT", `/api/v1/nodes/${encodeURIComponent(groupsPeer)}/display-name`, { display_name: newDisplayName });
+        updatedDisplayName = true;
       }
       if (groupsChanged) {
-        await api("PUT", `/api/v1/nodes/${encodeURIComponent(peername)}/groups`, { groups: newGroups });
+        await api("PUT", `/api/v1/nodes/${encodeURIComponent(groupsPeer)}/groups`, { groups: newGroups });
       }
       closeBackdrop("edit-node-modal-backdrop");
-      if (groupsChanged && updatedName) {
+      if (renamedPeer && groupsChanged && updatedDisplayName) {
+        showToast("已重命名证书 PeerName、显示名称与分组；等待节点自动续签");
+      } else if (renamedPeer && groupsChanged) {
+        showToast("已重命名证书 PeerName 并更新分组；等待节点自动续签");
+      } else if (renamedPeer) {
+        showToast(`已将证书 PeerName 改为 ${groupsPeer}；等待节点自动续签`);
+      } else if (groupsChanged && updatedDisplayName) {
         showToast("已更新显示名称与分组，旧证书已吊销，等待节点自动续签");
       } else if (groupsChanged) {
         showToast("已更新分组并吊销旧证书，等待节点自动续签");
       } else {
-        showToast(newName ? `已将 ${peername} 显示名称设为「${newName}」` : `已清除 ${peername} 的显示名称`);
+        showToast(newDisplayName ? `已将 ${groupsPeer} 显示名称设为「${newDisplayName}」` : `已清除 ${groupsPeer} 的显示名称`);
       }
       await refreshAll(false);
     } catch (err) {
-      if (updatedName) {
-        await refreshAll(false);
+      if (renamedPeer) {
+        state.editingNodePeer = renamedPeer.peername || groupsPeer;
       }
-      showToast((updatedName ? "显示名称已更新，但分组修改失败: " : "保存失败: ") + err.message);
+      await refreshAll(false);
+      if (renamedPeer && groupsChanged) {
+        const refreshed = state.nodes.find(x => x.peername === (renamedPeer.peername || groupsPeer));
+        const srvGroups = (refreshed?.groups || renamedPeer.groups || n.groups || []).join(",");
+        closeBackdrop("edit-node-modal-backdrop");
+        showToast(`部分成功：证书 PeerName 已改为 ${renamedPeer.peername}，但分组未更新（当前分组：${srvGroups}）。${err.message}`);
+      } else if (renamedPeer) {
+        closeBackdrop("edit-node-modal-backdrop");
+        showToast(`证书 PeerName 已改为 ${renamedPeer.peername}，但后续保存失败: ${err.message}`);
+      } else {
+        showToast((updatedDisplayName ? "显示名称已更新，但其它修改失败: " : "保存失败: ") + err.message);
+      }
     } finally {
       btn.disabled = false;
     }
