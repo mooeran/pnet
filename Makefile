@@ -3,6 +3,9 @@ SHELL=/usr/bin/env bash
 unexport GOFLAGS
 
 GOCC ?= go
+# The release image is Ubuntu 20.04. Keep the binary static so it does not
+# require the build host's newer glibc.
+export CGO_ENABLED ?= 0
 
 CURRENT_BUILD := $(shell echo $$(( $$(date +%s) / 3600 )) )
 CURRENT_TAG := $(shell git describe --tags --abbrev=0 --first-parent 2>/dev/null)
