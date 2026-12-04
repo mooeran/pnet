@@ -3,8 +3,11 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -523,13 +526,15 @@ web_ui:
 		ExpiresAt: time.Now().Add(registryRecordTTL),
 		SeenAt:    time.Now(),
 	})
+	seenStale := time.Now().Add(-2 * presenceOnlineTTL)
 	rt.registry.upsert(registryRecord{
 		PeerName:  "stale-peer",
 		PeerID:    "peer-stale",
 		ExpiresAt: time.Now().Add(registryRecordTTL),
-		SeenAt:    time.Now().Add(-2 * presenceOnlineTTL),
+		SeenAt:    seenStale,
 	})
 
+	before := time.Now()
 	backend, err := newWebUIBackend(context.Background(), rt, nil, ctrlPath)
 	if err != nil {
 		t.Fatal(err)
@@ -547,4 +552,331 @@ web_ui:
 	if got["stale-peer"].Status != "offline" || got["stale-peer"].ConnSummary != "离线" {
 		t.Fatalf("stale registry peer still looks online: %+v", got["stale-peer"])
 	}
+	if got["center"].StatusSince == nil || got["center"].StatusSince.Before(before) || got["center"].StatusSince.After(time.Now()) {
+		t.Fatalf("local online duration: %+v", got["center"].StatusSince)
+	}
+	if got["fresh-peer"].StatusSince == nil || got["fresh-peer"].StatusSince.Before(before) {
+		t.Fatalf("fresh online duration: %+v", got["fresh-peer"].StatusSince)
+	}
+	staleSince := got["stale-peer"].StatusSince
+	if staleSince == nil {
+		t.Fatal("stale peer missing offline duration")
+	}
+	wantStale := seenStale.Add(presenceOnlineTTL)
+	if staleSince.Before(wantStale.Add(-time.Second)) || staleSince.After(wantStale.Add(time.Second)) {
+		t.Fatalf("offline since %v, want about %v", staleSince, wantStale)
+	}
+
+	again := map[string]webui.NodeItem{}
+	for _, n := range backend.Nodes() {
+		again[n.PeerName] = n
+	}
+	if again["fresh-peer"].StatusSince == nil || !again["fresh-peer"].StatusSince.Equal(*got["fresh-peer"].StatusSince) {
+		t.Fatalf("online duration restarted: first %v again %v", got["fresh-peer"].StatusSince, again["fresh-peer"].StatusSince)
+	}
+	if again["stale-peer"].StatusSince == nil || !again["stale-peer"].StatusSince.Equal(*staleSince) {
+		t.Fatalf("offline duration restarted: first %v again %v", staleSince, again["stale-peer"].StatusSince)
+	}
+
+	rt.registry.upsert(registryRecord{
+		PeerName:  "fresh-peer",
+		PeerID:    "peer-fresh",
+		ExpiresAt: time.Now().Add(registryRecordTTL),
+		SeenAt:    time.Now().Add(-2 * presenceOnlineTTL),
+	})
+	flippedAt := time.Now()
+	var flipped webui.NodeItem
+	for _, n := range backend.Nodes() {
+		if n.PeerName == "fresh-peer" {
+			flipped = n
+		}
+	}
+	if flipped.Status != "offline" || flipped.StatusSince == nil || flipped.StatusSince.Before(flippedAt.Add(-time.Second)) {
+		t.Fatalf("duration did not restart when peer went offline: %+v", flipped)
+	}
+}
+
+func TestRegistryRevocationOverridesLivePresence(t *testing.T) {
+	revs := pki.NewCRLSet()
+	live := &webui.NodeItem{
+		Conns:  []webui.NodeConn{{RemoteAddr: "/ip4/203.0.113.1/tcp/4001"}},
+		Serial: "alive-serial",
+	}
+	if !registryRevocationOverridesLivePresence(live, revs) {
+		t.Fatal("unrevoked live connection should keep online span")
+	}
+	if registryRevocationOverridesLivePresence(nil, revs) {
+		t.Fatal("nil node row must not override")
+	}
+	if registryRevocationOverridesLivePresence(&webui.NodeItem{Serial: "x"}, revs) {
+		t.Fatal("connectionless row must not override registry revocation")
+	}
+}
+
+func TestWebUIPresenceSpanSurvivesRegistryRevocationWithLiveConnection(t *testing.T) {
+	since := time.Now().Add(-30 * time.Minute)
+	backend := &webuiBackend{
+		runtime: &nodeRuntime{revocations: pki.NewCRLSet()},
+		presence: map[string]presenceSpan{
+			"reconnect-peer": {status: "online", since: since},
+		},
+	}
+	live := &webui.NodeItem{
+		PeerName: "reconnect-peer",
+		Status:   "online",
+		Conns:    []webui.NodeConn{{RemoteAddr: "/ip4/203.0.113.1/tcp/4001"}},
+		Serial:   "new-serial",
+	}
+	regRevoked := true
+	if regRevoked && !registryRevocationOverridesLivePresence(live, backend.runtime.revocations) {
+		backend.clearPresenceSpan("reconnect-peer")
+	}
+	backend.presenceMu.Lock()
+	got := backend.presence["reconnect-peer"]
+	backend.presenceMu.Unlock()
+	if got.since.IsZero() || !got.since.Equal(since) {
+		t.Fatalf("presence span cleared after live reconnect: %+v", got)
+	}
+}
+
+func TestRegistryHeartbeatBeforeFirstUISamplePreservesStatusSince(t *testing.T) {
+	gm, runtime, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "early-peer")
+	runtime.cfg = &config.Config{}
+	ingestBase := time.Now()
+	wantSeen := time.Unix(ingestBase.Add(-15*time.Second).Unix(), 0)
+	backend := &webuiBackend{runtime: runtime, startedAt: time.Now()}
+	runtime.setRegistryPresenceHook(backend.noteRegistryPresenceHeartbeat)
+	rec := signedRegistryRecordForTest(t, priv, certPEM, "early-peer", peerID, x25519Pub, wantSeen.Unix())
+	ingest := time.Now()
+	gm.processRegistryRecordAt(t.Context(), rec, ingest)
+	sampleAt := ingest.Add(2 * time.Second)
+	backend.samplePresence(sampleAt)
+	for _, n := range backend.nodesAt(sampleAt) {
+		if n.PeerName != "early-peer" {
+			continue
+		}
+		if n.StatusSince == nil {
+			t.Fatal("missing StatusSince")
+		}
+		if !n.StatusSince.Equal(wantSeen) {
+			t.Fatalf("heartbeat before sampler: StatusSince=%v want %v", *n.StatusSince, wantSeen)
+		}
+		return
+	}
+	t.Fatal("early-peer not found")
+}
+
+func TestTrackStatusSinceKeepsSpanAcrossInterleavedHeartbeats(t *testing.T) {
+	// Anchor synthetic times near now so registry TTL and Nodes() agree with samplePresence.
+	sampleAt := time.Now().Add(-time.Second)
+	deadline := sampleAt.Add(-2 * time.Second) // prior online window ends just before sample
+	base := deadline.Add(-presenceOnlineTTL)
+	hb1 := deadline.Add(-time.Second)
+	hb2 := deadline.Add(time.Second)
+
+	t.Run("continuous", func(t *testing.T) {
+		backend, gm, priv, certPEM, peerID, x25519Pub := meshHeartbeatTestSetup(t, base)
+		rec1 := signedRegistryRecordForTest(t, priv, certPEM, "mesh-peer", peerID, x25519Pub, hb1.Unix())
+		rec2 := signedRegistryRecordForTest(t, priv, certPEM, "mesh-peer", peerID, x25519Pub, hb2.Unix())
+		gm.processRegistryRecordAt(t.Context(), rec1, hb1.Add(100*time.Millisecond))
+		gm.processRegistryRecordAt(t.Context(), rec2, hb2.Add(100*time.Millisecond))
+		backend.samplePresence(sampleAt)
+		since := meshStatusSince(t, backend, sampleAt)
+		if !since.Equal(base) {
+			t.Fatalf("continuous heartbeats restarted span: since=%v want %v", since, base)
+		}
+	})
+
+	t.Run("lapse", func(t *testing.T) {
+		backend, gm, priv, certPEM, peerID, x25519Pub := meshHeartbeatTestSetup(t, base)
+		rec2 := signedRegistryRecordForTest(t, priv, certPEM, "mesh-peer", peerID, x25519Pub, hb2.Unix())
+		gm.processRegistryRecordAt(t.Context(), rec2, hb2.Add(100*time.Millisecond))
+		backend.samplePresence(sampleAt)
+		since := meshStatusSince(t, backend, sampleAt)
+		if !since.Equal(sampleAt) {
+			t.Fatalf("lapsed peer should start new span at sample: since=%v want %v", since, sampleAt)
+		}
+	})
+}
+
+func meshHeartbeatTestSetup(t *testing.T, base time.Time) (*webuiBackend, *memberSyncManager, ed25519.PrivateKey, []byte, string, []byte) {
+	t.Helper()
+	gm, runtime, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "mesh-peer")
+	runtime.cfg = &config.Config{}
+	runtime.registry.upsert(registryRecord{
+		PeerName:  "mesh-peer",
+		PeerID:    peerID,
+		SeenAt:    base,
+		ExpiresAt: time.Now().Add(registryRecordTTL),
+	})
+	backend := &webuiBackend{runtime: runtime}
+	runtime.setRegistryPresenceHook(backend.noteRegistryPresenceHeartbeat)
+	backend.samplePresence(base)
+	if since := meshStatusSince(t, backend, base); !since.Equal(base) {
+		t.Fatalf("initial sample since=%v want %v", since, base)
+	}
+	return backend, gm, priv, certPEM, peerID, x25519Pub
+}
+
+func meshStatusSince(t *testing.T, backend *webuiBackend, at time.Time) time.Time {
+	t.Helper()
+	for _, n := range backend.nodesAt(at) {
+		if n.PeerName != "mesh-peer" {
+			continue
+		}
+		if n.StatusSince == nil {
+			t.Fatal("missing StatusSince")
+		}
+		return *n.StatusSince
+	}
+	t.Fatal("mesh-peer not found")
+	return time.Time{}
+}
+
+func TestEnumerateNodeItemsRegistryRevokedWinsOverPendingRenew(t *testing.T) {
+	dir := t.TempDir()
+	caCert := filepath.Join(dir, "ca.crt")
+	caKey := filepath.Join(dir, "ca.key")
+	if _, err := pki.GenerateCA(caCert, caKey, "test-ca", nil, 365, -1); err != nil {
+		t.Fatal(err)
+	}
+	nodeKey := filepath.Join(dir, "old.key")
+	if _, err := pki.GenerateNodeKey(nodeKey); err != nil {
+		t.Fatal(err)
+	}
+	peerID, err := pki.PeerIDFromPrivateKeyFile(nodeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := pki.IssueLeafFromCSR(mustLoadCert(t, caCert)[0], mustLoadKey(t, caKey), mustCSR(t, nodeKey, "edge-node", peerID), pki.LeafRequest{
+		PeerName: "edge-node",
+		PeerID:   peerID,
+		Validity: -time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expired.Raw})
+	caCerts := mustLoadCert(t, caCert)
+	caPriv := mustLoadKey(t, caKey)
+	now := time.Now()
+	der, err := pki.CreateCRLDER(caCerts[0], caPriv, []pki.RevokedSerial{{Serial: expired.SerialNumber.String(), RevokedAt: now}}, new(big.Int).SetInt64(1), now, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots, _, err := pki.LoadCertPool([]string{caCert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlSet := pki.NewCRLSet()
+	if _, err := crlSet.Add(der, []*x509.Certificate{caCerts[0]}, roots); err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(caCerts[0])
+	registry := newCenterRegistry()
+	seen := time.Now()
+	registry.upsert(registryRecord{
+		PeerName:  "edge-node",
+		PeerID:    peerID,
+		SeenAt:    seen,
+		ExpiresAt: time.Now().Add(registryRecordTTL),
+	})
+	gm := &memberSyncManager{
+		caPool: pool,
+		regCache: map[string]SignedRegistryRecord{
+			"edge-node": {Record: RegistryRecord{PeerName: "edge-node", PeerID: peerID, Timestamp: seen.Unix()}, CertPEM: certPEM},
+		},
+		runtime: &nodeRuntime{caFiles: []string{caCert}, revocations: crlSet, registry: registry},
+	}
+	gm.runtime.memberSyncMgr = gm
+
+	stateFile := filepath.Join(dir, "enroll.json")
+	state := enroll.State{
+		Version: 1,
+		Nodes: map[string]*enroll.NodeRecord{
+			"edge-node": {
+				PeerName:        "edge-node",
+				PeerID:          peerID,
+				Status:          enroll.NodeActive,
+				SupersededCerts: []enroll.IssuedCert{{Serial: "1", IssuedAt: now.Add(-2 * time.Hour), NotAfter: now.Add(-time.Hour)}},
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			},
+		},
+	}
+	stateBytes, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateFile, stateBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	enrollSrv, err := enroll.NewServer(enroll.ServerOptions{
+		Listen: ln.Addr().String(), PublicAddr: ln.Addr().String(),
+		IssuerCertFile: caCert, IssuerKeyFile: caKey,
+		CAFiles: []string{caCert}, StateFile: stateFile,
+		CertValidity: 24 * time.Hour, PendingTTL: time.Hour, MaxPending: 10,
+		NamePattern: config.DefaultEnrollNamePattern, DefaultGroups: []string{"ops"},
+		ServerPeerName: "center",
+		ClientConfig:   func(string, []string) ([]byte, error) { return []byte("p2p: {}\n"), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := newNodeRuntime(&config.Config{}, nil, pki.Identity{PeerName: "center", PeerID: "12D3KooWCenter"}, nil)
+	rt.registry = registry
+	rt.revocations = crlSet
+	rt.memberSyncMgr = gm
+	b := &webuiBackend{runtime: rt, enrollSrv: enrollSrv}
+	items, _ := b.enumerateNodeItems(time.Now())
+	var edge *webui.NodeItem
+	for i := range items {
+		if items[i].PeerName == "edge-node" {
+			edge = items[i]
+			break
+		}
+	}
+	if edge == nil {
+		t.Fatal("edge-node row missing")
+	}
+	if edge.Status != "revoked" || edge.ConnSummary != "已吊销" {
+		t.Fatalf("registry revocation lost to pending renew: %+v", edge)
+	}
+}
+
+func mustLoadCert(t *testing.T, path string) []*x509.Certificate {
+	t.Helper()
+	certs, err := pki.LoadCertificateFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certs
+}
+
+func mustLoadKey(t *testing.T, path string) interface{} {
+	t.Helper()
+	key, err := pki.LoadPrivateKeyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func mustCSR(t *testing.T, keyFile, peerName, peerID string) *x509.CertificateRequest {
+	t.Helper()
+	csrPEM, err := pki.CreateCSR(keyFile, peerName, nil, peerID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := pki.ParseCSRPEM(csrPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return csr
 }

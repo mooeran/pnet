@@ -482,7 +482,7 @@ func (r *nodeRuntime) doRenewCertificateWithStatus(ctx context.Context, checkOnl
 	if current != nil && result.Identity.Serial == current.SerialNumber.String() {
 		return false, fmt.Errorf("renewed certificate has the same serial")
 	}
-	if current != nil && result.Identity.NotAfter.Before(current.NotAfter) {
+	if current != nil && result.Identity.NotAfter.Before(current.NotAfter) && !wasRevoked {
 		return false, fmt.Errorf("renewed certificate does not extend the current one")
 	}
 	if result.Identity.PeerName != localID.PeerName || result.Identity.PeerID != peerID {

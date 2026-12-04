@@ -5,8 +5,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -958,9 +962,10 @@ func setupSignedRegistryTestPeer(t *testing.T, peerName string) (*memberSyncMana
 	}
 	runtime := &nodeRuntime{registry: newCenterRegistry()}
 	gm := &memberSyncManager{
-		runtime:  runtime,
-		caPool:   pool,
-		regCache: map[string]SignedRegistryRecord{},
+		runtime:       runtime,
+		caPool:        pool,
+		regCache:      map[string]SignedRegistryRecord{},
+		regSuperseded: make(map[string][]supersededRegistryRecord),
 	}
 	return gm, runtime, priv, certPEM, peerID, x25519Pub[:]
 }
@@ -985,12 +990,15 @@ func TestProcessRegistryRecordRejectsInvalidAnnouncementTimestamp(t *testing.T) 
 	gm, runtime, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "ts-peer")
 
 	cases := []struct {
-		name string
-		ts   int64
+		name        string
+		ts          int64
+		wantCache   bool
+		wantPresent bool
 	}{
 		{name: "zero", ts: 0},
 		{name: "negative", ts: -1},
-		{name: "far_future", ts: time.Now().Add(2 * time.Hour).Unix()},
+		{name: "far_future_within_cache", ts: time.Now().Add(2 * time.Hour).Unix(), wantCache: true},
+		{name: "beyond_cache", ts: time.Now().Add(25 * time.Hour).Unix()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -998,10 +1006,21 @@ func TestProcessRegistryRecordRejectsInvalidAnnouncementTimestamp(t *testing.T) 
 			runtime.registry = newCenterRegistry()
 			signed := signedRegistryRecordForTest(t, priv, certPEM, "ts-peer", peerID, x25519Pub, tc.ts)
 			gm.processRegistryRecord(t.Context(), signed)
-			if _, ok := gm.regCache["ts-peer"]; ok {
+			_, cached := gm.regCache["ts-peer"]
+			stored, inRegistry := runtime.registry.get("ts-peer")
+			if tc.wantCache {
+				if !cached || !inRegistry {
+					t.Fatal("timestamp within 24h should advance dial cache")
+				}
+				if !stored.SeenAt.IsZero() && presenceFresh(stored.SeenAt, time.Now()) {
+					t.Fatalf("far-future cache record must not look present: SeenAt=%v", stored.SeenAt)
+				}
+				return
+			}
+			if cached {
 				t.Fatal("invalid timestamp should not advance regCache")
 			}
-			if _, ok := runtime.registry.get("ts-peer"); ok {
+			if inRegistry {
 				t.Fatal("invalid timestamp should not upsert registry record")
 			}
 		})
@@ -1071,19 +1090,37 @@ func TestMemberSummaryFetchRecoversUnusableCachedRegistryTimestamp(t *testing.T)
 	var fetched int
 	var wg sync.WaitGroup
 	wg.Add(1)
+	var fetchOnce sync.Once
+	fetchCh := make(chan error, 1)
 	gm.fetchRegistry = func(_ context.Context, _ libp2ppeer.ID, digest RegistryDigest) (*SignedRegistryRecord, error) {
-		defer wg.Done()
+		var ret *SignedRegistryRecord
+		var err error
+		defer fetchOnce.Do(func() { wg.Done() })
 		fetched++
 		if digest.PeerName != "skew-peer" {
-			t.Fatalf("unexpected digest: %+v", digest)
+			err = fmt.Errorf("unexpected digest: %+v", digest)
+		} else {
+			rec := signed
+			ret = &rec
 		}
-		return &signed, nil
+		if err != nil {
+			select {
+			case fetchCh <- err:
+			default:
+			}
+		}
+		return ret, err
 	}
 
 	gm.reconcileMemberSummary(t.Context(), libp2ppeer.ID("peer-upstream"), MemberSummary{
 		Registry: []RegistryDigest{regDigest},
 	})
 	wg.Wait()
+	select {
+	case err := <-fetchCh:
+		t.Fatal(err)
+	default:
+	}
 
 	if fetched != 1 {
 		t.Fatalf("fetchRegistry called %d times, want 1", fetched)
@@ -1113,4 +1150,547 @@ func TestMemberSummaryFetchRecoversUnusableCachedRegistryTimestamp(t *testing.T)
 	if stored.SeenAt.IsZero() || presenceFresh(stored.SeenAt, time.Now()) {
 		t.Fatalf("recovered stale announcement should not look present: SeenAt=%v", stored.SeenAt)
 	}
+}
+
+func TestProcessRegistryRecordFastClockUpdatesExpiredDialWithoutPresence(t *testing.T) {
+	gm, runtime, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "fast-clock-peer")
+	goodTS := time.Now().Add(-5 * time.Minute).Unix()
+	signedGood := signedRegistryRecordForTest(t, priv, certPEM, "fast-clock-peer", peerID, x25519Pub, goodTS)
+	gm.processRegistryRecord(t.Context(), signedGood)
+
+	stored, ok := runtime.registry.get("fast-clock-peer")
+	if !ok {
+		t.Fatal("registry missing fast-clock-peer")
+	}
+	stored.ExpiresAt = time.Now().Add(-time.Minute)
+	runtime.registry.upsert(stored)
+
+	newAddr := "/ip4/203.0.113.9/tcp/4101/p2p/" + peerID
+	fastTS := time.Now().Add(2 * time.Minute).Unix()
+	rec := RegistryRecord{
+		PeerName:  "fast-clock-peer",
+		PeerID:    peerID,
+		Addrs:     []string{newAddr},
+		X25519Pub: x25519Pub,
+		Timestamp: fastTS,
+	}
+	recBytes, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedFast := SignedRegistryRecord{Record: rec, CertPEM: certPEM, Signature: ed25519.Sign(priv, recBytes)}
+	gm.processRegistryRecord(t.Context(), signedFast)
+
+	got, ok := runtime.registry.get("fast-clock-peer")
+	if !ok {
+		t.Fatal("registry missing after fast-clock update")
+	}
+	if len(got.Addrs) != 1 || got.Addrs[0] != newAddr {
+		t.Fatalf("addrs = %v, want %q", got.Addrs, newAddr)
+	}
+	if got.ExpiresAt.Before(time.Now()) {
+		t.Fatalf("dial entry still expired: %v", got.ExpiresAt)
+	}
+	if presenceFresh(got.SeenAt, time.Now()) {
+		t.Fatalf("fast-clock peer must not look present: SeenAt=%v", got.SeenAt)
+	}
+	if cached, ok := gm.regCache["fast-clock-peer"]; !ok || cached.Record.Timestamp != fastTS {
+		t.Fatalf("regCache timestamp = %d, want %d", cached.Record.Timestamp, fastTS)
+	}
+}
+
+func TestProcessRegistryRecordSupersededFutureNotReapplied(t *testing.T) {
+	gm, runtime, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "superseded-peer")
+	poisonTS := time.Now().Add(2 * time.Hour).Unix()
+	poison := signedRegistryRecordForTest(t, priv, certPEM, "superseded-peer", peerID, x25519Pub, poisonTS)
+	gm.regCache["superseded-peer"] = poison
+	poisonDigest, err := registryDigestFor(poison)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	goodTS := time.Now().Add(-10 * time.Minute).Unix()
+	signedGood := signedRegistryRecordForTest(t, priv, certPEM, "superseded-peer", peerID, x25519Pub, goodTS)
+	gm.processRegistryRecord(t.Context(), signedGood)
+	if got := gm.regCache["superseded-peer"]; got.Record.Timestamp != goodTS {
+		t.Fatalf("regCache timestamp = %d, want %d", got.Record.Timestamp, goodTS)
+	}
+
+	gm.processRegistryRecord(t.Context(), poison)
+	if got := gm.regCache["superseded-peer"]; got.Record.Timestamp != goodTS {
+		t.Fatalf("superseded record re-applied: timestamp %d", got.Record.Timestamp)
+	}
+	if gm.needsRegistryFetch(poisonDigest) {
+		t.Fatal("needsRegistryFetch should ignore superseded digest")
+	}
+
+	agedPoisonTS := time.Now().Add(30 * time.Second).Unix()
+	if agedPoisonTS == poisonTS {
+		t.Fatal("test setup: aged timestamp should differ from poison")
+	}
+	agedPoison := poison
+	agedPoison.Record.Timestamp = agedPoisonTS
+	agedDigest, err := registryDigestFor(agedPoison)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gm.rememberSupersededRegistry("superseded-peer", agedPoison.Record)
+	gm.processRegistryRecord(t.Context(), agedPoison)
+	if got := gm.regCache["superseded-peer"]; got.Record.Timestamp != goodTS {
+		t.Fatalf("record inside presence window but superseded was reapplied: %d", got.Record.Timestamp)
+	}
+	if gm.needsRegistryFetch(agedDigest) {
+		t.Fatal("needsRegistryFetch should still ignore exact superseded announcement")
+	}
+	stored, ok := runtime.registry.get("superseded-peer")
+	if !ok || !stored.SeenAt.Equal(time.Unix(goodTS, 0)) {
+		t.Fatalf("registry presence should stay on corrected record: %+v", stored)
+	}
+}
+
+func TestCertPEMRevokedExpiredLeafStillListed(t *testing.T) {
+	caDir := t.TempDir()
+	caCert := filepath.Join(caDir, "ca.crt")
+	caKey := filepath.Join(caDir, "ca.key")
+	if _, err := pki.GenerateCA(caCert, caKey, "test-ca", nil, 365, -1); err != nil {
+		t.Fatal(err)
+	}
+	nodeKey := filepath.Join(caDir, "revoked.key")
+	if _, err := pki.GenerateNodeKey(nodeKey); err != nil {
+		t.Fatal(err)
+	}
+	peerID, err := pki.PeerIDFromPrivateKeyFile(nodeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM, err := pki.CreateCSR(nodeKey, "revoked-peer", nil, peerID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := pki.ParseCSRPEM(csrPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCerts, err := pki.LoadCertificateFile(caCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPriv, err := pki.LoadPrivateKeyFile(caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := pki.IssueLeafFromCSR(caCerts[0], caPriv, csr, pki.LeafRequest{
+		PeerName: "revoked-peer",
+		PeerID:   peerID,
+		Validity: -36 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !time.Now().After(expired.NotAfter) {
+		t.Fatal("test cert must be expired")
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expired.Raw})
+	leafCerts, err := pki.ParseCertificates(certPEM)
+	if err != nil || len(leafCerts) == 0 {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	der, err := pki.CreateCRLDER(
+		caCerts[0], caPriv,
+		[]pki.RevokedSerial{{Serial: leafCerts[0].SerialNumber.String(), RevokedAt: now}},
+		new(big.Int).SetInt64(1), now, now.Add(time.Hour),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots, _, err := pki.LoadCertPool([]string{caCert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := pki.NewCRLSet()
+	if _, err := set.Add(der, []*x509.Certificate{caCerts[0]}, roots); err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(caCerts[0])
+	gm := &memberSyncManager{
+		caPool:  pool,
+		runtime: &nodeRuntime{caFiles: []string{caCert}, revocations: set},
+	}
+	if !gm.certPEMRevoked(certPEM) {
+		t.Fatal("expired revoked leaf must still count as revoked")
+	}
+}
+
+func TestProcessRegistryFetchStopsWhenRelayReturnsSupersededRecord(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gm, _, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "fetch-peer")
+	gm.fetchTaskQueue = make(chan memberFetchTask, 4)
+	gm.pendingReg = make(map[string]pendingRegistryFetch)
+	go gm.fetchTaskWorkerLoop(ctx)
+
+	goodTS := time.Now().Add(-10 * time.Minute).Unix()
+	good := signedRegistryRecordForTest(t, priv, certPEM, "fetch-peer", peerID, x25519Pub, goodTS)
+	goodDigest, err := registryDigestFor(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	poisonTS := time.Now().Add(2 * time.Hour).Unix()
+	poison := signedRegistryRecordForTest(t, priv, certPEM, "fetch-peer", peerID, x25519Pub, poisonTS)
+	gm.regCache["fetch-peer"] = poison
+
+	var fetches atomic.Int32
+	gm.fetchRegistry = func(_ context.Context, _ libp2ppeer.ID, digest RegistryDigest) (*SignedRegistryRecord, error) {
+		fetches.Add(1)
+		if digest.PeerName != "fetch-peer" {
+			t.Fatalf("unexpected digest: %+v", digest)
+		}
+		rec := poison
+		return &rec, nil
+	}
+
+	relayPeer := libp2ppeer.ID("relay-peer")
+	gm.processRegistryFetchTask(ctx, relayPeer, goodDigest, time.Now())
+
+	if fetches.Load() != 1 {
+		t.Fatalf("fetchRegistry called %d times, want 1", fetches.Load())
+	}
+	gm.pendingMu.Lock()
+	_, pending := gm.pendingReg[pendingRegistryKey(relayPeer, goodDigest)]
+	gm.pendingMu.Unlock()
+	if pending {
+		t.Fatal("superseded relay response should clear pending registry fetch")
+	}
+	poisonDigest, err := registryDigestFor(poison)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gm.needsRegistryFetch(poisonDigest) {
+		t.Fatal("superseded digest must not be eligible for fetch")
+	}
+	if got, ok := gm.regCache["fetch-peer"]; !ok || got.Record.Timestamp != poisonTS {
+		t.Fatalf("unchanged relay cache: %+v", got.Record)
+	}
+}
+
+func TestProcessRegistryFetchDoesNotBlacklistBeyond24hResponse(t *testing.T) {
+	ctx := t.Context()
+	gm, _, priv, certPEM, peerID, x25519Pub := setupSignedRegistryTestPeer(t, "far-peer")
+
+	eligibleTS := time.Now().Add(-time.Minute).Unix()
+	eligible := signedRegistryRecordForTest(t, priv, certPEM, "far-peer", peerID, x25519Pub, eligibleTS)
+	eligibleDigest, err := registryDigestFor(eligible)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	farTS := time.Now().Add(25 * time.Hour).Unix()
+	far := signedRegistryRecordForTest(t, priv, certPEM, "far-peer", peerID, x25519Pub, farTS)
+	farDigest, err := registryDigestFor(far)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gm.fetchRegistry = func(_ context.Context, _ libp2ppeer.ID, digest RegistryDigest) (*SignedRegistryRecord, error) {
+		if digest.PeerName != "far-peer" {
+			t.Fatalf("unexpected digest: %+v", digest)
+		}
+		rec := far
+		return &rec, nil
+	}
+	gm.processRegistryFetchTask(ctx, libp2ppeer.ID("relay-peer"), eligibleDigest, time.Now())
+
+	if gm.isSupersededRegistryDigest(farDigest) {
+		t.Fatal("beyond-24h fetch response must not be remembered as superseded")
+	}
+	if !gm.needsRegistryFetch(eligibleDigest) {
+		t.Fatal("eligible digest must remain fetchable after non-matching response")
+	}
+	if _, ok := gm.regCache["far-peer"]; ok {
+		t.Fatal("rejected beyond-24h record must not advance regCache")
+	}
+}
+
+func TestCertPEMRevokedUsesIntermediateOverlapForExpiredLeaf(t *testing.T) {
+	dir := t.TempDir()
+	rootCert := filepath.Join(dir, "root.crt")
+	rootKey := filepath.Join(dir, "root.key")
+	untrustedRoot := filepath.Join(dir, "untrusted-root.crt")
+	untrustedRootKey := filepath.Join(dir, "untrusted-root.key")
+	interCert := filepath.Join(dir, "inter.crt")
+	interKey := filepath.Join(dir, "inter.key")
+	if _, err := pki.GenerateCA(rootCert, rootKey, "root-ca", nil, 365, -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pki.GenerateCA(untrustedRoot, untrustedRootKey, "rogue-ca", nil, 365, -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pki.GenerateIntermediateCA(interCert, interKey, "issuer", nil, rootCert, rootKey, 365, 0); err != nil {
+		t.Fatal(err)
+	}
+	untrustedCA, err := pki.LoadCertificateFile(untrustedRoot)
+	if err != nil || len(untrustedCA) == 0 {
+		t.Fatal(err)
+	}
+	untrustedKey, err := pki.LoadPrivateKeyFile(untrustedRootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interCerts, err := pki.LoadCertificateFile(interCert)
+	if err != nil || len(interCerts) == 0 {
+		t.Fatal(err)
+	}
+	interPriv, err := pki.LoadPrivateKeyFile(interKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeKey := filepath.Join(dir, "leaf.key")
+	if _, err := pki.GenerateNodeKey(nodeKey); err != nil {
+		t.Fatal(err)
+	}
+	peerID, err := pki.PeerIDFromPrivateKeyFile(nodeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM, err := pki.CreateCSR(nodeKey, "overlap-peer", nil, peerID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := pki.ParseCSRPEM(csrPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPub := csr.PublicKey
+	inter := interCerts[0]
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	leafTpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      csr.Subject,
+		NotBefore:    inter.NotBefore.Add(-time.Hour),
+		NotAfter:     inter.NotBefore.Add(time.Minute),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTpl, inter, csrPub, interPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !now.After(leaf.NotAfter) {
+		t.Fatal("test leaf must be expired at check time")
+	}
+	crossSerial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossInterDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber:          crossSerial,
+		Subject:               inter.Subject,
+		NotBefore:             inter.NotBefore,
+		NotAfter:              inter.NotAfter,
+		KeyUsage:              inter.KeyUsage,
+		ExtKeyUsage:           inter.ExtKeyUsage,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLenZero:        inter.MaxPathLenZero,
+		MaxPathLen:            inter.MaxPathLen,
+	}, untrustedCA[0], inter.PublicKey, untrustedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelatedSerial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelatedNotAfter := inter.NotBefore.Add(-time.Second)
+	unrelatedDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: unrelatedSerial,
+		Subject:      pkix.Name{CommonName: "noise"},
+		NotBefore:    leaf.NotBefore,
+		NotAfter:     unrelatedNotAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}, inter, csrPub, interPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated, err := x509.ParseCertificate(unrelatedDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overlapStart := certValidityOverlapStart(leaf, unrelated); !overlapStart.Before(certValidityOverlapEnd(leaf, unrelated)) {
+		t.Fatal("noise cert must overlap part of leaf validity")
+	}
+	leafInterStart := certValidityOverlapStart(leaf, inter)
+	leafInterEnd := certValidityOverlapEnd(leaf, inter)
+	noiseInterStart := certValidityOverlapStart(unrelated, inter)
+	noiseInterEnd := certValidityOverlapEnd(unrelated, inter)
+	if noiseInterStart.Before(noiseInterEnd) && noiseInterStart.Before(leafInterEnd) && noiseInterEnd.After(leafInterStart) {
+		t.Fatal("noise cert must not overlap leaf/inter signing window")
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: crossInterDER})...)
+	certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: unrelatedDER})...)
+	certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: inter.Raw})...)
+
+	roots, _, err := pki.LoadCertPool([]string{rootCert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := pki.CreateCRLDER(
+		inter, interPriv,
+		[]pki.RevokedSerial{{Serial: leaf.SerialNumber.String(), RevokedAt: now}},
+		new(big.Int).SetInt64(1), now, now.Add(time.Hour),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := pki.NewCRLSet()
+	if _, err := set.Add(der, []*x509.Certificate{inter, rootsCertificates(t, rootCert)[0]}, roots); err != nil {
+		t.Fatal(err)
+	}
+	rootPool := x509.NewCertPool()
+	for _, c := range rootsCertificates(t, rootCert) {
+		rootPool.AddCert(c)
+	}
+	gm := &memberSyncManager{
+		caPool:  rootPool,
+		runtime: &nodeRuntime{caFiles: []string{rootCert}, revocations: set},
+	}
+	if !gm.certPEMRevoked(certPEM) {
+		t.Fatal("revoked leaf with carried intermediate must stay revoked after expiry")
+	}
+
+	untrusted := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	if gm.certPEMRevoked(untrusted) {
+		t.Fatal("leaf without trusted chain must not count as revoked")
+	}
+}
+
+func TestBuildCertIssuerPathsIgnoresDuplicatePEMCopies(t *testing.T) {
+	dir := t.TempDir()
+	rootCert := filepath.Join(dir, "root.crt")
+	rootKey := filepath.Join(dir, "root.key")
+	interCert := filepath.Join(dir, "inter.crt")
+	interKey := filepath.Join(dir, "inter.key")
+	if _, err := pki.GenerateCA(rootCert, rootKey, "test-ca", nil, 365, -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pki.GenerateIntermediateCA(interCert, interKey, "issuer", nil, rootCert, rootKey, 365, 0); err != nil {
+		t.Fatal(err)
+	}
+	interCerts, err := pki.LoadCertificateFile(interCert)
+	if err != nil || len(interCerts) == 0 {
+		t.Fatal(err)
+	}
+	inter := interCerts[0]
+	nodeKey := filepath.Join(dir, "leaf.key")
+	if _, err := pki.GenerateNodeKey(nodeKey); err != nil {
+		t.Fatal(err)
+	}
+	peerID, err := pki.PeerIDFromPrivateKeyFile(nodeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interPriv, err := pki.LoadPrivateKeyFile(interKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM, err := pki.CreateCSR(nodeKey, "dup-peer", nil, peerID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := pki.ParseCSRPEM(csrPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	leafSerial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTpl := &x509.Certificate{
+		SerialNumber: leafSerial,
+		Subject:      csr.Subject,
+		NotBefore:    inter.NotBefore,
+		NotAfter:     inter.NotBefore.Add(time.Minute),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTpl, inter, csr.PublicKey, interPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !now.After(leaf.NotAfter) {
+		t.Fatal("leaf must be expired")
+	}
+	interBlock := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: inter.Raw})
+	buildChain := func(copies int) []*x509.Certificate {
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+		for range copies {
+			certPEM = append(certPEM, interBlock...)
+		}
+		certs, err := pki.ParseCertificates(certPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return certs
+	}
+	roots := rootsCertificates(t, rootCert)
+	oneCopy := buildChain(1)[1:]
+	manyCopy := buildChain(8)[1:]
+	pathsOne := len(buildCertIssuerPaths(leaf, oneCopy, roots))
+	pathsMany := len(buildCertIssuerPaths(leaf, manyCopy, roots))
+	if pathsOne == 0 || pathsOne != pathsMany {
+		t.Fatalf("duplicate PEM copies multiplied paths: one=%d many=%d", pathsOne, pathsMany)
+	}
+	pool := x509.NewCertPool()
+	for _, c := range roots {
+		pool.AddCert(c)
+	}
+	der, err := pki.CreateCRLDER(inter, interPriv, []pki.RevokedSerial{{Serial: leaf.SerialNumber.String(), RevokedAt: now}}, new(big.Int).SetInt64(1), now, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPool, _, err := pki.LoadCertPool([]string{rootCert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := pki.NewCRLSet()
+	if _, err := set.Add(der, []*x509.Certificate{inter, roots[0]}, rootPool); err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	for range 8 {
+		certPEM = append(certPEM, interBlock...)
+	}
+	gm := &memberSyncManager{
+		caPool:  pool,
+		runtime: &nodeRuntime{caFiles: []string{rootCert}, revocations: set},
+	}
+	if !gm.certPEMRevoked(certPEM) {
+		t.Fatal("revoked expired leaf must stay revoked with repeated intermediate copies in PEM")
+	}
+}
+
+func rootsCertificates(t *testing.T, rootCert string) []*x509.Certificate {
+	t.Helper()
+	certs, err := pki.LoadCertificateFile(rootCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certs
 }

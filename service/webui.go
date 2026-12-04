@@ -6,17 +6,21 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"pnet/build"
 	"pnet/config"
 	"pnet/configmerge"
 	"pnet/enroll"
+	"pnet/pki"
 	"pnet/webui"
 
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 )
+
+const presenceSampleInterval = 15 * time.Second
 
 type webuiBackend struct {
 	baseCtx     context.Context
@@ -26,6 +30,15 @@ type webuiBackend struct {
 	metaStore   *webui.NodeMetaStore
 	publishHook func(ctx context.Context, peerName string) error
 	aclHook     func(ctx context.Context) error
+	startedAt   time.Time
+	presenceMu  sync.Mutex
+	presence    map[string]presenceSpan
+}
+
+type presenceSpan struct {
+	status            string
+	since             time.Time
+	presenceDeadline  time.Time
 }
 
 func resolveWebUIMetaPath(cfg *config.Config, configPath string) string {
@@ -60,6 +73,7 @@ func newWebUIBackend(baseCtx context.Context, r *nodeRuntime, enrollSrv *enroll.
 		runtime:   r,
 		enrollSrv: enrollSrv,
 		metaStore: metaStore,
+		startedAt: time.Now(),
 	}
 	b.store = &webui.ConfigStore{
 		ConfigDir:         r.cfg.P2P.ConfigDir,
@@ -108,11 +122,7 @@ func (b *webuiBackend) publishACLConfig() error {
 	return b.runtime.memberSyncMgr.publishAllKnownConfigs(b.baseCtx)
 }
 
-func startWebUIServer(ctx context.Context, r *nodeRuntime, enrollSrv *enroll.Server, configPath string) (*webui.Server, error) {
-	backend, err := newWebUIBackend(ctx, r, enrollSrv, configPath)
-	if err != nil {
-		return nil, fmt.Errorf("web_ui: %w", err)
-	}
+func serveWebUIServer(ctx context.Context, r *nodeRuntime, backend *webuiBackend) (*webui.Server, error) {
 	srv, err := webui.NewServer(r.cfg.WebUI, backend)
 	if err != nil {
 		return nil, fmt.Errorf("web_ui: %w", err)
@@ -126,7 +136,59 @@ func startWebUIServer(ctx context.Context, r *nodeRuntime, enrollSrv *enroll.Ser
 		_ = ln.Close()
 		return nil, fmt.Errorf("web_ui: serve: %w", err)
 	}
+	go backend.runPresenceSampler(ctx)
 	return srv, nil
+}
+
+func startWebUIServer(ctx context.Context, r *nodeRuntime, enrollSrv *enroll.Server, configPath string) (*webui.Server, error) {
+	backend, err := newWebUIBackend(ctx, r, enrollSrv, configPath)
+	if err != nil {
+		return nil, fmt.Errorf("web_ui: %w", err)
+	}
+	r.setRegistryPresenceHook(backend.noteRegistryPresenceHeartbeat)
+	return serveWebUIServer(ctx, r, backend)
+}
+
+func (b *webuiBackend) runPresenceSampler(ctx context.Context) {
+	if b == nil {
+		return
+	}
+	ticker := time.NewTicker(presenceSampleInterval)
+	defer ticker.Stop()
+	b.samplePresence(time.Now())
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			b.samplePresence(now)
+		}
+	}
+}
+
+func (b *webuiBackend) samplePresence(now time.Time) {
+	items, seenByName := b.enumerateNodeItems(now)
+	b.presenceMu.Lock()
+	defer b.presenceMu.Unlock()
+	active := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		name := item.PeerName
+		if name == "" {
+			continue
+		}
+		directOnline := len(item.Conns) > 0
+		if item.Status != "online" && item.Status != "offline" {
+			delete(b.presence, name)
+			continue
+		}
+		active[name] = struct{}{}
+		b.trackStatusSinceLocked(name, item.Status, item.IsLocal, seenByName[name], now, directOnline)
+	}
+	for name := range b.presence {
+		if _, ok := active[name]; !ok {
+			delete(b.presence, name)
+		}
+	}
 }
 
 func (b *webuiBackend) Overview() webui.OverviewResponse {
@@ -189,7 +251,7 @@ func (b *webuiBackend) Overview() webui.OverviewResponse {
 	}
 }
 
-func (b *webuiBackend) Nodes() []webui.NodeItem {
+func (b *webuiBackend) enumerateNodeItems(now time.Time) ([]*webui.NodeItem, map[string]time.Time) {
 	r := b.runtime
 	localIdentity := r.currentIdentity()
 	byName := make(map[string]*webui.NodeItem)
@@ -236,6 +298,7 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 
 	// 2. Live connected peers and registry snapshot
 	var snap peerStatusSnapshot
+	seenByName := map[string]time.Time{}
 	if r.host != nil {
 		snap = r.collectPeerStatus()
 	} else if r.registry != nil {
@@ -289,6 +352,11 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 				}
 			}
 		}
+		if item.Serial != "" && r.revocations != nil && r.revocations.IsSerialRevoked(item.Serial) {
+			item.Status = "offline"
+			item.ConnSummary = "离线"
+			item.Transport = ""
+		}
 		byName[name] = item
 	}
 
@@ -297,11 +365,21 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 			continue
 		}
 		exp := rec.ExpiresAt
+		if !rec.SeenAt.IsZero() {
+			seenByName[rec.PeerName] = rec.SeenAt
+		}
+		regRevoked := r.memberSyncMgr != nil && r.memberSyncMgr.registryPeerCertRevoked(rec.PeerName)
+		if regRevoked && !registryRevocationOverridesLivePresence(byName[rec.PeerName], r.revocations) {
+			b.clearPresenceSpan(rec.PeerName)
+		}
 		item, ok := byName[rec.PeerName]
 		if !ok {
 			status := "offline"
 			summary := "离线"
-			if presenceFresh(rec.SeenAt, time.Now()) {
+			if regRevoked {
+				status = "revoked"
+				summary = "已吊销"
+			} else if presenceFresh(rec.SeenAt, now) {
 				status = "online"
 				summary = "已注册 (mesh)"
 			}
@@ -327,6 +405,11 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 			item.RemoteAddrs = append([]string(nil), rec.Addrs...)
 		}
 		item.RegExpires = &exp
+		if regRevoked && len(item.Conns) == 0 {
+			item.Status = "revoked"
+			item.ConnSummary = "已吊销"
+			item.Transport = ""
+		}
 	}
 
 	// 3. Enrolled node records
@@ -369,10 +452,11 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 			}
 			item.RevokedAt = rec.RevokedAt
 			if rec.Status == enroll.NodeRevoked {
+				b.clearPresenceSpan(rec.PeerName)
 				item.Status = "revoked"
 				item.ConnSummary = "已吊销"
 				item.Transport = ""
-			} else if pendingRenew && len(item.Conns) == 0 {
+			} else if pendingRenew && len(item.Conns) == 0 && item.Status != "revoked" {
 				item.Status = "offline"
 				item.ConnSummary = "待重签证书"
 				item.Transport = ""
@@ -383,8 +467,22 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 		}
 	}
 
-	out := make([]webui.NodeItem, 0, len(byName))
+	out := make([]*webui.NodeItem, 0, len(byName))
 	for _, item := range byName {
+		out = append(out, item)
+	}
+	return out, seenByName
+}
+
+func (b *webuiBackend) Nodes() []webui.NodeItem {
+	return b.nodesAt(time.Now())
+}
+
+func (b *webuiBackend) nodesAt(now time.Time) []webui.NodeItem {
+	r := b.runtime
+	raw, seenByName := b.enumerateNodeItems(now)
+	out := make([]webui.NodeItem, 0, len(raw))
+	for _, item := range raw {
 		if item.Groups == nil {
 			item.Groups = []string{}
 		}
@@ -397,6 +495,10 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 			}
 		}
 		item.HasConfig = b.store.HasNodeConfig(item.PeerName)
+		directOnline := len(item.Conns) > 0
+		if since, ok := b.trackStatusSince(item.PeerName, item.Status, item.IsLocal, seenByName[item.PeerName], now, directOnline); ok {
+			item.StatusSince = &since
+		}
 		out = append(out, *item)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -407,6 +509,172 @@ func (b *webuiBackend) Nodes() []webui.NodeItem {
 		return out[i].PeerName < out[j].PeerName
 	})
 	return out
+}
+
+// registryRevocationOverridesLivePresence reports whether a live, unrevoked
+// connection should keep its online span despite a revoked cached announcement.
+func registryRevocationOverridesLivePresence(item *webui.NodeItem, revocations *pki.CRLSet) bool {
+	if item == nil || len(item.Conns) == 0 {
+		return false
+	}
+	if item.Serial == "" || revocations == nil {
+		return true
+	}
+	return !revocations.IsSerialRevoked(item.Serial)
+}
+
+// presenceDeadlineFromAnnouncement is the latest presence window end implied by
+// registry SeenAt and the signed announcement timestamp.
+func presenceDeadlineFromAnnouncement(sinceSeen, signedAt time.Time) time.Time {
+	deadline := signedAt.Add(presenceOnlineTTL)
+	if !sinceSeen.IsZero() {
+		if seenDeadline := sinceSeen.Add(presenceOnlineTTL); seenDeadline.After(deadline) {
+			deadline = seenDeadline
+		}
+	}
+	return deadline
+}
+
+// noteRegistryPresenceHeartbeat records a mesh heartbeat at ingestion time so
+// later UI samples do not treat an unseen intermediate heartbeat as a lapse.
+// sinceSeen matches registry SeenAt; signedAt is the raw announcement time and
+// drives freshness and deadline extension on existing spans.
+func (b *webuiBackend) noteRegistryPresenceHeartbeat(peerName string, sinceSeen, signedAt time.Time) {
+	if b == nil || peerName == "" || (sinceSeen.IsZero() && signedAt.IsZero()) {
+		return
+	}
+	if signedAt.IsZero() {
+		signedAt = sinceSeen
+	}
+	ingest := time.Now()
+	b.presenceMu.Lock()
+	defer b.presenceMu.Unlock()
+	if b.presence == nil {
+		b.presence = make(map[string]presenceSpan)
+	}
+	cur, ok := b.presence[peerName]
+	if !ok || cur.status != "online" {
+		if !presenceFresh(signedAt, ingest) {
+			return
+		}
+		since := sinceSeen
+		if since.IsZero() {
+			since = signedAt
+		}
+		b.presence[peerName] = presenceSpan{
+			status:           "online",
+			since:            since,
+			presenceDeadline: presenceDeadlineFromAnnouncement(sinceSeen, signedAt),
+		}
+		return
+	}
+	if signedAt.After(cur.presenceDeadline) {
+		return
+	}
+	deadline := presenceDeadlineFromAnnouncement(sinceSeen, signedAt)
+	if deadline.After(cur.presenceDeadline) {
+		cur.presenceDeadline = deadline
+		b.presence[peerName] = cur
+	}
+}
+
+func (b *webuiBackend) clearPresenceSpan(name string) {
+	if b == nil || name == "" {
+		return
+	}
+	b.presenceMu.Lock()
+	delete(b.presence, name)
+	b.presenceMu.Unlock()
+}
+
+func (b *webuiBackend) trackStatusSince(name, status string, isLocal bool, seen, now time.Time, directOnline bool) (time.Time, bool) {
+	if b == nil || name == "" || (status != "online" && status != "offline") {
+		return time.Time{}, false
+	}
+	b.presenceMu.Lock()
+	defer b.presenceMu.Unlock()
+	return b.trackStatusSinceLocked(name, status, isLocal, seen, now, directOnline)
+}
+
+// trackStatusSinceLocked records when a peer entered its current online or
+// offline status. directOnline keeps mesh peers with live connections online
+// even when their signed announcement is stale.
+func (b *webuiBackend) trackStatusSinceLocked(name, status string, isLocal bool, seen, now time.Time, directOnline bool) (time.Time, bool) {
+	if name == "" || (status != "online" && status != "offline") {
+		return time.Time{}, false
+	}
+	if b.presence == nil {
+		b.presence = make(map[string]presenceSpan)
+	}
+	cur, tracked := b.presence[name]
+	deadline := time.Time{}
+	if !seen.IsZero() {
+		deadline = seen.Add(presenceOnlineTTL)
+	}
+	if tracked && cur.status == "online" && status == "online" {
+		if !isLocal && !directOnline && !seen.IsZero() {
+			if now.After(deadline) {
+				since := deadline
+				if !cur.since.IsZero() && since.Before(cur.since) {
+					since = cur.since
+				}
+				b.presence[name] = presenceSpan{status: "offline", since: since, presenceDeadline: deadline}
+				return since, true
+			}
+			if !cur.presenceDeadline.IsZero() && now.After(cur.presenceDeadline) && presenceFresh(seen, now) && !seen.Before(cur.presenceDeadline) {
+				if !presenceFresh(cur.since, now) {
+					since := now
+					b.presence[name] = presenceSpan{status: "online", since: since, presenceDeadline: deadline}
+					return since, true
+				}
+				if !deadline.IsZero() && deadline.After(cur.presenceDeadline) {
+					cur.presenceDeadline = deadline
+					b.presence[name] = cur
+				}
+				return cur.since, true
+			}
+		}
+		if tracked && cur.status == status {
+			if !deadline.IsZero() && deadline.After(cur.presenceDeadline) {
+				cur.presenceDeadline = deadline
+				b.presence[name] = cur
+			}
+			return cur.since, true
+		}
+	}
+	if tracked && cur.status == status {
+		return cur.since, true
+	}
+	since := now
+	if !tracked {
+		switch {
+		case status == "online" && isLocal && !b.startedAt.IsZero() && !b.startedAt.After(now):
+			since = b.startedAt
+		case status == "offline":
+			hint := seen.Add(presenceOnlineTTL)
+			if seen.IsZero() || hint.After(now) {
+				return time.Time{}, false
+			}
+			since = hint
+		}
+	} else if cur.status == "online" && status == "offline" {
+		since = now
+		if !seen.IsZero() {
+			hint := seen.Add(presenceOnlineTTL)
+			if hint.Before(since) {
+				since = hint
+			}
+		}
+		if !cur.since.IsZero() && since.Before(cur.since) {
+			since = cur.since
+		}
+	}
+	span := presenceSpan{status: status, since: since}
+	if status == "online" && !deadline.IsZero() {
+		span.presenceDeadline = deadline
+	}
+	b.presence[name] = span
+	return since, true
 }
 
 func nodeSortRank(n webui.NodeItem) int {
