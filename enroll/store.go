@@ -34,8 +34,9 @@ type NodeRecord struct {
 	OS              string       `json:"os,omitempty"`
 	Status          NodeStatus   `json:"status"`
 	Certs           []IssuedCert `json:"certs,omitempty"`
-	SupersededCerts []IssuedCert `json:"superseded_certs,omitempty"`
-	CreatedAt       time.Time    `json:"created_at"`
+	SupersededCerts           []IssuedCert `json:"superseded_certs,omitempty"`
+	RenameSupersededSerials   []string     `json:"rename_superseded_serials,omitempty"`
+	CreatedAt                 time.Time    `json:"created_at"`
 	UpdatedAt       time.Time    `json:"updated_at"`
 	RevokedAt       *time.Time   `json:"revoked_at,omitempty"`
 }
@@ -92,6 +93,8 @@ type RevokedEntry struct {
 	NotAfter time.Time `json:"not_after"`
 	// Reason optionally distinguishes group-change revocations from full node revocation.
 	Reason string `json:"reason,omitempty"`
+	// Independent marks a serial revoked outside supersede audit (e.g. gossiped CRL).
+	Independent bool `json:"independent,omitempty"`
 }
 
 type State struct {
@@ -117,6 +120,7 @@ func cloneNodeRecord(n *NodeRecord) NodeRecord {
 	copyRec.Groups = append([]string(nil), n.Groups...)
 	copyRec.Certs = append([]IssuedCert(nil), n.Certs...)
 	copyRec.SupersededCerts = append([]IssuedCert(nil), n.SupersededCerts...)
+	copyRec.RenameSupersededSerials = append([]string(nil), n.RenameSupersededSerials...)
 	if n.RevokedAt != nil {
 		ts := *n.RevokedAt
 		copyRec.RevokedAt = &ts

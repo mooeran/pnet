@@ -60,7 +60,8 @@ func startEnrollServer(ctx context.Context, r *nodeRuntime) (*enroll.Server, err
 		Revocations:    r.revocations,
 		ClientConfig:   r.enrollClientConfig,
 		PeerNameInUse:  r.peerNameInUse,
-		OnApproved:     r.seedEnrolledNodeConfig,
+		OnApproved:        r.seedEnrolledNodeConfig,
+		NodeConfigRenamer: r.nodeConfigRenamer(),
 		OnCRL: func(der []byte, chain []*x509.Certificate) {
 			if _, err := r.applyCRL(ctx, der, chain, "enroll-server"); err != nil {
 				log.WithError(err).Warn("enroll: apply issued CRL failed")
@@ -70,8 +71,13 @@ func startEnrollServer(ctx context.Context, r *nodeRuntime) (*enroll.Server, err
 	if err != nil {
 		return nil, err
 	}
+	r.enrollServer.Store(srv)
 	if err := srv.Start(ctx); err != nil {
+		r.enrollServer.Store(nil)
 		return nil, err
+	}
+	if err := srv.ReconcileRevocationsFromHeldCRL(); err != nil {
+		log.WithError(err).Warn("enroll: reconcile state after server start failed")
 	}
 	return srv, nil
 }
@@ -177,7 +183,10 @@ func (r *nodeRuntime) seedEnrolledNodeConfig(rec enroll.NodeRecord) {
 		if err != nil {
 			continue
 		}
-		if err := enroll.WriteFileAtomic(dst, data, 0o600); err != nil {
+		err = r.withNodeYAMLLease(func() error {
+			return enroll.WriteFileAtomic(dst, data, 0o600)
+		})
+		if err != nil {
 			log.WithError(err).WithField("peername", rec.PeerName).Warn("enroll: seed node config failed")
 			return
 		}
@@ -461,16 +470,23 @@ func (r *nodeRuntime) doRenewCertificateWithStatus(ctx context.Context, checkOnl
 			return false, err
 		}
 	}
-	// Verify against our own trust anchors and CRLs, not the bundle's CA list.
-	result, err := pki.VerifyCertificatePEM([]byte(bundle.CertPEM), pki.VerifyOptions{
-		CAFiles:     r.caFiles,
-		Revocations: r.revocations,
-	})
+	verifyOpts := pki.VerifyOptions{CAFiles: r.caFiles, Revocations: r.revocations}
+	current := r.localCerts.Leaf()
+	localSerial := ""
+	if current != nil {
+		localSerial = current.SerialNumber.String()
+	}
+	newIdentity, leaf, err := enroll.CheckRenewLeafBeforeInstall(bundle, localID.PeerName, localSerial, peerID, verifyOpts)
+	if err != nil {
+		return false, err
+	}
+	result, err := pki.VerifyCertificatePEM([]byte(bundle.CertPEM), verifyOpts)
 	if err != nil {
 		return false, fmt.Errorf("renewed certificate: %w", err)
 	}
-	current := r.localCerts.Leaf()
+	_ = leaf
 	groupsChanged := !equalStringSlices(result.Identity.Groups, localID.Groups)
+	peerNameChanged := newIdentity.PeerName != localID.PeerName
 	wasRevoked := current != nil && r.revocations != nil && r.revocations.IsRevoked(current)
 	if !wasRevoked && current != nil && len(bundle.CRLs) > 0 {
 		wasRevoked = verifiedBundleCRLsRevokeCert(bundle.CRLs, r.caFiles, current)
@@ -485,8 +501,8 @@ func (r *nodeRuntime) doRenewCertificateWithStatus(ctx context.Context, checkOnl
 	if current != nil && result.Identity.NotAfter.Before(current.NotAfter) && !wasRevoked {
 		return false, fmt.Errorf("renewed certificate does not extend the current one")
 	}
-	if result.Identity.PeerName != localID.PeerName || result.Identity.PeerID != peerID {
-		return false, fmt.Errorf("renewed certificate identity %s/%s does not match %s/%s", result.Identity.PeerName, result.Identity.PeerID, localID.PeerName, peerID)
+	if result.Identity.PeerID != peerID {
+		return false, fmt.Errorf("renewed certificate identity peerid does not match %s", peerID)
 	}
 	certFile := r.localCerts.CertFile()
 	previous, err := os.ReadFile(certFile)
@@ -514,7 +530,7 @@ func (r *nodeRuntime) doRenewCertificateWithStatus(ctx context.Context, checkOnl
 		}
 	}
 	wasRevoked = wasRevoked || (current != nil && r.revocations != nil && r.revocations.IsRevoked(current))
-	if groupsChanged || wasRevoked {
+	if groupsChanged || wasRevoked || peerNameChanged {
 		log.WithFields(log.Fields{
 			"old_groups":  localID.Groups,
 			"new_groups":  result.Identity.Groups,

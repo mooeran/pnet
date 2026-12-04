@@ -20,7 +20,10 @@ coverage.txt
 .env.*
 !.env.example
 *.key
+!enroll/testdata/golden_ca/*.key
+!enroll/testdata/golden_node.key
 *.pem
+!enroll/testdata/golden_ca/*.pem
 *.p12
 *.pfx
 credentials*.json

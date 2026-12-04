@@ -90,6 +90,11 @@ func (r *nodeRuntime) applyCRL(ctx context.Context, crlDER []byte, chain []*x509
 	}
 	log.WithField("source", source).Info("crl: applied newer CRL")
 	r.persistCRL(crlDER, chain)
+	if srv := r.enrollServer.Load(); srv != nil {
+		if err := srv.ReconcileRevocationsFromHeldCRL(); err != nil {
+			log.WithError(err).Warn("crl: reconcile enroll state after CRL apply failed")
+		}
+	}
 	r.disconnectRevokedPeers()
 	if r.memberSyncMgr != nil {
 		r.memberSyncMgr.queueConnectedPeerSyncs(ctx)

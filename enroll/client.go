@@ -41,6 +41,18 @@ func NewJoinClient(tok Token) *Client {
 	return c
 }
 
+// SetEnrollNonce pins the enroll/poll nonce (for deterministic tests).
+func (c *Client) SetEnrollNonce(n int64) {
+	if n != 0 {
+		c.nonce = n
+	}
+}
+
+// EnrollNonce returns the client's enroll nonce.
+func (c *Client) EnrollNonce() int64 {
+	return c.nonce
+}
+
 // NewRenewClient trusts roots. The renewal request itself carries proof of
 // possession of the current private key.
 func NewRenewClient(server, serverPeerName string, roots []*x509.Certificate, useTLS bool) *Client {
@@ -167,17 +179,34 @@ func (e *HTTPError) Error() string {
 }
 
 func (c *Client) do(ctx context.Context, method, path, bearer string, body any, purpose string, nonce int64, out any) error {
+	data, env, err := c.doSignedResponse(ctx, method, path, bearer, body, purpose, nonce)
+	if err != nil {
+		return err
+	}
+	if out != nil {
+		if err := json.Unmarshal(env.Body, out); err != nil {
+			return fmt.Errorf("decode enroll response: %w", err)
+		}
+	}
+	_ = data
+	return nil
+}
+
+// doSignedResponse performs the HTTP exchange and returns the verbatim response
+// body bytes plus the verified signed envelope.
+func (c *Client) doSignedResponse(ctx context.Context, method, path, bearer string, body any, purpose string, nonce int64) ([]byte, signedResponse, error) {
+	var zero signedResponse
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, zero, err
 		}
 		reader = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
 	if err != nil {
-		return err
+		return nil, zero, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -187,34 +216,31 @@ func (c *Client) do(ctx context.Context, method, path, bearer string, body any, 
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, zero, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 	if err != nil {
-		return fmt.Errorf("read enroll response: %w", err)
+		return nil, zero, fmt.Errorf("read enroll response: %w", err)
 	}
 	if resp.StatusCode/100 != 2 {
 		var e errorResponse
 		if json.Unmarshal(data, &e) != nil || e.Error == "" {
 			e.Error = http.StatusText(resp.StatusCode)
 		}
-		return &HTTPError{Status: resp.StatusCode, Message: e.Error}
+		return nil, zero, &HTTPError{Status: resp.StatusCode, Message: e.Error}
 	}
 	var env signedResponse
 	if err := json.Unmarshal(data, &env); err != nil {
-		return fmt.Errorf("decode enroll response: %w", err)
+		return nil, zero, fmt.Errorf("decode enroll response: %w", err)
 	}
 	if err := verifyResponseSignature(env.SignerCertPEM, responsePayload(env.Purpose, env.Nonce, env.Body), env.Signature, c.pin, c.roots); err != nil {
-		return err
+		return nil, zero, err
 	}
 	if env.Purpose != purpose || env.Nonce != nonce {
-		return fmt.Errorf("enroll response purpose/nonce mismatch")
+		return nil, zero, fmt.Errorf("enroll response purpose/nonce mismatch")
 	}
-	if err := json.Unmarshal(env.Body, out); err != nil {
-		return fmt.Errorf("decode enroll response: %w", err)
-	}
-	return nil
+	return data, env, nil
 }
 
 // VerifyBundle checks that the bundle certificate is for publicKeyPeerID and

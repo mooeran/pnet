@@ -189,6 +189,32 @@ func EnrollCommand() *cli.Command {
 				},
 			},
 			{
+				Name:      "rename",
+				Usage:     "rename an active enrolled node's certificate peername",
+				ArgsUsage: "<old-peername>",
+				Flags: []cli.Flag{
+					configFlag,
+					&cli.StringFlag{Name: "name", Required: true, Usage: "new peername"},
+					jsonFlag,
+				},
+				Action: func(ctx *cli.Context) error {
+					old, err := oneArg(ctx)
+					if err != nil {
+						return err
+					}
+					var rec enroll.NodeRecord
+					req := enroll.AdminRenamePeerRequest{PeerName: old, NewPeerName: ctx.String("name")}
+					if err := adminCall(ctx, http.MethodPost, "rename-peer", req, &rec); err != nil {
+						return err
+					}
+					if ctx.Bool("json") {
+						return printJSON(ctx.App.Writer, rec)
+					}
+					_, err = fmt.Fprintf(ctx.App.Writer, "renamed %s -> %s\n", old, rec.PeerName)
+					return err
+				},
+			},
+			{
 				Name:      "set-groups",
 				Usage:     "update an active enrolled node's groups, revoking its current certificate(s)",
 				ArgsUsage: "<peername>",

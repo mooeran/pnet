@@ -32,8 +32,9 @@ type mockBackend struct {
 	crlNum        int64
 	pushedNodes   []string
 	aclChanged    int
-	pingRTT       time.Duration
-	pingErr       error
+	pingRTT         time.Duration
+	pingErr         error
+	updateGroupsErr error
 }
 
 func newMockBackend(t *testing.T) *mockBackend {
@@ -145,9 +146,50 @@ func (b *mockBackend) PingNode(_ context.Context, _ string) (time.Duration, erro
 	return b.pingRTT, b.pingErr
 }
 
+func (b *mockBackend) RenameNodePeer(old, new string) (*enroll.NodeRecord, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.enrollEnabled {
+		return nil, ErrDisabled
+	}
+	var rec *enroll.NodeRecord
+	for i := range b.nodes {
+		if b.nodes[i].PeerName == old {
+			if !b.nodes[i].Enrolled {
+				return nil, enroll.ErrNotFound
+			}
+			if b.nodes[i].Status == "revoked" {
+				return nil, enroll.ErrConflict
+			}
+			for _, other := range b.nodes {
+				if other.PeerName == new {
+					return nil, enroll.ErrConflict
+				}
+			}
+			b.nodes[i].PeerName = new
+			rec = &enroll.NodeRecord{PeerName: new, Groups: append([]string(nil), b.nodes[i].Groups...), Status: enroll.NodeActive}
+			if b.store != nil && strings.TrimSpace(b.store.ConfigDir) != "" {
+				oldPath := filepath.Join(b.store.ConfigDir, old+".yml")
+				newPath := filepath.Join(b.store.ConfigDir, new+".yml")
+				if _, err := os.Stat(oldPath); err == nil {
+					_ = os.Rename(oldPath, newPath)
+				}
+			}
+			break
+		}
+	}
+	if rec == nil {
+		return nil, enroll.ErrNotFound
+	}
+	return rec, nil
+}
+
 func (b *mockBackend) UpdateNodeGroups(peerName string, groups []string) (*enroll.NodeRecord, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.updateGroupsErr != nil {
+		return nil, b.updateGroupsErr
+	}
 	if !b.enrollEnabled {
 		return nil, ErrDisabled
 	}
@@ -1426,5 +1468,60 @@ func TestNodeMetaStorePersistenceAndSymlinkProtection(t *testing.T) {
 	msDirCheck := &NodeMetaStore{path: filepath.Join(symParent, "webui-meta.json"), displayNames: make(map[string]string)}
 	if _, err := msDirCheck.SetDisplayName("center", "alias"); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("expected ErrSymlink saving meta store inside symlinked dir, got %v", err)
+	}
+}
+
+func TestPUTNodePeernameRenamesEnrolledNode(t *testing.T) {
+	srv, backend, _, token := newTestServer(t)
+	backend.enrollEnabled = true
+	backend.nodes = []NodeItem{{PeerName: "leaf-a", Enrolled: true, Status: "active", Groups: []string{"ops"}}}
+	backend.store.ConfigDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(backend.store.ConfigDir, "leaf-a.yml"), []byte("x: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bearer := map[string]string{"Authorization": "Bearer " + token}
+	rr := doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/leaf-a/peername",
+		map[string]string{"peername": "leaf-b"}, bearer, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = doReq(t, srv.Handler(), http.MethodGet, "/api/v1/nodes", nil, bearer, nil)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"peername":"leaf-b"`) {
+		t.Fatalf("nodes list: %s", rr.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(backend.store.ConfigDir, "leaf-b.yml")); err != nil {
+		t.Fatalf("config file not renamed: %v", err)
+	}
+}
+
+func TestPartialSaveRenameSucceedsGroupsFail(t *testing.T) {
+	srv, backend, _, token := newTestServer(t)
+	backend.enrollEnabled = true
+	backend.updateGroupsErr = errors.New("groups backend down")
+	backend.nodes = []NodeItem{{PeerName: "leaf-a", Enrolled: true, Status: "active", Groups: []string{"ops"}}}
+	backend.store.ConfigDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(backend.store.ConfigDir, "leaf-a.yml"), []byte("x: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bearer := map[string]string{"Authorization": "Bearer " + token}
+	rr := doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/leaf-a/peername",
+		map[string]string{"peername": "leaf-b"}, bearer, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("rename status=%d", rr.Code)
+	}
+	rr = doReq(t, srv.Handler(), http.MethodPut, "/api/v1/nodes/leaf-b/groups",
+		map[string]any{"groups": []string{"db"}}, bearer, nil)
+	if rr.Code != http.StatusBadRequest && rr.Code != http.StatusInternalServerError {
+		t.Fatalf("groups status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = doReq(t, srv.Handler(), http.MethodGet, "/api/v1/nodes", nil, bearer, nil)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"peername":"leaf-b"`) {
+		t.Fatalf("list should show renamed peer: %s", rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), `"groups":["ops"]`) {
+		t.Fatalf("groups should remain pre-edit value: %s", rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), `"peername":"leaf-b"`) {
+		t.Fatalf("list should show server-confirmed peername: %s", rr.Body.String())
 	}
 }

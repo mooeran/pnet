@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"pnet/config"
+	"pnet/enroll"
 	"pnet/pki"
 	"pnet/security/certholder"
 	"pnet/tunnel"
@@ -246,6 +247,8 @@ type nodeRuntime struct {
 	certRenewWakeCh chan struct{}
 	// renewMu serializes certificate renewal attempts.
 	renewMu sync.Mutex
+	// configNodeYAMLMu serializes config_dir/<peer>.yml writes and admin renames.
+	configNodeYAMLMu sync.Mutex
 	// tunnelSvc is the local tunnel resource service. Set from run.go after
 	// construction, before start() is called. UpdateResources is called after
 	// each successful remote config merge.
@@ -268,6 +271,8 @@ type nodeRuntime struct {
 	localCerts *certholder.Holder
 	// revocations holds CRLs learned from member-sync / the enroll server.
 	revocations *pki.CRLSet
+	// enrollServer is the in-process enroll server when enroll_server is enabled.
+	enrollServer atomic.Pointer[enroll.Server]
 	// registryPresenceHook is invoked when an accepted signed registry
 	// announcement contributes mesh presence (Web UI online window).
 	registryPresenceHook atomic.Pointer[func(peerName string, sinceSeen, signedAt time.Time)]

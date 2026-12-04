@@ -23,6 +23,7 @@ type Backend interface {
 	Nodes() []NodeItem
 	PingNode(ctx context.Context, peerName string) (time.Duration, error)
 	UpdateNodeGroups(peerName string, groups []string) (*enroll.NodeRecord, error)
+	RenameNodePeer(old, new string) (*enroll.NodeRecord, error)
 	SetNodeDisplayName(peerName, displayName string) (string, error)
 
 	EnrollState() EnrollStateResponse

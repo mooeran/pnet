@@ -151,6 +151,15 @@ func Run(ctx *cli.Context) error {
 		runtime.setRegistryPresenceHook(webUIBackend.noteRegistryPresenceHeartbeat)
 	}
 
+	var enrollSrv *enroll.Server
+	if cfg.EnrollServer.Enabled {
+		var err error
+		enrollSrv, err = startEnrollServer(ctx.Context, runtime)
+		if err != nil {
+			return err
+		}
+	}
+
 	if err := runtime.start(ctx.Context); err != nil {
 		return err
 	}
@@ -169,13 +178,7 @@ func Run(ctx *cli.Context) error {
 		}()
 	}
 
-	var enrollSrv *enroll.Server
-	if cfg.EnrollServer.Enabled {
-		var err error
-		enrollSrv, err = startEnrollServer(ctx.Context, runtime)
-		if err != nil {
-			return err
-		}
+	if enrollSrv != nil {
 		if statusServer != nil {
 			statusServer.Handle(enroll.AdminPathPrefix, enrollSrv.AdminHandler())
 		} else {

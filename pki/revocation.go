@@ -279,6 +279,10 @@ type LeafRequest struct {
 	PeerID   string
 	Groups   []string
 	Validity time.Duration
+	// Serial, when set, fixes the leaf serial (tests only).
+	Serial *big.Int
+	// NotBefore, when set, fixes leaf validity start (tests only).
+	NotBefore time.Time
 }
 
 // IssueLeafFromCSR verifies the CSR self-signature (proof of key possession)
@@ -295,11 +299,20 @@ func IssueLeafFromCSR(issuer *x509.Certificate, issuerKey crypto.PrivateKey, csr
 	if req.PeerID != "" && req.PeerID != peerID {
 		return nil, fmt.Errorf("csr public key peerid %s != expected %s", peerID, req.PeerID)
 	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return nil, fmt.Errorf("generate serial: %w", err)
+	var serial *big.Int
+	if req.Serial != nil {
+		serial = new(big.Int).Set(req.Serial)
+	} else {
+		var err error
+		serial, err = rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+		if err != nil {
+			return nil, fmt.Errorf("generate serial: %w", err)
+		}
 	}
 	now := time.Now().UTC()
+	if !req.NotBefore.IsZero() {
+		now = req.NotBefore.UTC()
+	}
 	notAfter := now.Add(req.Validity)
 	if notAfter.After(issuer.NotAfter) {
 		notAfter = issuer.NotAfter
