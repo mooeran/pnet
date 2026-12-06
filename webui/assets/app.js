@@ -141,6 +141,27 @@ acls: []
       .replace(/'/g, "&#39;");
   }
 
+  const YAML_TAB_TO_SPACES = "  ";
+
+  function yamlTabsToSpaces(text) {
+    return String(text == null ? "" : text).replace(/\t/g, YAML_TAB_TO_SPACES);
+  }
+
+  /** Match textarea line endings before tab expansion (paste / incoming edits). */
+  function normalizeYamlEditorIncomingText(text) {
+    return yamlTabsToSpaces(String(text == null ? "" : text).replace(/\r\n/g, "\n").replace(/\r/g, "\n"));
+  }
+
+  /** Map byte offset after expanding each U+0009 to two spaces (prefix only). */
+  function yamlOffsetAfterTabExpansion(text, offset) {
+    let extra = 0;
+    const end = Math.min(offset, text.length);
+    for (let i = 0; i < end; i++) {
+      if (text.charCodeAt(i) === 9) extra++;
+    }
+    return offset + extra;
+  }
+
   function shortPeerId(id) {
     if (!id) return "-";
     if (id.length <= 20) return id;
@@ -1389,7 +1410,13 @@ acls: []
 
     const k = state.activeFileKey;
     const switchedFile = state.lastRenderedFileKey !== k;
-    const text = state.drafts[k] !== undefined ? state.drafts[k] : file.content;
+    let text = state.drafts[k] !== undefined ? state.drafts[k] : file.content;
+    let tabConvertedOnOpen = false;
+    if (!file.readonly && text.includes("\t")) {
+      text = yamlTabsToSpaces(text);
+      state.drafts[k] = text;
+      tabConvertedOnOpen = true;
+    }
     $("editor-filename").textContent = file.path_label;
     if (switchedFile || ta.value !== text) {
       ta.value = text;
@@ -1407,7 +1434,10 @@ acls: []
 
     renderEditorChrome();
     updateGutterAndMetrics();
-    if (switchedFile || resetStatus) {
+    if (tabConvertedOnOpen) {
+      showToast("已将制表符替换为两个空格");
+      setValidateStatus("idle", "已将制表符替换为两个空格");
+    } else if (switchedFile || resetStatus) {
       setValidateStatus("idle", file.readonly ? "控制节点主配置只读查看（敏感凭据已脱敏）" : "就绪 · Ctrl/Cmd+S 保存 · Ctrl/Cmd+/ 注释");
     }
     state.lastRenderedFileKey = k;
@@ -1619,6 +1649,19 @@ acls: []
     ta.scrollTop = prevTop;
     ta.scrollLeft = prevLeft;
     syncEditorHighlight();
+  }
+
+  function ensureYamlEditorNoTabs(ta) {
+    if (!ta || ta.readOnly) return false;
+    const val = ta.value;
+    if (!val.includes("\t")) return false;
+    const selStart = ta.selectionStart;
+    const selEnd = ta.selectionEnd;
+    const converted = yamlTabsToSpaces(val);
+    const nextStart = yamlOffsetAfterTabExpansion(val, selStart);
+    const nextEnd = selStart === selEnd ? nextStart : yamlOffsetAfterTabExpansion(val, selEnd);
+    replaceTextareaRange(ta, 0, val.length, converted, nextStart, nextEnd);
+    return true;
   }
 
   function getSelectedLineBlock(val, selStart, selEnd) {
@@ -2170,8 +2213,24 @@ acls: []
     });
 
     const yamlTA = $("yaml-textarea");
+    yamlTA.addEventListener("paste", (e) => {
+      if (!state.activeFileKey || yamlTA.readOnly) return;
+      const clip = e.clipboardData && e.clipboardData.getData("text");
+      if (!clip || !clip.includes("\t")) return;
+      e.preventDefault();
+      const start = yamlTA.selectionStart;
+      const end = yamlTA.selectionEnd;
+      const insert = normalizeYamlEditorIncomingText(clip);
+      replaceTextareaRange(yamlTA, start, end, insert, start + insert.length, start + insert.length);
+    });
     yamlTA.addEventListener("input", () => {
       if (!state.activeFileKey) return;
+      if (ensureYamlEditorNoTabs(yamlTA)) {
+        state.drafts[state.activeFileKey] = yamlTA.value;
+        updateGutterAndMetrics();
+        renderEditorChrome();
+        return;
+      }
       state.drafts[state.activeFileKey] = yamlTA.value;
       updateGutterAndMetrics();
       renderEditorChrome();
