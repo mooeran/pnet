@@ -1,0 +1,2262 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>pnet Control — Headplane 风格交互线框图</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --surface-2: #f1f3f6;
+    --border: #e2e5ec;
+    --border-strong: #cdd3df;
+    --ink: #111827;
+    --ink-2: #4b5563;
+    --ink-3: #838d9e;
+    --accent: #2563eb;
+    --accent-soft: #eff4ff;
+    --accent-hover: #1d4ed8;
+    --green: #16a34a;
+    --green-soft: #ecfdf3;
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --code-bg: #fafbfc;
+    --gutter-bg: #f3f5f8;
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-lg: 0 14px 36px rgba(15, 23, 42, 0.14);
+    --radius: 8px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0c0f15;
+    --surface: #131720;
+    --surface-2: #1a202c;
+    --border: #242c3b;
+    --border-strong: #343f54;
+    --ink: #eceff5;
+    --ink-2: #9ba5b8;
+    --ink-3: #687387;
+    --accent: #3b82f6;
+    --accent-soft: rgba(59, 130, 246, 0.14);
+    --accent-hover: #60a5fa;
+    --green: #22c55e;
+    --green-soft: rgba(34, 197, 94, 0.14);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --red: #ef4444;
+    --red-soft: rgba(239, 68, 68, 0.14);
+    --code-bg: #0f131b;
+    --gutter-bg: #151a24;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.55);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button, input, select, textarea {
+    font-family: inherit;
+    font-size: inherit;
+    color: inherit;
+  }
+
+  .mono { font-family: var(--font-mono); }
+
+  /* ── Topbar (Headplane style: brand + tabs, no heavy sidebar) ── */
+  header.topbar {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 30;
+  }
+  .topbar-inner {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+  .topbar-row {
+    height: 54px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+  }
+  .brand-mark {
+    width: 24px; height: 24px;
+    border-radius: 6px;
+    background: var(--ink);
+    color: var(--surface);
+    display: grid;
+    place-items: center;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .brand-sep { color: var(--border-strong); font-weight: 400; }
+  .brand-node {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-2);
+    background: var(--surface-2);
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+  }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .cap-pill {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--ink-2);
+    background: var(--surface-2);
+  }
+  .cap-pill.ok {
+    color: var(--green);
+    background: var(--green-soft);
+    border-color: transparent;
+  }
+  .icon-btn {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-2);
+    cursor: pointer;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: border-color .15s, background .15s, color .15s;
+  }
+  .icon-btn:hover {
+    border-color: var(--border-strong);
+    color: var(--ink);
+    background: var(--surface-2);
+  }
+
+  nav.tabs {
+    display: flex;
+    gap: 4px;
+    margin-bottom: -1px;
+    overflow-x: auto;
+  }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    padding: 10px 14px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--ink-2);
+    border-bottom: 2px solid transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    white-space: nowrap;
+    transition: color .15s, border-color .15s;
+  }
+  .tab-btn:hover { color: var(--ink); }
+  .tab-btn.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+  .tab-badge {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 0 6px;
+    line-height: 18px;
+    border-radius: 999px;
+    background: var(--amber-soft);
+    color: var(--amber);
+  }
+  .tab-badge.zero {
+    background: var(--surface-2);
+    color: var(--ink-3);
+  }
+
+  /* ── Main layout ── */
+  main.container {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 24px 24px 56px;
+  }
+  .view { display: none; }
+  .view.active { display: block; }
+
+  .page-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  .page-title {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .page-sub {
+    margin: 2px 0 0;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+
+  /* ── Buttons ── */
+  .btn {
+    height: 34px;
+    padding: 0 13px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background .12s, border-color .12s, opacity .12s;
+  }
+  .btn:hover { background: var(--surface-2); border-color: var(--border-strong); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn-danger {
+    color: var(--red);
+    border-color: transparent;
+    background: var(--red-soft);
+  }
+  .btn-danger:hover { border-color: var(--red); }
+  .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
+  .btn-ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--ink-2);
+  }
+  .btn-ghost:hover { background: var(--surface-2); color: var(--ink); border-color: transparent; }
+
+  /* ── Stats strip ── */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .stat-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 13px 16px;
+    box-shadow: var(--shadow);
+  }
+  .stat-label {
+    font-size: 12px;
+    color: var(--ink-3);
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .stat-value {
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .stat-meta {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--ink-2);
+  }
+
+  /* ── Cards & Tables ── */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+    margin-bottom: 18px;
+  }
+  .card-head {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .card-title {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .input, .select {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 13px;
+    outline: none;
+    transition: border-color .15s;
+  }
+  .input:focus, .select:focus { border-color: var(--accent); }
+  .input-search { width: 240px; }
+
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    text-align: left;
+  }
+  th {
+    font-size: 11.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--ink-3);
+    background: var(--surface-2);
+    padding: 9px 16px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  td {
+    padding: 11px 16px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: var(--surface-2); }
+
+  .node-link {
+    font-weight: 600;
+    color: var(--ink);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    text-decoration: none;
+  }
+  .node-link:hover { color: var(--accent); }
+  .node-sub {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-3);
+    margin-top: 2px;
+  }
+
+  .dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .dot.online { background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
+  .dot.offline { background: var(--ink-3); }
+  .dot.revoked { background: var(--red); }
+
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    font-family: var(--font-mono);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--ink-2);
+    margin-right: 4px;
+  }
+  .tag.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .tag.green { background: var(--green-soft); color: var(--green); border-color: transparent; }
+  .tag.amber { background: var(--amber-soft); color: var(--amber); border-color: transparent; }
+  .tag.red { background: var(--red-soft); color: var(--red); border-color: transparent; }
+
+  .code-pill {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid transparent;
+    display: inline-block;
+  }
+
+  .row-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  .conflict-note {
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--amber);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  /* ── Config YAML Workspace (The Signature Screen) ── */
+  .yaml-workspace {
+    display: grid;
+    grid-template-columns: 248px minmax(0, 1fr);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    min-height: 580px;
+    overflow: hidden;
+  }
+  .file-tree {
+    border-right: 1px solid var(--border);
+    background: var(--surface-2);
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+  }
+  .tree-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 8px 5px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-3);
+  }
+  .tree-add {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    cursor: pointer;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 0 4px;
+    border-radius: 4px;
+  }
+  .tree-add:hover { background: var(--accent-soft); }
+  .tree-item {
+    width: 100%;
+    border: none;
+    background: transparent;
+    padding: 7px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--ink-2);
+    text-align: left;
+    transition: background .1s, color .1s;
+  }
+  .tree-item:hover { background: var(--surface); color: var(--ink); }
+  .tree-item.active {
+    background: var(--surface);
+    color: var(--accent);
+    font-weight: 600;
+    box-shadow: var(--shadow);
+  }
+  .tree-meta {
+    font-size: 10.5px;
+    color: var(--ink-3);
+    font-weight: 400;
+  }
+  .dirty-dot {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--amber);
+    display: inline-block;
+  }
+
+  .editor-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .editor-header {
+    padding: 11px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .editor-path {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .snippet-bar {
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .snippet-list {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .snippet-label {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    margin-right: 2px;
+  }
+  .snippet-pill {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-2);
+    cursor: pointer;
+    transition: border-color .12s, color .12s;
+  }
+  .snippet-pill:hover { border-color: var(--accent); color: var(--accent); }
+  .local-wins-hint {
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+
+  .editor-body {
+    flex: 1;
+    display: flex;
+    background: var(--code-bg);
+    position: relative;
+    min-height: 410px;
+  }
+  .editor-gutter {
+    width: 46px;
+    padding: 14px 8px 14px 0;
+    background: var(--gutter-bg);
+    border-right: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink-3);
+    text-align: right;
+    user-select: none;
+    overflow: hidden;
+    white-space: pre;
+    flex-shrink: 0;
+  }
+  textarea.yaml-textarea {
+    flex: 1;
+    border: none;
+    outline: none;
+    resize: none;
+    padding: 14px 16px;
+    background: transparent;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink);
+    tab-size: 2;
+    white-space: pre;
+    overflow: auto;
+  }
+
+  .editor-footer {
+    padding: 9px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    flex-wrap: wrap;
+  }
+  .validate-status {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  .validate-status.ok { color: var(--green); }
+  .validate-status.err { color: var(--red); }
+  .validate-status.idle { color: var(--ink-3); }
+
+  /* ── Settings Grid ── */
+  .settings-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .kv-list { padding: 14px 16px; }
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    padding: 7px 0;
+    border-bottom: 1px dashed var(--border);
+    font-size: 13px;
+  }
+  .kv-row:last-child { border-bottom: none; }
+  .kv-key { color: var(--ink-2); flex-shrink: 0; }
+  .kv-val {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    text-align: right;
+    word-break: break-all;
+  }
+
+  /* ── Drawer & Modal ── */
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.42);
+    z-index: 60;
+    display: none;
+    align-items: center;
+    justify-content: center;
+  }
+  .backdrop.open { display: flex; }
+  .backdrop.drawer-mode { justify-content: flex-end; align-items: stretch; }
+
+  .drawer {
+    width: 460px;
+    max-width: 100vw;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal {
+    width: 520px;
+    max-width: calc(100vw - 32px);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow-lg);
+    overflow: hidden;
+  }
+  .dialog-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .dialog-title { margin: 0; font-size: 15px; font-weight: 600; }
+  .dialog-body {
+    padding: 16px 18px;
+    overflow-y: auto;
+    flex: 1;
+  }
+  .dialog-foot {
+    padding: 12px 18px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .field { margin-bottom: 14px; }
+  .field label {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink-2);
+    margin-bottom: 5px;
+  }
+  .field .input, .field .select { width: 100%; }
+  .code-box {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 11px 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.6;
+    word-break: break-all;
+    white-space: pre-wrap;
+    color: var(--ink);
+  }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    cursor: pointer;
+    margin: 6px 0;
+  }
+  .group-chips {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .group-chip {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    cursor: pointer;
+    color: var(--ink-2);
+  }
+  .group-chip.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* ── Toast ── */
+  .toast {
+    position: fixed;
+    right: 22px;
+    bottom: 22px;
+    z-index: 90;
+    background: var(--ink);
+    color: var(--surface);
+    padding: 10px 15px;
+    border-radius: 8px;
+    font-size: 13px;
+    box-shadow: var(--shadow-lg);
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: opacity .18s, transform .18s;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  .empty-row {
+    text-align: center;
+    color: var(--ink-3);
+    padding: 28px 16px !important;
+  }
+
+  @media (max-width: 860px) {
+    .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .yaml-workspace { grid-template-columns: 1fr; }
+    .file-tree { border-right: none; border-bottom: 1px solid var(--border); max-height: 200px; }
+    .settings-grid { grid-template-columns: 1fr; }
+    .input-search { width: 100%; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="topbar-row">
+      <div class="brand">
+        <span class="brand-mark">p</span>
+        <span>pnet</span>
+        <span class="brand-sep">/</span>
+        <span class="brand-node">center</span>
+      </div>
+      <div class="topbar-right">
+        <span class="cap-pill ok">config-admin</span>
+        <span class="cap-pill ok">enroll_server</span>
+        <span class="cap-pill" id="crl-pill">CRL #4</span>
+        <button class="icon-btn" id="theme-toggle" title="切换浅色/深色">◐ 主题</button>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="nodes">节点 Nodes</button>
+      <button class="tab-btn" data-tab="enroll">
+        入网与密钥 Enroll
+        <span class="tab-badge" id="pending-badge">2</span>
+      </button>
+      <button class="tab-btn" data-tab="configs">配置编辑 Configs</button>
+      <button class="tab-btn" data-tab="settings">设置 Settings</button>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- ======================== VIEW 1: NODES ======================== -->
+  <section id="view-nodes" class="view active">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">节点</h1>
+        <p class="page-sub">查看在线状态、证书有效期与配置同步；点击节点名看连接详情，或直接进入 YAML 编辑。</p>
+      </div>
+      <button class="btn btn-primary" id="btn-open-join">+ 接入新节点</button>
+    </div>
+
+    <div class="stats-grid" id="stats-grid"></div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="toolbar">
+          <input class="input input-search" id="node-search" placeholder="搜索节点名、PeerID、IP..." />
+          <select class="select" id="node-group-filter">
+            <option value="">全部分组</option>
+            <option value="ops">ops</option>
+            <option value="db">db</option>
+            <option value="ci">ci</option>
+          </select>
+          <select class="select" id="node-status-filter">
+            <option value="">全部状态</option>
+            <option value="online">在线</option>
+            <option value="offline">离线</option>
+            <option value="revoked">已吊销</option>
+          </select>
+        </div>
+        <span class="mono" style="font-size:12px;color:var(--ink-3)" id="node-count-label"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>节点名</th>
+              <th>状态</th>
+              <th>分组</th>
+              <th>连接路径</th>
+              <th>证书到期</th>
+              <th>远端配置</th>
+              <th style="text-align:right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="nodes-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================== VIEW 2: ENROLL ======================== -->
+  <section id="view-enroll" class="view">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">入网与密钥</h1>
+        <p class="page-sub">核对终端校验码批准入网、签发预授权密钥，或管理已吊销证书（CRL Gossip）。</p>
+      </div>
+      <div class="toolbar">
+        <button class="btn" id="btn-open-join-2">获取 join 命令</button>
+        <button class="btn btn-primary" id="btn-open-authkey">+ 生成预授权密钥</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">待审批队列 <span class="tab-badge" id="pending-count-inline">2</span></h2>
+        <span style="font-size:12px;color:var(--ink-3)">批准后自动签发证书并从 _groups/&lt;group&gt;.yml 初始化配置</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>校验码</th>
+              <th>申请节点名</th>
+              <th>主机 / 系统</th>
+              <th>来源地址</th>
+              <th>等待</th>
+              <th style="text-align:right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="pending-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">预授权密钥 (Pre-Auth Keys)</h2>
+        <span style="font-size:12px;color:var(--ink-3)">服务端仅存哈希，明文只在创建时展示一次</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>分组</th>
+              <th>类型</th>
+              <th>使用次数</th>
+              <th>过期时间</th>
+              <th>备注</th>
+              <th style="text-align:right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="authkeys-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">已吊销证书 &amp; CRL <span class="tag" id="crl-num-tag">CRL #4</span></h2>
+        <span style="font-size:12px;color:var(--ink-3)">吊销后立即断开活跃连接，并经 member-sync 全网广播</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>节点名</th>
+              <th>证书序列号</th>
+              <th>吊销时间</th>
+              <th>原有效期至</th>
+              <th>来源</th>
+            </tr>
+          </thead>
+          <tbody id="revoked-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================== VIEW 3: CONFIGS (YAML ONLY) ======================== -->
+  <section id="view-configs" class="view">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">配置编辑 (YAML)</h1>
+        <p class="page-sub">直接编辑 <span class="mono">config_dir</span> 下的节点配置与分组模板；保存前自动校验并推送给目标节点。</p>
+      </div>
+      <div class="toolbar">
+        <button class="btn" id="btn-apply-template" style="display:none">同步到组内节点</button>
+        <button class="btn" id="btn-validate-yaml">校验 YAML</button>
+        <button class="btn btn-primary" id="btn-save-yaml">保存并推送</button>
+      </div>
+    </div>
+
+    <div class="yaml-workspace">
+      <aside class="file-tree" id="file-tree"></aside>
+      <div class="editor-pane">
+        <div class="editor-header">
+          <div class="editor-path">
+            <span id="editor-filename">web-01.yml</span>
+            <span class="tag green" id="editor-state-tag">已同步</span>
+          </div>
+          <div class="toolbar">
+            <button class="btn btn-sm btn-ghost" id="btn-reset-yaml">放弃修改</button>
+            <button class="btn btn-sm btn-ghost" id="btn-copy-yaml">复制</button>
+          </div>
+        </div>
+        <div class="snippet-bar" id="snippet-bar">
+          <div class="snippet-list">
+            <span class="snippet-label">插入片段:</span>
+            <button class="snippet-pill" data-snippet="resource">+ resource</button>
+            <button class="snippet-pill" data-snippet="ftun">+ ftun</button>
+            <button class="snippet-pill" data-snippet="socks5">+ socks5</button>
+            <button class="snippet-pill" data-snippet="vpn-client">+ vpn client</button>
+            <button class="snippet-pill" data-snippet="sni">+ sni_proxy</button>
+          </div>
+          <span class="local-wins-hint">合并语义: local-wins（节点本地已启用项优先）</span>
+        </div>
+        <div class="editor-body">
+          <div class="editor-gutter" id="editor-gutter">1</div>
+          <textarea class="yaml-textarea" id="yaml-textarea" spellcheck="false"></textarea>
+        </div>
+        <div class="editor-footer">
+          <div class="validate-status idle" id="validate-status">就绪 · Ctrl/Cmd+S 保存并推送</div>
+          <span class="mono" style="color:var(--ink-3)" id="editor-metrics">0 行 · 0 B</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================== VIEW 4: SETTINGS ======================== -->
+  <section id="view-settings" class="view">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">控制节点设置</h1>
+        <p class="page-sub">当前运行态参数只读展示；修改 <span class="mono">center.yml</span> 中的监听地址或入网参数需重启 daemon。</p>
+      </div>
+      <button class="btn" id="btn-view-center-yaml">在编辑器查看 center.yml →</button>
+    </div>
+
+    <div class="settings-grid">
+      <div class="card">
+        <div class="card-head"><h2 class="card-title">本机身份与角色</h2></div>
+        <div class="kv-list">
+          <div class="kv-row"><span class="kv-key">PeerName</span><span class="kv-val">center</span></div>
+          <div class="kv-row"><span class="kv-key">PeerID</span><span class="kv-val">12D3KooWCenter9fA8k2LmN4pQ7rS1tU6vW3xY5z</span></div>
+          <div class="kv-row"><span class="kv-key">Groups</span><span class="kv-val">ops</span></div>
+          <div class="kv-row"><span class="kv-key">Roles (离线证书)</span><span class="kv-val">config-admin</span></div>
+          <div class="kv-row"><span class="kv-key">ConfigDir</span><span class="kv-val">/etc/pnet/node-configs</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2 class="card-title">入网服务 (enroll_server)</h2><span class="tag green">运行中</span></div>
+        <div class="kv-list">
+          <div class="kv-row"><span class="kv-key">Listen (纯 HTTP)</span><span class="kv-val">127.0.0.1:8443</span></div>
+          <div class="kv-row"><span class="kv-key">PublicAddr</span><span class="kv-val">ctl.example.com:443 (tls=1)</span></div>
+          <div class="kv-row"><span class="kv-key">在线签发 CA</span><span class="kv-val">/etc/pnet/issuer.crt (pathlen=0)</span></div>
+          <div class="kv-row"><span class="kv-key">证书周期 / 待审超时</span><span class="kv-val">30d / 1h</span></div>
+          <div class="kv-row"><span class="kv-key">默认分组</span><span class="kv-val">ops</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2 class="card-title">P2P 与中继</h2></div>
+        <div class="kv-list">
+          <div class="kv-row"><span class="kv-key">ListenAddrs</span><span class="kv-val">TCP 4101 · QUIC 4101</span></div>
+          <div class="kv-row"><span class="kv-key">ExternalAddrs</span><span class="kv-val">/dns4/ctl.example.com/tcp/4101</span></div>
+          <div class="kv-row"><span class="kv-key">Obfs (TCP/WS 混淆)</span><span class="kv-val">开启 (obfs_key 已设置)</span></div>
+          <div class="kv-row"><span class="kv-key">StreamsPerPeer</span><span class="kv-val">1024</span></div>
+          <div class="kv-row"><span class="kv-key">RelayService</span><span class="kv-val">开启 (max_circuits=512)</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2 class="card-title">Web UI 访问安全</h2></div>
+        <div class="kv-list">
+          <div class="kv-row"><span class="kv-key">建议监听方式</span><span class="kv-val">127.0.0.1:8090 或 @webui</span></div>
+          <div class="kv-row"><span class="kv-key">认证方式</span><span class="kv-val">管理员密码 / Bearer Token</span></div>
+          <div class="kv-row"><span class="kv-key">公网暴露建议</span><span class="kv-val">Cloudflare Access 或 pnet resource</span></div>
+          <div class="kv-row"><span class="kv-key">交付形态</span><span class="kv-val">go:embed 单二进制内置</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<!-- ======================== SLIDE-OVER: NODE DETAIL ======================== -->
+<div class="backdrop drawer-mode" id="node-drawer-backdrop">
+  <div class="drawer">
+    <div class="dialog-head">
+      <h3 class="dialog-title" id="drawer-node-title">web-01</h3>
+      <button class="btn btn-sm btn-ghost" onclick="closeBackdrop('node-drawer-backdrop')">✕</button>
+    </div>
+    <div class="dialog-body" id="drawer-node-body"></div>
+    <div class="dialog-foot" id="drawer-node-foot"></div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: JOIN COMMAND ======================== -->
+<div class="backdrop" id="join-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title">接入新节点</h3>
+      <button class="btn btn-sm btn-ghost" onclick="closeBackdrop('join-modal-backdrop')">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label>指定节点名（留空默认取目标主机名）</label>
+        <input class="input mono" id="join-name-input" placeholder="例如 web-04" />
+      </div>
+      <div class="field">
+        <label>入网授权方式</label>
+        <select class="select" id="join-key-select"></select>
+      </div>
+      <label class="check-row">
+        <input type="checkbox" id="join-tls-check" checked />
+        <span>经由 Cloudflare / TLS 代理接入（token 附带 <span class="mono">tls=1</span>）</span>
+      </label>
+      <div class="field" style="margin-top:14px">
+        <label>在目标机器上执行</label>
+        <div class="code-box" id="join-cmd-preview"></div>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" onclick="closeBackdrop('join-modal-backdrop')">关闭</button>
+      <button class="btn btn-primary" id="btn-copy-join-cmd">复制命令</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: APPROVE PENDING ======================== -->
+<div class="backdrop" id="approve-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title" id="approve-modal-title">批准入网</h3>
+      <button class="btn btn-sm btn-ghost" onclick="closeBackdrop('approve-modal-backdrop')">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div id="approve-conflict-box" style="display:none;padding:10px 12px;border-radius:6px;background:var(--amber-soft);color:var(--amber);font-size:12.5px;margin-bottom:14px"></div>
+      <div class="field">
+        <label>分配分组 (groups)</label>
+        <div class="group-chips" id="approve-group-chips"></div>
+      </div>
+      <div id="approve-template-hint" style="font-size:12.5px;color:var(--ink-2);margin-bottom:10px"></div>
+      <label class="check-row" id="approve-force-wrap" style="display:none">
+        <input type="checkbox" id="approve-force-check" />
+        <span>强制覆盖同名节点（<span class="mono">--force</span>，并吊销旧证书）</span>
+      </label>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" onclick="closeBackdrop('approve-modal-backdrop')">取消</button>
+      <button class="btn btn-primary" id="btn-confirm-approve">确认批准并签发</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: CREATE AUTHKEY ======================== -->
+<div class="backdrop" id="authkey-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title">生成预授权密钥</h3>
+      <button class="btn btn-sm btn-ghost" onclick="closeBackdrop('authkey-modal-backdrop')">✕</button>
+    </div>
+    <div class="dialog-body" id="authkey-form-body">
+      <div class="field">
+        <label>授予分组</label>
+        <div class="group-chips" id="authkey-group-chips"></div>
+      </div>
+      <div class="field">
+        <label>有效期 (TTL)</label>
+        <select class="select" id="authkey-ttl">
+          <option value="1h">1 小时 (1h)</option>
+          <option value="24h" selected>24 小时 (24h)</option>
+          <option value="168h">7 天 (168h)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>备注 (description)</label>
+        <input class="input" id="authkey-desc" placeholder="例如 ci-runner 扩容" />
+      </div>
+      <label class="check-row">
+        <input type="checkbox" id="authkey-reusable" checked />
+        <span>允许多个节点复用 (reusable)</span>
+      </label>
+    </div>
+    <div class="dialog-body" id="authkey-result-body" style="display:none">
+      <p style="margin:0 0 10px;font-size:13px;color:var(--amber)">明文密钥仅显示这一次，请立即复制保存。</p>
+      <div class="field">
+        <label>带密钥的 Join 命令</label>
+        <div class="code-box" id="authkey-result-cmd"></div>
+      </div>
+    </div>
+    <div class="dialog-foot" id="authkey-modal-foot">
+      <button class="btn" onclick="closeBackdrop('authkey-modal-backdrop')">取消</button>
+      <button class="btn btn-primary" id="btn-create-authkey">生成密钥</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: NEW FILE ======================== -->
+<div class="backdrop" id="newfile-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title" id="newfile-title">新建配置文件</h3>
+      <button class="btn btn-sm btn-ghost" onclick="closeBackdrop('newfile-modal-backdrop')">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label id="newfile-label">名称（无需 .yml 后缀）</label>
+        <input class="input mono" id="newfile-name" placeholder="例如 web-04" />
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" onclick="closeBackdrop('newfile-modal-backdrop')">取消</button>
+      <button class="btn btn-primary" id="btn-confirm-newfile">创建并编辑</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== MODAL: REVOKE CONFIRM ======================== -->
+<div class="backdrop" id="revoke-modal-backdrop">
+  <div class="modal">
+    <div class="dialog-head">
+      <h3 class="dialog-title">吊销节点证书</h3>
+      <button class="btn btn-sm btn-ghost" onclick="closeBackdrop('revoke-modal-backdrop')">✕</button>
+    </div>
+    <div class="dialog-body">
+      <p style="margin:0;font-size:13.5px" id="revoke-modal-msg"></p>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" onclick="closeBackdrop('revoke-modal-backdrop')">取消</button>
+      <button class="btn btn-danger" id="btn-confirm-revoke">确认吊销并广播 CRL</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// ─── Mock State (aligned with pnet's actual data model) ──────────────────────
+const state = {
+  crlNumber: 4,
+  nodes: [
+    {
+      peername: "center",
+      peerid: "12D3KooWCenter9fA8k2LmN4pQ7rS1tU6vW3xY5z",
+      status: "online",
+      isLocal: true,
+      groups: ["ops"],
+      hostname: "ctl-prod-01",
+      os: "linux/amd64",
+      connSummary: "local · relay:ON",
+      remoteAddr: "/ip4/0.0.0.0/udp/4101/quic-v1",
+      certExpiry: "离线签发 (320d)",
+      serial: "0x01a0...f801",
+      configSync: "-"
+    },
+    {
+      peername: "web-01",
+      peerid: "12D3KooW9xK3mP2vR7sT1qW8zN4bL6cD5eF2a8f",
+      status: "online",
+      groups: ["ops"],
+      hostname: "web-01.prod",
+      os: "linux/amd64",
+      connSummary: "QUIC 直连 · 203.0.113.10",
+      remoteAddr: "/ip4/203.0.113.10/udp/51842/quic-v1",
+      certExpiry: "24 天后 (自动续期)",
+      serial: "0x4a91...c02e",
+      configSync: "synced"
+    },
+    {
+      peername: "db-01",
+      peerid: "12D3KooWDb01Pq8rS4tU7vW2xY9zA3bC6dE1k9m",
+      status: "online",
+      groups: ["ops", "db"],
+      hostname: "pg-primary",
+      os: "linux/amd64",
+      connSummary: "TCP 经中继 · center",
+      remoteAddr: "/p2p/12D3KooWCenter.../p2p-circuit/p2p/12D3KooWDb01...",
+      certExpiry: "19 天后 (自动续期)",
+      serial: "0x4a77...11b9",
+      configSync: "synced"
+    },
+    {
+      peername: "gw-sh",
+      peerid: "12D3KooWGwSh7nM2kJ5hG8fD3sA6pO1iU4yT9r2",
+      status: "online",
+      groups: ["ops"],
+      hostname: "sh-vpn-gw",
+      os: "linux/amd64",
+      connSummary: "QUIC 直连 · 198.51.100.7",
+      remoteAddr: "/ip4/198.51.100.7/udp/4101/quic-v1",
+      certExpiry: "27 天后 (自动续期)",
+      serial: "0x4b02...9d44",
+      configSync: "synced"
+    },
+    {
+      peername: "runner-07",
+      peerid: "12D3KooWRun07zX4cV8bN2mK6jH1gF5dS9aQ3w7",
+      status: "offline",
+      groups: ["ci"],
+      hostname: "gh-runner-07",
+      os: "linux/arm64",
+      connSummary: "注册表已过期 (2h 前)",
+      remoteAddr: "-",
+      certExpiry: "28 天后 (自动续期)",
+      serial: "0x4b19...7e03",
+      configSync: "pending"
+    },
+    {
+      peername: "old-box",
+      peerid: "12D3KooWOld99aB3cD6eF1gH4iJ7kL0mN2pQ5r8",
+      status: "revoked",
+      groups: ["ops"],
+      hostname: "legacy-01",
+      os: "linux/amd64",
+      connSummary: "已断开 (CRL #4)",
+      remoteAddr: "-",
+      certExpiry: "已吊销",
+      serial: "0x18e4...9b2a",
+      configSync: "-"
+    }
+  ],
+  pending: [
+    {
+      id: "req_101",
+      code: "7F3K-Q9WD",
+      peername: "web-03",
+      hostname: "ubuntu-web-03",
+      os: "linux/amd64",
+      remote: "198.51.100.42:54312",
+      age: "1m 18s",
+      conflict: ""
+    },
+    {
+      id: "req_102",
+      code: "9M2P-X4LA",
+      peername: "web-01",
+      hostname: "mac-mini-reinstall",
+      os: "darwin/arm64",
+      remote: "198.51.100.88:61204",
+      age: "4m 05s",
+      conflict: "节点名 web-01 已存在，需勾选 --force 覆盖并吊销旧证书"
+    }
+  ],
+  authkeys: [
+    {
+      id: "ak_8f2a1c",
+      groups: ["ci"],
+      reusable: true,
+      uses: 4,
+      expires: "2026-11-28 01:00",
+      desc: "runner pool 自动扩容"
+    },
+    {
+      id: "ak_3d9e04",
+      groups: ["ops"],
+      reusable: false,
+      uses: 1,
+      expires: "2026-11-27 12:00",
+      desc: "一次性初始化 web-01"
+    }
+  ],
+  revoked: [
+    {
+      peername: "old-box",
+      serial: "0x18e4...9b2a",
+      revokedAt: "2026-11-25 14:22",
+      notAfter: "2026-12-10",
+      source: "enroll_server"
+    }
+  ],
+  files: {
+    "nodes/web-01.yml": {
+      kind: "node",
+      label: "web-01.yml",
+      peername: "web-01",
+      readonly: false,
+      content: `# config_dir/web-01.yml — 经 config-admin 加密推送 (local-wins)
+resources:
+  - name: web-http
+    type: tcp
+    target: 127.0.0.1:8080
+    allowed_groups: [ops]
+
+ftun:
+  - listen: 127.0.0.1:15432
+    target: $db-01/pg-prod
+
+socks5:
+  enabled: true
+  listen: 127.0.0.1:1080
+`
+    },
+    "nodes/db-01.yml": {
+      kind: "node",
+      label: "db-01.yml",
+      peername: "db-01",
+      readonly: false,
+      content: `# config_dir/db-01.yml
+p2p:
+  relay_peernames: [center]
+
+resources:
+  - name: pg-prod
+    type: tcp
+    target: 127.0.0.1:5432
+    allowed_groups: [ops, db]
+    deny_groups: [guest]
+`
+    },
+    "nodes/gw-sh.yml": {
+      kind: "node",
+      label: "gw-sh.yml",
+      peername: "gw-sh",
+      readonly: false,
+      content: `# config_dir/gw-sh.yml — VPN 网关节点
+vpn:
+  enabled: true
+  role: gateway
+  interface: pnet0
+  mtu: 1380
+  network: 10.88.0.0/24
+  address: 10.88.0.1/24
+  nat: true
+  allowed_peernames: [web-01, db-01]
+`
+    },
+    "nodes/runner-07.yml": {
+      kind: "node",
+      label: "runner-07.yml",
+      peername: "runner-07",
+      readonly: false,
+      content: `# config_dir/runner-07.yml (由 _groups/ci.yml 初始化)
+ftun:
+  - listen: 127.0.0.1:5000
+    target: $center/registry-mirror
+`
+    },
+    "groups/ops.yml": {
+      kind: "group",
+      label: "_groups/ops.yml",
+      group: "ops",
+      readonly: false,
+      content: `# 分组模板：批准 ops 组节点时自动复制为 <peername>.yml
+ftun:
+  - listen: 127.0.0.1:15432
+    target: $db-01/pg-prod
+
+socks5:
+  enabled: true
+  listen: 127.0.0.1:1080
+`
+    },
+    "groups/ci.yml": {
+      kind: "group",
+      label: "_groups/ci.yml",
+      group: "ci",
+      readonly: false,
+      content: `# 分组模板：CI runner 节点默认配置
+ftun:
+  - listen: 127.0.0.1:5000
+    target: $center/registry-mirror
+`
+    },
+    "groups/db.yml": {
+      kind: "group",
+      label: "_groups/db.yml",
+      group: "db",
+      readonly: false,
+      content: `# 分组模板：数据库节点默认配置
+p2p:
+  relay_peernames: [center]
+`
+    },
+    "control/center.yml": {
+      kind: "control",
+      label: "center.yml (只读)",
+      readonly: true,
+      content: `# 控制节点主配置（修改监听或入网参数需重启 daemon）
+p2p:
+  ca_files: [/etc/pnet/root.crt]
+  node_cert_file: /etc/pnet/center.crt
+  node_key_file: /etc/pnet/center.key
+  listen_addrs:
+    - /ip4/0.0.0.0/tcp/4101
+    - /ip4/0.0.0.0/udp/4101/quic-v1
+  external_addrs:
+    - /dns4/ctl.example.com/tcp/4101
+  config_dir: /etc/pnet/node-configs
+  relay_service:
+    enabled: true
+    max_circuits: 512
+
+enroll_server:
+  enabled: true
+  listen: 127.0.0.1:8443
+  public_addr: ctl.example.com:443
+  public_tls: true
+  ca_cert_file: /etc/pnet/issuer.crt
+  ca_key_file: /etc/pnet/issuer.key
+  state_file: /var/lib/pnet/enroll.json
+  default_groups: [ops]
+`
+    }
+  }
+};
+
+const SNIPPETS = {
+  resource: `\nresources:\n  - name: app-api\n    type: tcp\n    target: 127.0.0.1:8080\n    allowed_groups: [ops]\n`,
+  ftun: `\nftun:\n  - listen: 127.0.0.1:18080\n    target: $web-01/web-http\n`,
+  socks5: `\nsocks5:\n  enabled: true\n  listen: 127.0.0.1:1080\n`,
+  "vpn-client": `\nvpn:\n  enabled: true\n  role: client\n  gateway_peername: gw-sh\n  address: 10.88.0.10/32\n  routes:\n    - 10.88.0.0/24\n`,
+  sni: `\nsni_proxy:\n  enabled: true\n  listen: 0.0.0.0:443\n  routes:\n    - sni: app.example.com\n      backend: $web-01/web-http\n`
+};
+
+let activeFileKey = "nodes/web-01.yml";
+const drafts = {}; // unsaved editor buffers
+let pendingApproveId = null;
+let revokeTargetPeer = null;
+let newFileKind = "node";
+
+// ─── Navigation & Theme ──────────────────────────────────────────────────────
+function switchTab(tab) {
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
+  if (tab === "configs") renderEditor();
+}
+
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+document.getElementById("theme-toggle").addEventListener("click", () => {
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  document.documentElement.setAttribute("data-theme", isDark ? "light" : "dark");
+});
+
+// ─── Toast & Dialog helpers ──────────────────────────────────────────────────
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function openBackdrop(id) { document.getElementById(id).classList.add("open"); }
+function closeBackdrop(id) { document.getElementById(id).classList.remove("open"); }
+
+document.querySelectorAll(".backdrop").forEach(bd => {
+  bd.addEventListener("click", e => { if (e.target === bd) bd.classList.remove("open"); });
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    document.querySelectorAll(".backdrop.open").forEach(b => b.classList.remove("open"));
+  }
+});
+
+// ─── Render Nodes ────────────────────────────────────────────────────────────
+function renderStats() {
+  const activeNodes = state.nodes.filter(n => n.status !== "revoked");
+  const online = activeNodes.filter(n => n.status === "online").length;
+  const direct = activeNodes.filter(n => n.status === "online" && n.connSummary.includes("直连")).length;
+  const relay = activeNodes.filter(n => n.status === "online" && n.connSummary.includes("中继")).length;
+
+  document.getElementById("stats-grid").innerHTML = `
+    <div class="stat-card">
+      <div class="stat-label">在线节点</div>
+      <div class="stat-value">${online} <span class="stat-meta">/ ${activeNodes.length} 台有效</span></div>
+    </div>
+    <div class="stat-card" style="cursor:pointer" onclick="switchTab('enroll')">
+      <div class="stat-label">待审批入网 <span style="color:var(--accent)">查看 →</span></div>
+      <div class="stat-value">${state.pending.length} <span class="stat-meta">${state.pending.length ? "条等待核对" : "已清空"}</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">传输路径</div>
+      <div class="stat-value">${direct} <span class="stat-meta">直连 · ${relay} 中继</span></div>
+    </div>
+    <div class="stat-card" style="cursor:pointer" onclick="switchTab('enroll')">
+      <div class="stat-label">吊销 / CRL</div>
+      <div class="stat-value">CRL #${state.crlNumber} <span class="stat-meta">${state.revoked.length} 证书吊销</span></div>
+    </div>
+  `;
+
+  const badge = document.getElementById("pending-badge");
+  const inline = document.getElementById("pending-count-inline");
+  badge.textContent = state.pending.length;
+  inline.textContent = state.pending.length;
+  badge.classList.toggle("zero", state.pending.length === 0);
+  inline.classList.toggle("zero", state.pending.length === 0);
+  document.getElementById("crl-pill").textContent = "CRL #" + state.crlNumber;
+  document.getElementById("crl-num-tag").textContent = "CRL #" + state.crlNumber;
+}
+
+function renderNodes() {
+  const q = document.getElementById("node-search").value.trim().toLowerCase();
+  const grp = document.getElementById("node-group-filter").value;
+  const st = document.getElementById("node-status-filter").value;
+
+  const filtered = state.nodes.filter(n => {
+    if (st && n.status !== st) return false;
+    if (grp && !n.groups.includes(grp)) return false;
+    if (q) {
+      const hay = `${n.peername} ${n.peerid} ${n.connSummary} ${n.hostname}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  document.getElementById("node-count-label").textContent = `${filtered.length} / ${state.nodes.length} nodes`;
+  const tbody = document.getElementById("nodes-tbody");
+
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-row">没有匹配的节点</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered.map(n => {
+    const statusLabel = n.status === "online" ? (n.isLocal ? "在线 (本机)" : "在线") : n.status === "offline" ? "离线" : "已吊销";
+    const statusTag = n.status === "online" ? "green" : n.status === "revoked" ? "red" : "";
+    const syncTag = n.configSync === "synced"
+      ? `<span class="tag green">✓ 已同步</span>`
+      : n.configSync === "pending"
+      ? `<span class="tag amber">• 待拉取</span>`
+      : `<span style="color:var(--ink-3)">-</span>`;
+    const shortId = n.peerid.slice(0, 12) + "…" + n.peerid.slice(-4);
+    const hasFile = !!state.files["nodes/" + n.peername + ".yml"];
+
+    return `
+      <tr>
+        <td>
+          <a class="node-link" onclick="openNodeDrawer('${n.peername}')">
+            <span class="dot ${n.status}"></span>
+            <span>${n.peername}</span>
+          </a>
+          <div class="node-sub">${shortId}</div>
+        </td>
+        <td><span class="tag ${statusTag}">${statusLabel}</span></td>
+        <td>${n.groups.map(g => `<span class="tag">${g}</span>`).join("")}</td>
+        <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${n.connSummary}</td>
+        <td style="font-size:12.5px;color:${n.status === "revoked" ? "var(--red)" : "var(--ink-2)"}">${n.certExpiry}</td>
+        <td>${syncTag}</td>
+        <td>
+          <div class="row-actions">
+            ${!n.isLocal && n.status !== "revoked"
+              ? `<button class="btn btn-sm" onclick="openNodeYaml('${n.peername}')">${hasFile ? "编辑 YAML" : "+ YAML"}</button>`
+              : ""}
+            ${!n.isLocal && n.status === "online"
+              ? `<button class="btn btn-sm btn-ghost" onclick="pingNode('${n.peername}', this)">Ping</button>`
+              : ""}
+            ${!n.isLocal && n.status !== "revoked"
+              ? `<button class="btn btn-sm btn-danger" onclick="openRevokeModal('${n.peername}')">吊销</button>`
+              : `<button class="btn btn-sm btn-ghost" onclick="openNodeDrawer('${n.peername}')">详情</button>`}
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+document.getElementById("node-search").addEventListener("input", renderNodes);
+document.getElementById("node-group-filter").addEventListener("change", renderNodes);
+document.getElementById("node-status-filter").addEventListener("change", renderNodes);
+
+function pingNode(name, btn) {
+  const orig = btn.textContent;
+  btn.textContent = "…";
+  btn.disabled = true;
+  setTimeout(() => {
+    const ms = 8 + Math.floor(Math.random() * 26);
+    btn.textContent = ms + "ms";
+    btn.disabled = false;
+    showToast(`Ping ${name}: ${ms} ms`);
+    setTimeout(() => { btn.textContent = orig; }, 3500);
+  }, 280);
+}
+
+function openNodeDrawer(peername) {
+  const n = state.nodes.find(x => x.peername === peername);
+  if (!n) return;
+  document.getElementById("drawer-node-title").innerHTML = `
+    <span style="display:inline-flex;align-items:center;gap:8px">
+      <span class="dot ${n.status}"></span> ${n.peername}
+      ${n.groups.map(g => `<span class="tag">${g}</span>`).join("")}
+    </span>
+  `;
+  const yamlKey = "nodes/" + n.peername + ".yml";
+  const yamlPreview = state.files[yamlKey] ? state.files[yamlKey].content : "# 暂无独立下发配置";
+
+  document.getElementById("drawer-node-body").innerHTML = `
+    <div class="kv-list" style="padding:0 0 14px">
+      <div class="kv-row"><span class="kv-key">PeerID</span><span class="kv-val">${n.peerid}</span></div>
+      <div class="kv-row"><span class="kv-key">主机 / 系统</span><span class="kv-val">${n.hostname} · ${n.os}</span></div>
+      <div class="kv-row"><span class="kv-key">连接状态</span><span class="kv-val">${n.connSummary}</span></div>
+      <div class="kv-row"><span class="kv-key">远端 Multiaddr</span><span class="kv-val">${n.remoteAddr}</span></div>
+      <div class="kv-row"><span class="kv-key">证书序列号</span><span class="kv-val">${n.serial}</span></div>
+      <div class="kv-row"><span class="kv-key">证书有效期</span><span class="kv-val">${n.certExpiry}</span></div>
+    </div>
+    ${!n.isLocal ? `
+      <div style="font-size:12px;font-weight:600;color:var(--ink-2);margin:6px 0 6px">当前下发配置 (${n.peername}.yml)</div>
+      <div class="code-box" style="max-height:220px;overflow:auto">${escapeHtml(yamlPreview)}</div>
+    ` : ""}
+  `;
+
+  document.getElementById("drawer-node-foot").innerHTML = `
+    ${!n.isLocal && n.status !== "revoked"
+      ? `<button class="btn btn-danger" onclick="closeBackdrop('node-drawer-backdrop');openRevokeModal('${n.peername}')">吊销证书</button>`
+      : ""}
+    ${!n.isLocal && n.status !== "revoked"
+      ? `<button class="btn btn-primary" onclick="closeBackdrop('node-drawer-backdrop');openNodeYaml('${n.peername}')">编辑 YAML 配置 →</button>`
+      : `<button class="btn" onclick="closeBackdrop('node-drawer-backdrop')">关闭</button>`}
+  `;
+  openBackdrop("node-drawer-backdrop");
+}
+
+function openNodeYaml(peername) {
+  const key = "nodes/" + peername + ".yml";
+  if (!state.files[key]) {
+    state.files[key] = {
+      kind: "node",
+      label: peername + ".yml",
+      peername,
+      readonly: false,
+      content: `# config_dir/${peername}.yml\n# 可按需配置 resources / ftun / socks5 / vpn\n`
+    };
+  }
+  activeFileKey = key;
+  switchTab("configs");
+}
+
+// ─── Render Enroll (Pending + AuthKeys + Revoked) ────────────────────────────
+function renderEnroll() {
+  const pBody = document.getElementById("pending-tbody");
+  if (!state.pending.length) {
+    pBody.innerHTML = `<tr><td colspan="6" class="empty-row">当前没有待审批的入网请求</td></tr>`;
+  } else {
+    pBody.innerHTML = state.pending.map(p => `
+      <tr>
+        <td><span class="code-pill">${p.code}</span></td>
+        <td>
+          <strong>${p.peername}</strong>
+          ${p.conflict ? `<div class="conflict-note">⚠ ${p.conflict}</div>` : ""}
+        </td>
+        <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${p.hostname} · ${p.os}</td>
+        <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${p.remote}</td>
+        <td class="mono" style="font-size:12.5px;color:var(--ink-3)">${p.age}</td>
+        <td>
+          <div class="row-actions">
+            <button class="btn btn-sm ${p.conflict ? "" : "btn-primary"}" onclick="openApproveModal('${p.id}')">
+              ${p.conflict ? "⚠ 覆盖批准" : "批准"}
+            </button>
+            <button class="btn btn-sm btn-ghost" onclick="rejectPending('${p.id}')">拒绝</button>
+          </div>
+        </td>
+      </tr>
+    `).join("");
+  }
+
+  const kBody = document.getElementById("authkeys-tbody");
+  if (!state.authkeys.length) {
+    kBody.innerHTML = `<tr><td colspan="7" class="empty-row">暂无预授权密钥</td></tr>`;
+  } else {
+    kBody.innerHTML = state.authkeys.map(k => `
+      <tr>
+        <td class="mono" style="font-weight:600">${k.id}</td>
+        <td>${k.groups.map(g => `<span class="tag">${g}</span>`).join("")}</td>
+        <td><span class="tag ${k.reusable ? "accent" : ""}">${k.reusable ? "可复用" : "一次性"}</span></td>
+        <td class="mono">${k.uses}</td>
+        <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${k.expires}</td>
+        <td style="color:var(--ink-2)">${k.desc || "-"}</td>
+        <td>
+          <div class="row-actions">
+            <button class="btn btn-sm btn-danger" onclick="deleteAuthKey('${k.id}')">删除</button>
+          </div>
+        </td>
+      </tr>
+    `).join("");
+  }
+
+  const rBody = document.getElementById("revoked-tbody");
+  rBody.innerHTML = state.revoked.map(r => `
+    <tr>
+      <td><strong>${r.peername}</strong></td>
+      <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${r.serial}</td>
+      <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${r.revokedAt}</td>
+      <td class="mono" style="font-size:12.5px;color:var(--ink-3)">${r.notAfter}</td>
+      <td><span class="tag">${r.source}</span></td>
+    </tr>
+  `).join("");
+}
+
+function openApproveModal(id) {
+  const p = state.pending.find(x => x.id === id);
+  if (!p) return;
+  pendingApproveId = id;
+  document.getElementById("approve-modal-title").textContent = `批准 ${p.peername} (${p.code})`;
+
+  const conflictBox = document.getElementById("approve-conflict-box");
+  const forceWrap = document.getElementById("approve-force-wrap");
+  const forceCheck = document.getElementById("approve-force-check");
+  if (p.conflict) {
+    conflictBox.style.display = "block";
+    conflictBox.textContent = "⚠ " + p.conflict;
+    forceWrap.style.display = "flex";
+    forceCheck.checked = false;
+  } else {
+    conflictBox.style.display = "none";
+    forceWrap.style.display = "none";
+    forceCheck.checked = false;
+  }
+
+  const chips = document.getElementById("approve-group-chips");
+  const groups = getAvailableGroups();
+  chips.innerHTML = groups.map(g => `
+    <button type="button" class="group-chip ${g === "ops" ? "selected" : ""}" data-group="${g}">${g}</button>
+  `).join("");
+  chips.querySelectorAll(".group-chip").forEach(ch => {
+    ch.addEventListener("click", () => {
+      ch.classList.toggle("selected");
+      updateApproveTemplateHint();
+    });
+  });
+  updateApproveTemplateHint();
+  openBackdrop("approve-modal-backdrop");
+}
+
+function updateApproveTemplateHint() {
+  const selected = [...document.querySelectorAll("#approve-group-chips .group-chip.selected")].map(x => x.dataset.group);
+  const firstWithTpl = selected.find(g => !!state.files["groups/" + g + ".yml"]);
+  const hint = document.getElementById("approve-template-hint");
+  if (firstWithTpl) {
+    hint.textContent = `✓ 将自动复制模板 _groups/${firstWithTpl}.yml 初始化该节点配置`;
+  } else {
+    hint.textContent = "未匹配到分组模板，批准后可手动在「配置编辑」创建 YAML";
+  }
+}
+
+document.getElementById("btn-confirm-approve").addEventListener("click", () => {
+  const p = state.pending.find(x => x.id === pendingApproveId);
+  if (!p) return;
+  if (p.conflict && !document.getElementById("approve-force-check").checked) {
+    showToast("存在同名节点冲突，请先勾选 --force");
+    return;
+  }
+  const groups = [...document.querySelectorAll("#approve-group-chips .group-chip.selected")].map(x => x.dataset.group);
+  if (!groups.length) {
+    showToast("请至少选择一个分组");
+    return;
+  }
+  if (p.conflict) {
+    state.crlNumber++;
+    state.revoked.unshift({
+      peername: p.peername + " (旧证书)",
+      serial: "0x4a91...c02e",
+      revokedAt: "刚刚",
+      notAfter: "2026-12-21",
+      source: "enroll_server (--force)"
+    });
+    state.nodes = state.nodes.filter(n => n.peername !== p.peername);
+  }
+  state.pending = state.pending.filter(x => x.id !== p.id);
+  state.nodes.splice(1, 0, {
+    peername: p.peername,
+    peerid: "12D3KooWNew" + Math.random().toString(36).slice(2, 10) + "9x2a",
+    status: "online",
+    groups,
+    hostname: p.hostname,
+    os: p.os,
+    connSummary: "QUIC 直连 · " + p.remote.split(":")[0],
+    remoteAddr: `/ip4/${p.remote.split(":")[0]}/udp/4101/quic-v1`,
+    certExpiry: "30 天后 (自动续期)",
+    serial: "0x5c01...a12f",
+    configSync: "synced"
+  });
+
+  const tplKey = "groups/" + groups[0] + ".yml";
+  const nodeFileKey = "nodes/" + p.peername + ".yml";
+  if (!state.files[nodeFileKey]) {
+    state.files[nodeFileKey] = {
+      kind: "node",
+      label: p.peername + ".yml",
+      peername: p.peername,
+      readonly: false,
+      content: state.files[tplKey]
+        ? `# 由模板 _groups/${groups[0]}.yml 自动初始化\n` + state.files[tplKey].content
+        : `# config_dir/${p.peername}.yml\n`
+    };
+  }
+  closeBackdrop("approve-modal-backdrop");
+  renderAll();
+  showToast(`已批准 ${p.peername} (${groups.join(",")})，证书已签发`);
+});
+
+function rejectPending(id) {
+  const p = state.pending.find(x => x.id === id);
+  state.pending = state.pending.filter(x => x.id !== id);
+  renderAll();
+  showToast(`已拒绝 ${p.peername} (${p.code})`);
+}
+
+function deleteAuthKey(id) {
+  state.authkeys = state.authkeys.filter(k => k.id !== id);
+  renderEnroll();
+  showToast(`已删除预授权密钥 ${id}`);
+}
+
+// ─── Join Command Modal ──────────────────────────────────────────────────────
+function openJoinModal() {
+  const sel = document.getElementById("join-key-select");
+  sel.innerHTML = `<option value="">人工审批（需在「入网与密钥」核对校验码）</option>` +
+    state.authkeys.map(k => `<option value="${k.id}">使用预授权密钥 ${k.id} (${k.groups.join(",")})</option>`).join("");
+  updateJoinCmd();
+  openBackdrop("join-modal-backdrop");
+}
+
+function updateJoinCmd() {
+  const name = document.getElementById("join-name-input").value.trim();
+  const keyId = document.getElementById("join-key-select").value;
+  const tls = document.getElementById("join-tls-check").checked;
+  const addr = tls ? "ctl.example.com:443" : "ctl.example.com:8443";
+  let qs = "ca=sha256%3A9f3a81e0c4b2...&peer=center";
+  if (tls) qs += "&tls=1";
+  if (keyId) qs += `&key=<${keyId}_plain_secret>`;
+  const nameFlag = name ? ` --name ${name}` : "";
+  document.getElementById("join-cmd-preview").textContent =
+    `sudo pnet join --dir /etc/pnet${nameFlag} \\\n  'pnetjoin://${addr}?${qs}'`;
+}
+
+document.getElementById("btn-open-join").addEventListener("click", openJoinModal);
+document.getElementById("btn-open-join-2").addEventListener("click", openJoinModal);
+document.getElementById("join-name-input").addEventListener("input", updateJoinCmd);
+document.getElementById("join-key-select").addEventListener("change", updateJoinCmd);
+document.getElementById("join-tls-check").addEventListener("change", updateJoinCmd);
+document.getElementById("btn-copy-join-cmd").addEventListener("click", () => {
+  copyText(document.getElementById("join-cmd-preview").textContent);
+  showToast("已复制 pnet join 命令");
+});
+
+// ─── AuthKey Create Modal ────────────────────────────────────────────────────
+document.getElementById("btn-open-authkey").addEventListener("click", () => {
+  document.getElementById("authkey-form-body").style.display = "block";
+  document.getElementById("authkey-result-body").style.display = "none";
+  document.getElementById("authkey-modal-foot").innerHTML = `
+    <button class="btn" onclick="closeBackdrop('authkey-modal-backdrop')">取消</button>
+    <button class="btn btn-primary" onclick="createAuthKey()">生成密钥</button>
+  `;
+  const chips = document.getElementById("authkey-group-chips");
+  chips.innerHTML = getAvailableGroups().map(g => `
+    <button type="button" class="group-chip ${g === "ci" ? "selected" : ""}" data-group="${g}">${g}</button>
+  `).join("");
+  chips.querySelectorAll(".group-chip").forEach(ch => ch.addEventListener("click", () => ch.classList.toggle("selected")));
+  openBackdrop("authkey-modal-backdrop");
+});
+
+function createAuthKey() {
+  const groups = [...document.querySelectorAll("#authkey-group-chips .group-chip.selected")].map(x => x.dataset.group);
+  if (!groups.length) { showToast("请选择至少一个分组"); return; }
+  const ttl = document.getElementById("authkey-ttl").value;
+  const desc = document.getElementById("authkey-desc").value.trim();
+  const reusable = document.getElementById("authkey-reusable").checked;
+  const id = "ak_" + Math.random().toString(16).slice(2, 8);
+  const plain = "pnetk_" + Math.random().toString(36).slice(2, 18);
+
+  state.authkeys.unshift({ id, groups, reusable, uses: 0, expires: `+${ttl}`, desc: desc || "-" });
+  renderEnroll();
+
+  const cmd = `sudo pnet join --dir /etc/pnet 'pnetjoin://ctl.example.com:443?ca=sha256%3A9f3a...&peer=center&tls=1&key=${plain}'`;
+  document.getElementById("authkey-form-body").style.display = "none";
+  document.getElementById("authkey-result-body").style.display = "block";
+  document.getElementById("authkey-result-cmd").textContent = cmd;
+  document.getElementById("authkey-modal-foot").innerHTML = `
+    <button class="btn" onclick="closeBackdrop('authkey-modal-backdrop')">完成</button>
+    <button class="btn btn-primary" onclick="copyText(document.getElementById('authkey-result-cmd').textContent);showToast('已复制带密钥的 join 命令')">复制命令</button>
+  `;
+}
+
+// ─── Revoke Modal ────────────────────────────────────────────────────────────
+function openRevokeModal(peername) {
+  revokeTargetPeer = peername;
+  document.getElementById("revoke-modal-msg").innerHTML =
+    `确认吊销节点 <strong>${peername}</strong> 的所有未过期证书吗？<br><br>` +
+    `<span style="color:var(--ink-2)">操作将签发 <strong>CRL #${state.crlNumber + 1}</strong> 并通过 member-sync 广播到全网，立即断开该节点的活跃连接。</span>`;
+  openBackdrop("revoke-modal-backdrop");
+}
+
+document.getElementById("btn-confirm-revoke").addEventListener("click", () => {
+  const n = state.nodes.find(x => x.peername === revokeTargetPeer);
+  if (!n) return;
+  state.crlNumber++;
+  n.status = "revoked";
+  n.connSummary = `已断开 (CRL #${state.crlNumber})`;
+  n.certExpiry = "已吊销";
+  n.configSync = "-";
+  state.revoked.unshift({
+    peername: n.peername,
+    serial: n.serial,
+    revokedAt: "刚刚",
+    notAfter: "2026-12-21",
+    source: "enroll_server"
+  });
+  closeBackdrop("revoke-modal-backdrop");
+  renderAll();
+  showToast(`已吊销 ${n.peername} 并广播 CRL #${state.crlNumber}`);
+});
+
+// ─── YAML Config Workspace ───────────────────────────────────────────────────
+function getAvailableGroups() {
+  const set = new Set(["ops", "ci", "db"]);
+  Object.values(state.files).forEach(f => { if (f.kind === "group") set.add(f.group); });
+  return [...set];
+}
+
+function renderFileTree() {
+  const groups = {
+    node: { title: "节点配置 (config_dir/)", addKind: "node", items: [] },
+    group: { title: "分组模板 (_groups/)", addKind: "group", items: [] },
+    control: { title: "控制节点", addKind: null, items: [] }
+  };
+  Object.entries(state.files).forEach(([key, f]) => {
+    groups[f.kind].items.push({ key, ...f });
+  });
+
+  const tree = document.getElementById("file-tree");
+  tree.innerHTML = Object.values(groups).map(sec => `
+    <div>
+      <div class="tree-group-head">
+        <span>${sec.title}</span>
+        ${sec.addKind ? `<button class="tree-add" onclick="openNewFileModal('${sec.addKind}')">+ 新建</button>` : ""}
+      </div>
+      ${sec.items.map(item => {
+        const isDirty = drafts[item.key] !== undefined && drafts[item.key] !== item.content;
+        return `
+          <button class="tree-item ${item.key === activeFileKey ? "active" : ""}" onclick="selectFile('${item.key}')">
+            <span>${item.label}</span>
+            ${isDirty ? `<span class="dirty-dot" title="未保存修改"></span>` : (item.readonly ? `<span class="tree-meta">RO</span>` : "")}
+          </button>
+        `;
+      }).join("")}
+    </div>
+  `).join("");
+}
+
+function selectFile(key) {
+  activeFileKey = key;
+  renderEditor();
+}
+
+function renderEditor() {
+  renderFileTree();
+  const file = state.files[activeFileKey];
+  if (!file) return;
+  const text = drafts[activeFileKey] !== undefined ? drafts[activeFileKey] : file.content;
+  const isDirty = drafts[activeFileKey] !== undefined && drafts[activeFileKey] !== file.content;
+
+  document.getElementById("editor-filename").textContent = file.label;
+  const tag = document.getElementById("editor-state-tag");
+  if (file.readonly) {
+    tag.className = "tag";
+    tag.textContent = "只读 · 需重启生效";
+  } else if (isDirty) {
+    tag.className = "tag amber";
+    tag.textContent = "未保存修改";
+  } else {
+    tag.className = "tag green";
+    tag.textContent = file.kind === "group" ? "分组模板" : "已同步";
+  }
+
+  const ta = document.getElementById("yaml-textarea");
+  ta.value = text;
+  ta.readOnly = !!file.readonly;
+  document.getElementById("snippet-bar").style.display = file.readonly ? "none" : "flex";
+  document.getElementById("btn-save-yaml").disabled = !!file.readonly;
+  document.getElementById("btn-validate-yaml").disabled = !!file.readonly;
+  document.getElementById("btn-reset-yaml").style.display = isDirty ? "inline-flex" : "none";
+  document.getElementById("btn-apply-template").style.display = file.kind === "group" ? "inline-flex" : "none";
+
+  updateGutterAndMetrics();
+  setValidateStatus("idle", file.readonly ? "控制节点主配置仅作查看" : "就绪 · Ctrl/Cmd+S 保存并推送");
+}
+
+function updateGutterAndMetrics() {
+  const ta = document.getElementById("yaml-textarea");
+  const lines = ta.value.split("\n").length;
+  let nums = "";
+  for (let i = 1; i <= lines; i++) nums += i + "\n";
+  document.getElementById("editor-gutter").textContent = nums;
+  document.getElementById("editor-metrics").textContent = `${lines} 行 · ${new Blob([ta.value]).size} B`;
+}
+
+function setValidateStatus(kind, msg) {
+  const el = document.getElementById("validate-status");
+  el.className = "validate-status " + kind;
+  el.textContent = msg;
+}
+
+const yamlTA = document.getElementById("yaml-textarea");
+yamlTA.addEventListener("input", () => {
+  drafts[activeFileKey] = yamlTA.value;
+  updateGutterAndMetrics();
+  renderFileTree();
+  const tag = document.getElementById("editor-state-tag");
+  tag.className = "tag amber";
+  tag.textContent = "未保存修改";
+  document.getElementById("btn-reset-yaml").style.display = "inline-flex";
+});
+
+yamlTA.addEventListener("scroll", () => {
+  document.getElementById("editor-gutter").scrollTop = yamlTA.scrollTop;
+});
+
+yamlTA.addEventListener("keydown", e => {
+  if (e.key === "Tab" && !yamlTA.readOnly) {
+    e.preventDefault();
+    const s = yamlTA.selectionStart, end = yamlTA.selectionEnd;
+    yamlTA.value = yamlTA.value.slice(0, s) + "  " + yamlTA.value.slice(end);
+    yamlTA.selectionStart = yamlTA.selectionEnd = s + 2;
+    yamlTA.dispatchEvent(new Event("input"));
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    if (!yamlTA.readOnly) saveActiveYaml();
+  }
+});
+
+document.querySelectorAll(".snippet-pill").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const snip = SNIPPETS[btn.dataset.snippet];
+    if (!snip || yamlTA.readOnly) return;
+    yamlTA.value = yamlTA.value.trimEnd() + "\n" + snip;
+    yamlTA.dispatchEvent(new Event("input"));
+    yamlTA.scrollTop = yamlTA.scrollHeight;
+    yamlTA.focus();
+  });
+});
+
+function validateYamlText(text) {
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.includes("\t")) {
+      return { ok: false, msg: `第 ${i + 1} 行错误: YAML 缩进不能包含 Tab 字符` };
+    }
+    const m = line.match(/target:\s*(\$\S+)/);
+    if (m && !/^\$[^/\s]+\/[^/\s]+$/.test(m[1])) {
+      return { ok: false, msg: `第 ${i + 1} 行错误: P2P target 必须为 $peer_name/resource_name 格式` };
+    }
+    if (/^\s*0\.0\.0\.0\/0/.test(line) && !text.includes("allow_default_route: true")) {
+      return { ok: false, msg: `第 ${i + 1} 行错误: vpn.routes 包含 0.0.0.0/0 时必须同时设置 allow_default_route: true` };
+    }
+  }
+  return { ok: true, msg: "✓ 校验通过 (config.Validate OK)" };
+}
+
+document.getElementById("btn-validate-yaml").addEventListener("click", () => {
+  const res = validateYamlText(yamlTA.value);
+  setValidateStatus(res.ok ? "ok" : "err", res.msg);
+});
+
+function saveActiveYaml() {
+  const file = state.files[activeFileKey];
+  if (!file || file.readonly) return;
+  const res = validateYamlText(yamlTA.value);
+  if (!res.ok) {
+    setValidateStatus("err", res.msg);
+    showToast("YAML 校验失败，请先修正错误");
+    return;
+  }
+  file.content = yamlTA.value;
+  delete drafts[activeFileKey];
+  if (file.kind === "node") {
+    const n = state.nodes.find(x => x.peername === file.peername);
+    if (n && n.status === "online") n.configSync = "synced";
+  }
+  renderEditor();
+  renderNodes();
+  setValidateStatus("ok", file.kind === "node"
+    ? `✓ 已原子写入 ${file.label} 并触发 member-sync 推送`
+    : `✓ 已保存模板 ${file.label}`);
+  showToast(file.kind === "node" ? `已保存并推送 ${file.label}` : `已保存分组模板 ${file.label}`);
+}
+
+document.getElementById("btn-save-yaml").addEventListener("click", saveActiveYaml);
+
+document.getElementById("btn-reset-yaml").addEventListener("click", () => {
+  delete drafts[activeFileKey];
+  renderEditor();
+  showToast("已恢复到上次保存的内容");
+});
+
+document.getElementById("btn-copy-yaml").addEventListener("click", () => {
+  copyText(yamlTA.value);
+  showToast("已复制 YAML 内容");
+});
+
+document.getElementById("btn-apply-template").addEventListener("click", () => {
+  const file = state.files[activeFileKey];
+  if (!file || file.kind !== "group") return;
+  const targets = state.nodes.filter(n => !n.isLocal && n.status !== "revoked" && n.groups.includes(file.group));
+  showToast(`演示：将把 ${file.label} 同步覆盖至 ${targets.length} 个 ${file.group} 组节点 (${targets.map(t => t.peername).join(", ") || "无"})`);
+});
+
+document.getElementById("btn-view-center-yaml").addEventListener("click", () => {
+  activeFileKey = "control/center.yml";
+  switchTab("configs");
+});
+
+// ─── New File Modal ──────────────────────────────────────────────────────────
+function openNewFileModal(kind) {
+  newFileKind = kind;
+  document.getElementById("newfile-title").textContent = kind === "node" ? "新建节点配置" : "新建分组模板";
+  document.getElementById("newfile-label").textContent = kind === "node" ? "节点名称 (peername)" : "分组名称 (group)";
+  const inp = document.getElementById("newfile-name");
+  inp.value = "";
+  inp.placeholder = kind === "node" ? "例如 web-04" : "例如 edge";
+  openBackdrop("newfile-modal-backdrop");
+  setTimeout(() => inp.focus(), 50);
+}
+
+document.getElementById("btn-confirm-newfile").addEventListener("click", () => {
+  const raw = document.getElementById("newfile-name").value.trim().replace(/\.yml$/i, "");
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(raw)) {
+    showToast("名称仅允许小写字母、数字和连字符");
+    return;
+  }
+  const key = (newFileKind === "node" ? "nodes/" : "groups/") + raw + ".yml";
+  if (!state.files[key]) {
+    state.files[key] = newFileKind === "node"
+      ? { kind: "node", label: raw + ".yml", peername: raw, readonly: false, content: `# config_dir/${raw}.yml\n` }
+      : { kind: "group", label: `_groups/${raw}.yml`, group: raw, readonly: false, content: `# _groups/${raw}.yml\n` };
+  }
+  activeFileKey = key;
+  closeBackdrop("newfile-modal-backdrop");
+  renderEditor();
+  showToast(`已创建 ${state.files[key].label}`);
+});
+
+// ─── Utils ───────────────────────────────────────────────────────────────────
+function escapeHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).catch(() => {});
+  }
+}
+
+function renderAll() {
+  renderStats();
+  renderNodes();
+  renderEnroll();
+  renderEditor();
+}
+
+renderAll();
+</script>
+</body>
+</html>
