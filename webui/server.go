@@ -244,6 +244,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/enroll/authkeys", s.handleEnrollCreateAuthKey)
 	mux.HandleFunc("DELETE /api/v1/enroll/authkeys/{id}", s.handleEnrollDeleteAuthKey)
 
+	mux.HandleFunc("GET /api/v1/binary", s.handleDownloadBinary)
+
 	mux.HandleFunc("GET /api/v1/configs", s.handleConfigsList)
 	mux.HandleFunc("POST /api/v1/configs/validate", s.handleConfigsValidate)
 	mux.HandleFunc("POST /api/v1/configs/group/{name}/apply", s.handleConfigsApplyGroup)
