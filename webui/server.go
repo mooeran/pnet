@@ -377,8 +377,10 @@ func (s *Server) enforceAPIProtection(w http.ResponseWriter, r *http.Request) bo
 	authed, viaBearer := s.checkAuth(r)
 	isPublicStatus := r.Method == http.MethodGet && r.URL.Path == "/api/v1/auth/status"
 	isPublicLogin := r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/login"
+	// The executable is the published program. New machines download it before they have credentials.
+	isPublicBinary := (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/api/v1/binary"
 
-	if !isPublicStatus && !isPublicLogin && !authed {
+	if !isPublicStatus && !isPublicLogin && !isPublicBinary && !authed {
 		writeAPIError(w, http.StatusUnauthorized, "unauthorized")
 		return false
 	}

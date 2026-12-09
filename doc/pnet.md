@@ -529,13 +529,12 @@ web_ui:
 
 ### 下载当前可执行文件
 
-Web UI 开启后，`GET /api/v1/binary` 返回本进程正在运行的 pnet 可执行文件。调用需要登录会话 cookie，或请求头 `Authorization: Bearer <web_ui.token>`。
+Web UI 开启后，`GET /api/v1/binary` 返回本进程正在运行的 pnet 可执行文件，不需要登录。
 
 在新机器上拉取与这台节点相同的程序：
 
 ```bash
-curl -fL -H "Authorization: Bearer <web_ui.token>" \
-  http://127.0.0.1:8090/api/v1/binary -o pnet
+curl -fL http://127.0.0.1:8090/api/v1/binary -o pnet
 chmod +x pnet
 ```
 
@@ -1049,8 +1048,8 @@ pnet enroll authkey list | delete <id>
 # Web UI 凭据生成
 pnet webui hash-password [--password TEXT]   # 从参数或 stdin 读取密码，输出 bcrypt hash
 pnet webui gen-token                         # 生成 256-bit 随机静态访问令牌
-# 下载当前正在运行的可执行文件（需 web_ui 已启用）
-curl -fL -H "Authorization: Bearer <web_ui.token>" http://127.0.0.1:8090/api/v1/binary -o pnet
+# 下载当前正在运行的可执行文件（需 web_ui 已启用，无需登录）
+curl -fL http://127.0.0.1:8090/api/v1/binary -o pnet
 ```
 
 ### cert 子命令

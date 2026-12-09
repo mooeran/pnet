@@ -29,13 +29,8 @@ func TestSanitizeDownloadName(t *testing.T) {
 }
 
 func TestDownloadCurrentExecutable(t *testing.T) {
-	srv, _, password, token := newTestServer(t)
+	srv, _, _, _ := newTestServer(t)
 	h := srv.Handler()
-
-	unauth := doReq(t, h, http.MethodGet, "/api/v1/binary", nil, nil, nil)
-	if unauth.Code != http.StatusUnauthorized {
-		t.Fatalf("unauth status=%d body=%s", unauth.Code, unauth.Body.String())
-	}
 
 	f, err := openCurrentExecutable()
 	if err != nil {
@@ -51,9 +46,7 @@ func TestDownloadCurrentExecutable(t *testing.T) {
 	}
 	name := executableDownloadName()
 
-	rr := doReq(t, h, http.MethodGet, "/api/v1/binary", nil, map[string]string{
-		"Authorization": "Bearer " + token,
-	}, nil)
+	rr := doReq(t, h, http.MethodGet, "/api/v1/binary", nil, nil, nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("download status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -70,9 +63,7 @@ func TestDownloadCurrentExecutable(t *testing.T) {
 		t.Fatalf("body len=%d, executable len=%d", rr.Body.Len(), len(want))
 	}
 
-	head := doReq(t, h, http.MethodHead, "/api/v1/binary", nil, map[string]string{
-		"Authorization": "Bearer " + token,
-	}, nil)
+	head := doReq(t, h, http.MethodHead, "/api/v1/binary", nil, nil, nil)
 	if head.Code != http.StatusOK || head.Body.Len() != 0 {
 		t.Fatalf("HEAD status=%d bodyLen=%d", head.Code, head.Body.Len())
 	}
@@ -81,8 +72,7 @@ func TestDownloadCurrentExecutable(t *testing.T) {
 	}
 
 	partial := doReq(t, h, http.MethodGet, "/api/v1/binary", nil, map[string]string{
-		"Authorization": "Bearer " + token,
-		"Range":         "bytes=0-3",
+		"Range": "bytes=0-3",
 	}, nil)
 	if partial.Code != http.StatusPartialContent {
 		t.Fatalf("range status=%d body=%s", partial.Code, partial.Body.String())
@@ -91,9 +81,8 @@ func TestDownloadCurrentExecutable(t *testing.T) {
 		t.Fatalf("range body=%q", partial.Body.Bytes())
 	}
 
-	cookies := loginCookie(t, srv, password)
-	viaCookie := doReq(t, h, http.MethodGet, "/api/v1/binary", nil, nil, cookies)
-	if viaCookie.Code != http.StatusOK || !bytes.Equal(viaCookie.Body.Bytes(), want) {
-		t.Fatalf("cookie download status=%d len=%d", viaCookie.Code, viaCookie.Body.Len())
+	post := doReq(t, h, http.MethodPost, "/api/v1/binary", nil, nil, nil)
+	if post.Code != http.StatusUnauthorized {
+		t.Fatalf("POST status=%d, want 401", post.Code)
 	}
 }

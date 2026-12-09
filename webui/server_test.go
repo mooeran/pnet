@@ -522,7 +522,6 @@ func TestAuthEnforcementAndLoginFlow(t *testing.T) {
 		{http.MethodGet, "/api/v1/nodes"},
 		{http.MethodGet, "/api/v1/enroll/state"},
 		{http.MethodGet, "/api/v1/configs"},
-		{http.MethodGet, "/api/v1/binary"},
 		{http.MethodPost, "/api/v1/auth/logout"},
 		{http.MethodGet, "/api/v1/does-not-exist"},
 	} {
