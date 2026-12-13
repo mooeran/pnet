@@ -34,6 +34,7 @@ httptun:
       tunnel_path: /_tunnel/db
       target: 127.0.0.1:5432
       auth_token: "replace-with-a-random-secret"
+      connection_sharing: session
       max_upload_size: 1048576
       request_timeout: 20s
 ```
@@ -53,9 +54,12 @@ httptun:
 | `upload_timeout` | 服务端 | 默认 `20s`，范围大于零且不超过 `10m`，限制 AUTH 校验通过后读取剩余上行请求体的时间。 |
 | `request_timeout` | 客户端 | 默认 `20s`，限制 open 和 up 请求。主动 close 使用独立的 `3s` 超时。 |
 | `enable_http3` | 客户端 | HTTPS 默认在后台探测 HTTP/3，探测成功后优先使用。探测期间及不可用时由 TLS 协商 HTTP/2 或 HTTP/1.1。设为 `false` 可关闭 HTTP/3 探测。 |
+| `connection_sharing` | 客户端 | `session`（默认）为每个会话独立建连，`shared` 在会话之间复用连接。 |
 | `socks5_proxy` | 客户端 | 可填 `host:port` 或 `socks5://[user:pass@]host:port`，HTTPS 经 SOCKS5 协商 HTTP/2 或 HTTP/1.1。 |
 
-HTTP/2 下行 GET 与短 POST 可复用同一条 TLS 连接，HTTP/1.1 为每条下行 GET 建立新连接。服务端限制请求头读取时间为 10 秒，空闲 HTTP 连接保留 120 秒。
+`session` 模式下，HTTP/2 和 HTTP/3 的 open、up、下行 GET（包括轮换）和 close 共用会话的专属连接。每个会话单独握手，到 HTTP 入口的业务连接数等于活跃会话数。连接故障只影响所属会话。HTTP/1.1（含明文 HTTP）用专属长连接发送短 POST。入口回收空闲的短请求连接后，下一个短请求会重新建连，下行可继续传输。每次下行 GET 另建连接，以防 HTTP 客户端重放一次性 token。
+
+`shared` 模式可节省握手和连接数，但共享连接断开会影响该连接承载的全部会话，HTTP/2 的 TCP 丢包也可能使这些会话同时停顿。HTTP/2 读空闲 15 秒后发送 PING，等候 5 秒。HTTP/3 配置 15 秒保活和 30 秒最大空闲超时。服务端限制请求头读取时间为 10 秒，空闲 HTTP 连接保留 120 秒。
 
 服务端只在上行 POST 在途时缓存请求体，每会话限一个，上行请求体容量约为 `max_sessions × max_upload_size`。估算进程内存时还需计入下行每条活跃 GET 的帧缓冲、未知长度请求体扩容时的临时分配、连接与代理开销。
 

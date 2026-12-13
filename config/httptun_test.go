@@ -226,3 +226,30 @@ func TestHTTPTunUploadTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPTunConnectionSharing(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  string
+	}{
+		{"", "session"},
+		{"session", "session"},
+		{"shared", "shared"},
+		{"invalid", ""},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			entry := HttpTunClientEntry{
+				Listen: "127.0.0.1:1234", ServerURL: "https://example.com",
+				TunnelPath: "/tun", Target: "127.0.0.1:4321", ConnectionSharing: tc.value,
+			}
+			err := entry.Validate()
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "connection_sharing") {
+					t.Fatalf("want connection_sharing validation error, got %v", err)
+				}
+			} else if err != nil || entry.EffectiveConnectionSharing() != tc.want {
+				t.Fatalf("want connection_sharing %q, got %q, %v", tc.want, entry.EffectiveConnectionSharing(), err)
+			}
+		})
+	}
+}

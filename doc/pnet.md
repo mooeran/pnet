@@ -462,6 +462,10 @@ httptun:
       tunnel_path: /_tunnel/db
       target: 127.0.0.1:5432  # 也支持服务端 allow_targets 中允许的 @虚拟端口
       enable_http3: true
+      # 默认 session。HTTP/2 和 HTTP/3 每个会话独立握手，到入口的业务连接数等于会话数。
+      # HTTP/1.1 的短请求使用专属连接，空闲回收后按需重连。每条下行 GET 另外建连。
+      # shared 可节省握手，但共享连接故障会影响其承载的所有会话。
+      connection_sharing: session
       # 上行 POST 请求体上限，默认 1 MiB。
       max_upload_size: 1048576
 

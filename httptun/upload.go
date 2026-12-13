@@ -199,7 +199,7 @@ func (s *uploadSlot) read(local net.Conn, x clientSession) (err error) {
 	}
 }
 
-func (c *Client) upload(parent context.Context, local net.Conn, x clientSession) (err error) {
+func (c *clientRequests) upload(parent context.Context, local net.Conn, x clientSession) (err error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	stop := watch(ctx, func() { _ = local.Close() })
 	tasks := make(chan *uploadSlot, 1)
@@ -273,7 +273,7 @@ func (c *Client) upload(parent context.Context, local net.Conn, x clientSession)
 	}
 }
 
-func (c *Client) sendUpload(parent context.Context, x clientSession, seq uint64, body *uploadBuffer) error {
+func (c *clientRequests) sendUpload(parent context.Context, x clientSession, seq uint64, body *uploadBuffer) error {
 	ctx, cancel := context.WithTimeout(parent, c.cfg.RequestTimeout)
 	defer cancel()
 	reader := &uploadBufferReader{chunks: body.chunks, remaining: body.size}

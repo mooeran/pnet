@@ -43,9 +43,9 @@ type uploadRequest struct {
 	ack    chan struct{}
 }
 
-func testUploadClient(t *testing.T, requests chan<- uploadRequest) *Client {
+func testUploadClient(t *testing.T, requests chan<- uploadRequest) *clientRequests {
 	t.Helper()
-	return &Client{
+	return &clientRequests{
 		cfg: ClientConfig{ServerURL: "http://example.test", TunnelPath: "/tun", RequestTimeout: 4 * time.Second},
 		httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			defer req.Body.Close()

@@ -90,12 +90,20 @@ type HttpTunClientEntry struct {
 	Socks5Proxy string `yaml:"socks5_proxy,omitempty"`
 	// EnableHTTP3 enables HTTP/3 with HTTP/2 or HTTP/1.1 fallback. It defaults
 	// to true when omitted.
-	EnableHTTP3 *bool `yaml:"enable_http3,omitempty"`
+	EnableHTTP3       *bool  `yaml:"enable_http3,omitempty"`
+	ConnectionSharing string `yaml:"connection_sharing,omitempty"`
 
 	MaxFrameSize   int    `yaml:"max_frame_size,omitempty"`
 	DialTimeout    string `yaml:"dial_timeout,omitempty"`    // Default: 8s.
 	RequestTimeout string `yaml:"request_timeout,omitempty"` // Short requests only.
 	MaxUploadSize  int    `yaml:"max_upload_size,omitempty"` // Default: 1 MiB.
+}
+
+func (c HttpTunClientEntry) EffectiveConnectionSharing() string {
+	if c.ConnectionSharing == "" {
+		return "session"
+	}
+	return c.ConnectionSharing
 }
 
 func (c HttpTunClientEntry) HTTP3Enabled() bool {

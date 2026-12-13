@@ -18,23 +18,28 @@ import (
 )
 
 type ClientConfig struct {
-	Name           string
-	Listen         string
-	ServerURL      string
-	TunnelPath     string
-	Target         string
-	AuthToken      string
-	EnableHTTP3    *bool
-	Socks5Proxy    string
-	DialTimeout    time.Duration
-	RequestTimeout time.Duration
-	MaxFrameSize   int
-	MaxUploadSize  int
+	Name              string
+	Listen            string
+	ServerURL         string
+	TunnelPath        string
+	Target            string
+	AuthToken         string
+	EnableHTTP3       *bool
+	ConnectionSharing string
+	Socks5Proxy       string
+	DialTimeout       time.Duration
+	RequestTimeout    time.Duration
+	MaxFrameSize      int
+	MaxUploadSize     int
+}
+
+type clientRequests struct {
+	cfg        ClientConfig
+	httpClient *http.Client
 }
 
 type Client struct {
-	cfg        ClientConfig
-	httpClient *http.Client
+	clientRequests
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -74,11 +79,18 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 8 * time.Second
 	}
+	switch cfg.ConnectionSharing {
+	case "":
+		cfg.ConnectionSharing = "session"
+	case "session", "shared":
+	default:
+		return nil, fmt.Errorf("connection_sharing must be session or shared")
+	}
 	h, err := newHTTPClient(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{cfg: cfg, httpClient: h}, nil
+	return &Client{clientRequests: clientRequests{cfg: cfg, httpClient: h}}, nil
 }
 
 func (c *Client) Start(parent context.Context) error {
@@ -148,14 +160,25 @@ func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
 	stop := context.AfterFunc(ctx, func() { _ = local.Close() })
 	defer stop()
 
-	x, err := c.open(ctx)
+	requests := c.clientRequests
+	if c.cfg.ConnectionSharing == "session" {
+		transport := c.httpClient.Transport.(*adaptiveHTTPTransport)
+		client, closeConn, err := transport.newSessionClient(ctx, cancel, c.cfg)
+		if err != nil {
+			return fmt.Errorf("connect session: %w", err)
+		}
+		defer closeConn()
+		requests.httpClient = client
+	}
+
+	x, err := requests.open(ctx)
 	if err != nil {
 		return err
 	}
 
 	done := make(chan error, 2)
-	go func() { done <- c.upload(ctx, local, x) }()
-	go func() { done <- c.download(ctx, local, x) }()
+	go func() { done <- requests.upload(ctx, local, x) }()
+	go func() { done <- requests.download(ctx, local, x) }()
 	var failure error
 	missing := false
 	for range 2 {
@@ -169,20 +192,20 @@ func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
 		}
 	}
 	if failure != nil && !missing {
-		c.closeSession(x)
+		requests.closeSession(x)
 	}
 	return failure
 }
 
-func (c *Client) endpoint(path string) string {
+func (c *clientRequests) endpoint(path string) string {
 	return strings.TrimRight(c.cfg.ServerURL, "/") + tunnelBasePath(c.cfg.TunnelPath) + path
 }
 
-func (c *Client) post(ctx context.Context, path, contentType string, body []byte) (*http.Response, error) {
+func (c *clientRequests) post(ctx context.Context, path, contentType string, body []byte) (*http.Response, error) {
 	return c.postBody(ctx, path, contentType, bytes.NewReader(body), len(body))
 }
 
-func (c *Client) postBody(ctx context.Context, path, contentType string, body io.Reader, size int) (*http.Response, error) {
+func (c *clientRequests) postBody(ctx context.Context, path, contentType string, body io.Reader, size int) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(path), body)
 	if err != nil {
 		return nil, fmt.Errorf("invalid POST endpoint")
@@ -193,7 +216,7 @@ func (c *Client) postBody(ctx context.Context, path, contentType string, body io
 	return c.httpClient.Do(req)
 }
 
-func (c *Client) open(parent context.Context) (clientSession, error) {
+func (c *clientRequests) open(parent context.Context) (clientSession, error) {
 	ctx, cancel := context.WithTimeout(parent, c.cfg.RequestTimeout)
 	defer cancel()
 	body, err := json.Marshal(OpenRequest{AuthToken: c.cfg.AuthToken, Target: c.cfg.Target})
@@ -250,7 +273,7 @@ func (e *sessionStatusError) Error() string {
 	return fmt.Sprintf("%s status %d", e.direction, e.status)
 }
 
-func (c *Client) closeSession(x clientSession) {
+func (c *clientRequests) closeSession(x clientSession) {
 	ctx, cancel := context.WithTimeout(context.Background(), closeSessionTimeout)
 	defer cancel()
 	body := appendFrame(nil, FrameAuth, x.secret)
@@ -262,7 +285,7 @@ func (c *Client) closeSession(x clientSession) {
 	}
 }
 
-func (c *Client) download(parent context.Context, local net.Conn, x clientSession) (err error) {
+func (c *clientRequests) download(parent context.Context, local net.Conn, x clientSession) (err error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	timedOut := make(chan struct{})

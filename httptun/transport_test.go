@@ -16,22 +16,24 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-func tlsTestClient(t *testing.T, h *httptest.Server, target string, enableH3 bool) (*Client, *adaptiveHTTPTransport) {
+func tlsTestClient(t *testing.T, h *httptest.Server, target string, enableH3 bool, sharing string) (*Client, *adaptiveHTTPTransport) {
 	t.Helper()
 	c, err := NewClient(ClientConfig{
 		Listen: "127.0.0.1:0", ServerURL: h.URL, TunnelPath: "/tun", Target: target,
-		DialTimeout: 8 * time.Second, RequestTimeout: 2 * time.Second, EnableHTTP3: &enableH3,
+		DialTimeout: 8 * time.Second, RequestTimeout: 2 * time.Second, EnableHTTP3: &enableH3, ConnectionSharing: sharing,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.Close)
 	a := c.httpClient.Transport.(*adaptiveHTTPTransport)
-	roots := h.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
-	a.base.TLSClientConfig.RootCAs = roots
-	a.down.TLSClientConfig.RootCAs = roots
+	serverTLS := h.Client().Transport.(*http.Transport).TLSClientConfig
+	if serverTLS != nil {
+		a.base.TLSClientConfig.RootCAs = serverTLS.RootCAs
+		a.down.TLSClientConfig.RootCAs = serverTLS.RootCAs
+	}
 	if h3, ok := a.h3.(*http3.Transport); ok {
-		h3.TLSClientConfig = h.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		h3.TLSClientConfig = serverTLS.Clone()
 	}
 	return c, a
 }
@@ -60,7 +62,7 @@ func TestClientUsesHTTP3AfterProbe(t *testing.T) {
 	t.Cleanup(func() { _ = server.Close(); _ = pc.Close() })
 	go func() { _ = server.Serve(pc) }()
 
-	c, a := tlsTestClient(t, h, ln.Addr().String(), true)
+	c, a := tlsTestClient(t, h, ln.Addr().String(), true, "shared")
 	x, err := c.open(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +119,7 @@ func TestHTTP3ProbeDoesNotBlockOpenAndCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
-	c, a := tlsTestClient(t, h, ln.Addr().String(), true)
+	c, a := tlsTestClient(t, h, ln.Addr().String(), true, "shared")
 	o := &observedHTTP3{http3Transport: a.h3, stopped: make(chan struct{})}
 	a.h3 = o
 
@@ -183,7 +185,7 @@ func (p *failingProbeHTTP3) RoundTrip(*http.Request) (*http.Response, error) {
 func TestHTTP3ProbeRetriesAfterBackoff(t *testing.T) {
 	h := httptest.NewTLSServer(http.NotFoundHandler())
 	defer h.Close()
-	c, a := tlsTestClient(t, h, "target", true)
+	c, a := tlsTestClient(t, h, "target", true, "shared")
 	probe := &failingProbeHTTP3{http3Transport: a.h3}
 	a.h3 = probe
 	open := func(wantProbes int, wantBackoff time.Duration) {
@@ -210,7 +212,7 @@ func TestRequestCancellationPreservesTransportSelection(t *testing.T) {
 	defer h.Close()
 	for _, useH3 := range []bool{true, false} {
 		t.Run(strconv.FormatBool(useH3), func(t *testing.T) {
-			c, a := tlsTestClient(t, h, "target", true)
+			c, a := tlsTestClient(t, h, "target", true, "shared")
 			a.h3 = roundTripErrorHTTP3{a.h3}
 			a.useH3 = useH3
 			retryAt := time.Now().Add(time.Minute)
@@ -269,11 +271,18 @@ func TestDownloadConnectionReuseDependsOnALPN(t *testing.T) {
 			var c *Client
 			if protocol == "http" {
 				h.Start()
-				c = newTestClient(t, h, ln.Addr().String(), 0)
+				var err error
+				c, err = NewClient(ClientConfig{
+					Listen: "127.0.0.1:0", ServerURL: h.URL, TunnelPath: "/tun",
+					Target: ln.Addr().String(), ConnectionSharing: "shared",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				h.EnableHTTP2 = protocol == "h2"
 				h.StartTLS()
-				c, _ = tlsTestClient(t, h, ln.Addr().String(), false)
+				c, _ = tlsTestClient(t, h, ln.Addr().String(), false, "shared")
 			}
 			local, target := localTunnel(t, c), acceptTarget(t, ln)
 			transfer(t, target, local, []byte("down"))
@@ -308,7 +317,7 @@ func TestDownloadNegotiatesHTTP2WhenPoolIsEmpty(t *testing.T) {
 	h.EnableHTTP2 = true
 	h.StartTLS()
 	t.Cleanup(h.Close)
-	c, _ := tlsTestClient(t, h, "target", false)
+	c, _ := tlsTestClient(t, h, "target", false, "shared")
 	resp, err := c.httpClient.Get(c.endpoint("/down/example/token"))
 	if err != nil {
 		t.Fatal(err)

@@ -117,7 +117,12 @@ func requireFrame(t *testing.T, r io.Reader, typ FrameType) []byte {
 
 func requireClosed(t *testing.T, conn net.Conn) {
 	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	requireClosedWithin(t, conn, time.Second)
+}
+
+func requireClosedWithin(t *testing.T, conn net.Conn, timeout time.Duration) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	var b [1]byte
 	n, err := conn.Read(b[:])
 	if n != 0 || (err != io.EOF && !errors.Is(err, net.ErrClosed)) {

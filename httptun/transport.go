@@ -19,8 +19,10 @@ import (
 )
 
 const (
-	http3RetryInitial = 30 * time.Second
-	http3RetryMax     = 10 * time.Minute
+	http3RetryInitial    = 30 * time.Second
+	http3RetryMax        = 10 * time.Minute
+	http2ReadIdleTimeout = 15 * time.Second
+	http2PingTimeout     = 5 * time.Second
 )
 
 type http3Transport interface {
@@ -40,6 +42,8 @@ type adaptiveHTTPTransport struct {
 	cancelProbe  context.CancelFunc
 	probeWG      sync.WaitGroup
 	closeOnce    sync.Once
+	sessionMode  bool
+	sessionQUIC  *quic.Transport
 
 	mu        sync.Mutex
 	useH3     bool
@@ -70,6 +74,8 @@ func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	h2.ReadIdleTimeout = http2ReadIdleTimeout
+	h2.PingTimeout = http2PingTimeout
 	down := transport.Clone()
 	// A fresh HTTP/1 socket prevents net/http from replaying a token-bearing
 	// GET. If ALPN selects h2, the upgrade callback feeds the shared pool,
@@ -84,20 +90,30 @@ func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
 		return h2Download{h2.ConnPool}
 	}
 
-	adaptive := &adaptiveHTTPTransport{base: transport, down: down, h2: h2}
+	adaptive := &adaptiveHTTPTransport{
+		base: transport, down: down, h2: h2, sessionMode: cfg.ConnectionSharing == "session",
+	}
 	if cfg.http3Enabled() && strings.TrimSpace(cfg.Socks5Proxy) == "" && strings.HasPrefix(cfg.ServerURL, "https://") {
 		adaptive.h3 = &http3.Transport{
 			DisableCompression: true,
-			QUICConfig:         &quic.Config{HandshakeIdleTimeout: cfg.DialTimeout},
+			QUICConfig: &quic.Config{
+				HandshakeIdleTimeout: cfg.DialTimeout,
+				KeepAlivePeriod:      15 * time.Second,
+				MaxIdleTimeout:       30 * time.Second,
+			},
 		}
 		adaptive.probeTimeout = cfg.DialTimeout
 		adaptive.probeURL = strings.TrimRight(cfg.ServerURL, "/") + tunnelBasePath(cfg.TunnelPath) + "/open"
 		adaptive.probeCtx, adaptive.cancelProbe = context.WithCancel(context.Background())
 	}
+	return tunnelHTTPClient(adaptive), nil
+}
+
+func tunnelHTTPClient(transport http.RoundTripper) *http.Client {
 	return &http.Client{
-		Transport:     adaptive,
+		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, nil
+	}
 }
 
 func (c ClientConfig) http3Enabled() bool {
@@ -160,13 +176,17 @@ func (t *adaptiveHTTPTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	resp, err := t.roundTripTCP(req)
 	if err != nil && req.Context().Err() == nil {
-		t.mu.Lock()
-		if !t.useH3 && !t.probing {
-			t.h3RetryAt = time.Time{}
-		}
-		t.mu.Unlock()
+		t.retryHTTP3OnTCPFailure()
 	}
 	return resp, err
+}
+
+func (t *adaptiveHTTPTransport) retryHTTP3OnTCPFailure() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.useH3 && !t.probing {
+		t.h3RetryAt = time.Time{}
+	}
 }
 
 func (t *adaptiveHTTPTransport) selectHTTP3(req *http.Request) bool {
@@ -190,6 +210,9 @@ func (t *adaptiveHTTPTransport) probeHTTP3() {
 		resp, err = t.h3.RoundTrip(req)
 		if err == nil {
 			_ = resp.Body.Close()
+		}
+		if t.sessionMode {
+			t.h3.CloseIdleConnections()
 		}
 	}
 	t.mu.Lock()
@@ -248,6 +271,10 @@ func (t *adaptiveHTTPTransport) Close() {
 		t.h2.CloseIdleConnections()
 		if t.h3 != nil {
 			_ = t.h3.Close()
+		}
+		if t.sessionQUIC != nil {
+			_ = t.sessionQUIC.Close()
+			_ = t.sessionQUIC.Conn.Close()
 		}
 	})
 }

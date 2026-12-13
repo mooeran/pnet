@@ -139,18 +139,19 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 		}
 
 		client, err := httptun.NewClient(httptun.ClientConfig{
-			Name:           entry.Name,
-			Listen:         entry.Listen,
-			ServerURL:      entry.ServerURL,
-			TunnelPath:     entry.TunnelPath,
-			Target:         entry.Target,
-			AuthToken:      entry.AuthToken,
-			EnableHTTP3:    entry.EnableHTTP3,
-			Socks5Proxy:    entry.Socks5Proxy,
-			DialTimeout:    dialTimeout,
-			MaxFrameSize:   entry.MaxFrameSize,
-			MaxUploadSize:  entry.MaxUploadSize,
-			RequestTimeout: requestTimeout,
+			Name:              entry.Name,
+			Listen:            entry.Listen,
+			ServerURL:         entry.ServerURL,
+			TunnelPath:        entry.TunnelPath,
+			Target:            entry.Target,
+			AuthToken:         entry.AuthToken,
+			EnableHTTP3:       entry.EnableHTTP3,
+			ConnectionSharing: entry.EffectiveConnectionSharing(),
+			Socks5Proxy:       entry.Socks5Proxy,
+			DialTimeout:       dialTimeout,
+			MaxFrameSize:      entry.MaxFrameSize,
+			MaxUploadSize:     entry.MaxUploadSize,
+			RequestTimeout:    requestTimeout,
 		})
 		if err != nil {
 			svc.close()

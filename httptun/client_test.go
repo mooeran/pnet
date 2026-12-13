@@ -33,6 +33,11 @@ func localTunnel(t *testing.T, c *Client) *net.TCPConn {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.Close)
+	return dialLocalTunnel(t, c)
+}
+
+func dialLocalTunnel(t *testing.T, c *Client) *net.TCPConn {
+	t.Helper()
 	addr, err := net.ResolveTCPAddr("tcp", c.ListenAddr())
 	if err != nil {
 		t.Fatal(err)
@@ -443,10 +448,6 @@ func TestClientClosesSessionExceptOnNotFound(t *testing.T) {
 	}
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
-
 type closeResponse struct {
 	ctx    context.Context
 	stall  bool
@@ -472,7 +473,7 @@ func TestCloseSessionDeadlineAndBoundedDrain(t *testing.T) {
 	for _, requestTimeout := range []time.Duration{time.Millisecond, time.Minute} {
 		t.Run(requestTimeout.String(), func(t *testing.T) {
 			body := &closeResponse{stall: requestTimeout == time.Minute}
-			c := &Client{
+			c := &clientRequests{
 				cfg: ClientConfig{ServerURL: "http://example.test", TunnelPath: "/tun", RequestTimeout: requestTimeout},
 				httpClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 					deadline, ok := r.Context().Deadline()

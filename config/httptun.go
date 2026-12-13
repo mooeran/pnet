@@ -76,6 +76,11 @@ func (c HttpTunServerConfig) ParseUploadTimeout() (time.Duration, error) {
 }
 
 func (c HttpTunClientEntry) Validate() error {
+	switch c.EffectiveConnectionSharing() {
+	case "session", "shared":
+	default:
+		return fmt.Errorf("httptun.connection_sharing must be session or shared")
+	}
 	if strings.TrimSpace(c.Listen) == "" {
 		return fmt.Errorf("httptun.listen is required for client role")
 	}
