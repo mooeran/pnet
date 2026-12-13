@@ -148,6 +148,8 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			EnableHTTP3:       entry.EnableHTTP3,
 			ConnectionSharing: entry.EffectiveConnectionSharing(),
 			Socks5Proxy:       entry.Socks5Proxy,
+			EdgePrefer:        entry.EdgePrefer,
+			EdgeIPs:           entry.EdgeIPs,
 			DialTimeout:       dialTimeout,
 			MaxFrameSize:      entry.MaxFrameSize,
 			MaxUploadSize:     entry.MaxUploadSize,

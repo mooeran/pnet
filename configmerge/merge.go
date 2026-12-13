@@ -125,6 +125,9 @@ func cloneHttpTun(cfg config.HttpTunConfig) config.HttpTunConfig {
 	cloned.Server = cfg.Server
 	cloned.Server.AllowTargets = append([]string(nil), cfg.Server.AllowTargets...)
 	cloned.Clients = append([]config.HttpTunClientEntry(nil), cfg.Clients...)
+	for i, client := range cfg.Clients {
+		cloned.Clients[i].EdgeIPs = append([]string(nil), client.EdgeIPs...)
+	}
 	return cloned
 }
 

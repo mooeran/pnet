@@ -87,7 +87,9 @@ type HttpTunClientEntry struct {
 
 	// Socks5Proxy routes the connection to ServerURL through an upstream SOCKS5
 	// proxy. Accepts "host:port" or "socks5://[user:pass@]host:port".
-	Socks5Proxy string `yaml:"socks5_proxy,omitempty"`
+	Socks5Proxy string   `yaml:"socks5_proxy,omitempty"`
+	EdgePrefer  bool     `yaml:"edge_prefer,omitempty"`
+	EdgeIPs     []string `yaml:"edge_ips,omitempty"`
 	// EnableHTTP3 enables HTTP/3 with HTTP/2 or HTTP/1.1 fallback. It defaults
 	// to true when omitted.
 	EnableHTTP3       *bool  `yaml:"enable_http3,omitempty"`

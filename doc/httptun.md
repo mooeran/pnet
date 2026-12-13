@@ -55,7 +55,10 @@ httptun:
 | `request_timeout` | 客户端 | 默认 `20s`，限制 open 和 up 请求。主动 close 使用独立的 `3s` 超时。 |
 | `enable_http3` | 客户端 | HTTPS 默认在后台探测 HTTP/3，探测成功后优先使用。探测期间及不可用时由 TLS 协商 HTTP/2 或 HTTP/1.1。设为 `false` 可关闭 HTTP/3 探测。 |
 | `connection_sharing` | 客户端 | `session`（默认）为每个会话独立建连，`shared` 在会话之间复用连接。 |
-| `socks5_proxy` | 客户端 | 可填 `host:port` 或 `socks5://[user:pass@]host:port`，HTTPS 经 SOCKS5 协商 HTTP/2 或 HTTP/1.1。 |
+| `socks5_proxy` | 客户端 | 可填 `host:port` 或 `socks5://[user:pass@]host:port`，HTTPS 经 SOCKS5 协商 HTTP/2 或 HTTP/1.1。与 `edge_prefer` 互斥。 |
+| `edge_prefer` | 客户端 | 默认 `false`。要求 `server_url` 使用 HTTPS 域名。后台探测 Cloudflare 边缘 IPv4，TLS SNI 与 HTTP Host 保持原域名。探测要求 `HEAD {tunnel_path}/open` 能到达 pnet 并返回 405。 |
+| `edge_ips` | 客户端 | 可选，开启 `edge_prefer` 后可填最多 8 个 IPv4 地址。留空时，启动后后台直连 Cloudflare 公开接口，进程内只取一次 IPv4 网段列表，5 秒超时或拉取失败时使用内置 15 段。指定地址时直接探测这些地址，跳过网段拉取和抽样。两种情况下都加测系统 DNS 的 A 记录及当前地址。 |
+| 边缘 IP 的会话行为 | 客户端 | 探测期间可用系统 DNS 建连。`session` 会话建立时锁定当时的边缘 IP 或 DNS 路径，下行 GET 轮换和 HTTP/3 回落 TCP 沿用该选择。`shared` 模式在底层建连时取当前 IP，切换时关闭空闲连接。每 5 分钟复测，至少快 20 ms 才切换。非取消的业务 TCP 建连或 TLS 握手失败会使该 IP 冷却 3 分钟，新会话改用下一候选或系统 DNS。连续两个周期无新会话时清除选择并暂停探测，下次会话到来后后台恢复。 |
 
 `session` 模式下，HTTP/2 和 HTTP/3 的 open、up、下行 GET（包括轮换）和 close 共用会话的专属连接。每个会话单独握手，到 HTTP 入口的业务连接数等于活跃会话数。连接故障只影响所属会话。HTTP/1.1（含明文 HTTP）用专属长连接发送短 POST。入口回收空闲的短请求连接后，下一个短请求会重新建连，下行可继续传输。每次下行 GET 另建连接，以防 HTTP 客户端重放一次性 token。
 

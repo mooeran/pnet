@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -28,6 +27,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func (t *adaptiveHTTPTransport) newSessionClient(ctx context.Context, cancel context.CancelFunc, cfg ClientConfig) (*http.Client, func(), error) {
+	selection := t.edge.newSession()
 	server, err := url.Parse(cfg.ServerURL)
 	if err != nil {
 		return nil, nil, err
@@ -38,7 +38,7 @@ func (t *adaptiveHTTPTransport) newSessionClient(ctx context.Context, cancel con
 			return nil, nil, err
 		}
 		if t.selectHTTP3(req) {
-			rt, closeConn, err := t.dialSessionHTTP3(ctx, cancel, server, h3)
+			rt, closeConn, err := t.dialSessionHTTP3(ctx, cancel, server, h3, selection)
 			if err == nil {
 				return tunnelHTTPClient(rt), closeConn, nil
 			}
@@ -54,10 +54,10 @@ func (t *adaptiveHTTPTransport) newSessionClient(ctx context.Context, cancel con
 		}
 	}
 
-	rt, closeConn, err := t.dialSessionTCP(ctx, cancel, server, cfg.DialTimeout)
+	rt, closeConn, err := t.dialSessionTCP(ctx, cancel, server, cfg.DialTimeout, selection)
 	if err != nil {
 		if t.h3 != nil && ctx.Err() == nil {
-			t.retryHTTP3OnTCPFailure()
+			t.retryHTTP3OnTCPFailure(false)
 		}
 		return nil, nil, err
 	}
@@ -79,7 +79,7 @@ func sessionAddress(u *url.URL) (string, string) {
 	return host, net.JoinHostPort(host, port)
 }
 
-func (t *adaptiveHTTPTransport) dialSessionTCP(ctx context.Context, cancel context.CancelFunc, server *url.URL, timeout time.Duration) (http.RoundTripper, func(), error) {
+func (t *adaptiveHTTPTransport) dialSessionTCP(ctx context.Context, cancel context.CancelFunc, server *url.URL, timeout time.Duration, selection edgeSelection) (http.RoundTripper, func(), error) {
 	host, addr := sessionAddress(server)
 	dialCtx, cancelDial := context.WithTimeout(ctx, timeout)
 	defer cancelDial()
@@ -88,7 +88,7 @@ func (t *adaptiveHTTPTransport) dialSessionTCP(ctx context.Context, cancel conte
 		cfg.ServerName = host
 	}
 	cfg.NextProtos = []string{http2.NextProtoTLS, "http/1.1"}
-	conn, err := t.dialTCP(dialCtx, "tcp", addr, server.Scheme == "https", cfg)
+	conn, err := t.dialTCP(context.WithValue(dialCtx, dialOwnerKey{}, ctx), "tcp", addr, server.Scheme == "https", cfg, selection)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -108,21 +108,42 @@ func (t *adaptiveHTTPTransport) dialSessionTCP(ctx context.Context, cancel conte
 	}
 	cfg = cfg.Clone()
 	cfg.NextProtos = []string{"http/1.1"}
-	rt, closeConn := t.newSessionHTTP1(ctx, conn, cfg)
+	rt, closeConn := t.newSessionHTTP1(ctx, conn, cfg, selection)
 	return rt, closeConn, nil
 }
 
-func (t *adaptiveHTTPTransport) dialTCP(ctx context.Context, network, addr string, useTLS bool, cfg *tls.Config) (net.Conn, error) {
+type dialOwnerKey struct{}
+
+// net/http detaches the dial context from request cancellation so the socket
+// can serve another request. Keep the original context for failure reporting.
+func withDialOwner(req *http.Request) *http.Request {
+	ctx := req.Context()
+	return req.WithContext(context.WithValue(ctx, dialOwnerKey{}, ctx))
+}
+
+func (t *adaptiveHTTPTransport) dialTCP(ctx context.Context, network, addr string, useTLS bool, cfg *tls.Config, selection edgeSelection) (net.Conn, error) {
+	addr, selection = t.edge.dialAddress(addr, selection)
 	conn, err := t.base.DialContext(ctx, network, addr)
-	if err != nil || !useTLS {
-		return conn, err
+	if err == nil && useTLS {
+		tlsConn := tls.Client(conn, cfg)
+		tlsCtx, cancel := context.WithTimeout(ctx, t.base.TLSHandshakeTimeout)
+		err = tlsConn.HandshakeContext(tlsCtx)
+		cancel()
+		if err != nil {
+			_ = conn.Close()
+			conn = nil
+		} else {
+			conn = tlsConn
+		}
 	}
-	tlsConn := tls.Client(conn, cfg)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		_ = conn.Close()
-		return nil, err
+	if selection.ip.IsValid() && err != nil {
+		owner, ok := ctx.Value(dialOwnerKey{}).(context.Context)
+		if !ok {
+			owner = ctx
+		}
+		t.edge.failed(selection, err, owner)
 	}
-	return tlsConn, nil
+	return conn, err
 }
 
 // HTTP/2 can leave existing streams running after GOAWAY. Watch the connection
@@ -154,7 +175,7 @@ func watchSessionHTTP2(ctx context.Context, cancel context.CancelFunc, cc *http2
 	}
 }
 
-func (t *adaptiveHTTPTransport) newSessionHTTP1(ctx context.Context, conn net.Conn, cfg *tls.Config) (http.RoundTripper, func()) {
+func (t *adaptiveHTTPTransport) newSessionHTTP1(ctx context.Context, conn net.Conn, cfg *tls.Config, selection edgeSelection) (http.RoundTripper, func()) {
 	// The control transport stays available for /close after the data paths
 	// are canceled. Its pool is private to this session.
 	controlCtx, stopControl := context.WithCancel(context.Background())
@@ -174,7 +195,7 @@ func (t *adaptiveHTTPTransport) newSessionHTTP1(ctx context.Context, conn net.Co
 			stop := context.AfterFunc(lifetime, cancelDial)
 			defer stop()
 			defer cancelDial()
-			return t.dialTCP(dialCtx, network, addr, useTLS, cfg)
+			return t.dialTCP(dialCtx, network, addr, useTLS, cfg, selection)
 		}
 		return &http.Transport{
 			DisableCompression: true,
@@ -191,6 +212,9 @@ func (t *adaptiveHTTPTransport) newSessionHTTP1(ctx context.Context, conn net.Co
 	}
 	control, down := newTransport(controlCtx, false), newTransport(ctx, true)
 	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if selection.ip.IsValid() {
+				req = withDialOwner(req)
+			}
 			if req.Method == http.MethodGet {
 				return down.RoundTrip(req)
 			}
@@ -216,21 +240,14 @@ func (t *adaptiveHTTPTransport) sessionQUICTransport() (*quic.Transport, error) 
 	return t.sessionQUIC, nil
 }
 
-func (t *adaptiveHTTPTransport) dialSessionHTTP3(ctx context.Context, cancel context.CancelFunc, server *url.URL, h3 *http3.Transport) (http.RoundTripper, func(), error) {
+func (t *adaptiveHTTPTransport) dialSessionHTTP3(ctx context.Context, cancel context.CancelFunc, server *url.URL, h3 *http3.Transport, selection edgeSelection) (http.RoundTripper, func(), error) {
 	ctx, cancelDial := context.WithTimeout(ctx, t.probeTimeout)
 	defer cancelDial()
 	host, address := sessionAddress(server)
-	_, portText, _ := net.SplitHostPort(address)
-	port, err := strconv.Atoi(portText)
+	address, _ = t.edge.dialAddress(address, selection)
+	addr, err := resolveQUICAddress(ctx, address)
 	if err != nil {
 		return nil, nil, err
-	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(ips) == 0 {
-		return nil, nil, fmt.Errorf("no address for %s", host)
 	}
 	transport, err := t.sessionQUICTransport()
 	if err != nil {
@@ -254,8 +271,6 @@ func (t *adaptiveHTTPTransport) dialSessionHTTP3(ctx context.Context, cancel con
 	cfg.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
 		return http3GoAwayTrace{onFailure}
 	}
-	ip := preferredQUICIP(host, ips)
-	addr := &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}
 	conn, err := transport.Dial(ctx, addr, tlsConfig, cfg)
 	if err != nil {
 		markDead()
@@ -276,6 +291,45 @@ func (t *adaptiveHTTPTransport) dialSessionHTTP3(ctx context.Context, cancel con
 			_ = cc.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
 			markDead()
 		}, nil
+}
+
+type quicEdgeKey struct{}
+
+func (t *adaptiveHTTPTransport) dialSharedQUIC(ctx context.Context, address string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+	selection, ok := ctx.Value(quicEdgeKey{}).(edgeSelection)
+	if !ok {
+		selection = t.edge.sharedSelection(ctx)
+	}
+	address, _ = t.edge.dialAddress(address, selection)
+	addr, err := resolveQUICAddress(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	transport, err := t.sessionQUICTransport()
+	if err != nil {
+		return nil, err
+	}
+	return transport.DialEarly(ctx, addr, tlsCfg, cfg)
+}
+
+func resolveQUICAddress(ctx context.Context, address string) (*net.UDPAddr, error) {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	port, err := net.LookupPort("udp", portText)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no address for %s", host)
+	}
+	ip := preferredQUICIP(host, ips)
+	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
 }
 
 // Match the HTTP/3 probe's resolver policy, including IPv6 literals.

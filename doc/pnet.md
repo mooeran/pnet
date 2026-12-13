@@ -532,6 +532,14 @@ web_ui:
   session_ttl: "24h"
 ```
 
+### HTTP 隧道客户端边缘优选
+
+| `httptun.clients[]` 字段 | 说明 |
+| --- | --- |
+| `edge_prefer` | 默认关闭。开启时要求 `server_url` 使用 HTTPS 域名，并且 `socks5_proxy` 为空。探测的 `HEAD {tunnel_path}/open` 必须到达 pnet 并返回 405。TCP 和 QUIC 使用同一个优选 IP，TLS SNI 与 HTTP Host 保持原域名。 |
+| `edge_ips` | 可选，最多 8 个 IPv4 地址。开启优选且未配置地址时，进程启动后在后台直连 Cloudflare 公开接口拉取一次 IPv4 网段，5 秒超时或失败时使用内置 15 段。指定地址时跳过网段拉取和抽样。 |
+| `connection_sharing` | 默认为 `session`，每个会话在建立时锁定当时的边缘 IP 或 DNS 路径，下行轮换及 HTTP/3 回落 TCP 时继续使用。`shared` 在新建底层连接时读取当前边缘 IP。 |
+
 ### 下载当前可执行文件
 
 Web UI 开启后，`GET /api/v1/binary` 返回本进程正在运行的 pnet 可执行文件，不需要登录。

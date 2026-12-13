@@ -242,6 +242,9 @@ func cloneProxyConfig(cfg *config.Config) *config.Config {
 	cloned.HttpTun.Server = cfg.HttpTun.Server
 	cloned.HttpTun.Server.AllowTargets = append([]string(nil), cfg.HttpTun.Server.AllowTargets...)
 	cloned.HttpTun.Clients = append([]config.HttpTunClientEntry(nil), cfg.HttpTun.Clients...)
+	for i, client := range cfg.HttpTun.Clients {
+		cloned.HttpTun.Clients[i].EdgeIPs = append([]string(nil), client.EdgeIPs...)
+	}
 	cloned.Vpn = cfg.Vpn
 	if cfg.Vpn.AutoExcludeP2P != nil {
 		v := *cfg.Vpn.AutoExcludeP2P

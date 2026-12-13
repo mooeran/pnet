@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -90,6 +91,9 @@ func (c HttpTunClientEntry) Validate() error {
 	if err := validateHTTPTunServerURL(c.ServerURL); err != nil {
 		return fmt.Errorf("httptun.server_url: %w", err)
 	}
+	if err := ValidateHTTPTunEdge(c.ServerURL, c.Socks5Proxy, c.EdgePrefer, c.EdgeIPs); err != nil {
+		return fmt.Errorf("httptun.%w", err)
+	}
 	if strings.TrimSpace(c.TunnelPath) == "" {
 		return fmt.Errorf("httptun.tunnel_path is required for client role")
 	}
@@ -110,6 +114,33 @@ func (c HttpTunClientEntry) Validate() error {
 	}
 	if _, err := ParseHTTPTunDuration(c.RequestTimeout, 20*time.Second); err != nil {
 		return fmt.Errorf("httptun.request_timeout: %w", err)
+	}
+	return nil
+}
+
+// ValidateHTTPTunEdge checks the settings shared by YAML and direct clients.
+func ValidateHTTPTunEdge(serverURL, socks5Proxy string, enabled bool, ips []string) error {
+	if !enabled {
+		if len(ips) != 0 {
+			return fmt.Errorf("edge_ips requires edge_prefer")
+		}
+		return nil
+	}
+	if strings.TrimSpace(socks5Proxy) != "" {
+		return fmt.Errorf("edge_prefer cannot be used with socks5_proxy")
+	}
+	u, err := url.Parse(serverURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" ||
+		strings.HasPrefix(u.Host, "[") || net.ParseIP(strings.TrimSuffix(u.Hostname(), ".")) != nil {
+		return fmt.Errorf("edge_prefer requires an https server_url with a domain name")
+	}
+	if len(ips) > 8 {
+		return fmt.Errorf("edge_ips must contain at most 8 IPv4 addresses")
+	}
+	for _, raw := range ips {
+		if ip, err := netip.ParseAddr(raw); err != nil || !ip.Is4() {
+			return fmt.Errorf("edge_ips: %q is not an IPv4 address", raw)
+		}
 	}
 	return nil
 }

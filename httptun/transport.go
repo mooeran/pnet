@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"pnet/config"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -44,6 +48,11 @@ type adaptiveHTTPTransport struct {
 	closeOnce    sync.Once
 	sessionMode  bool
 	sessionQUIC  *quic.Transport
+	edge         *edgePreference
+
+	h3IdleMu    sync.Mutex
+	h3Active    int
+	h3CloseIdle bool
 
 	mu        sync.Mutex
 	useH3     bool
@@ -53,6 +62,9 @@ type adaptiveHTTPTransport struct {
 }
 
 func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
+	if err := config.ValidateHTTPTunEdge(cfg.ServerURL, cfg.Socks5Proxy, cfg.EdgePrefer, cfg.EdgeIPs); err != nil {
+		return nil, err
+	}
 	transport := &http.Transport{
 		DisableCompression:  true,
 		ForceAttemptHTTP2:   true,
@@ -93,8 +105,35 @@ func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
 	adaptive := &adaptiveHTTPTransport{
 		base: transport, down: down, h2: h2, sessionMode: cfg.ConnectionSharing == "session",
 	}
+	if cfg.EdgePrefer {
+		server, err := url.Parse(cfg.ServerURL)
+		if err != nil {
+			return nil, err
+		}
+		host, addr := sessionAddress(server)
+		adaptive.edge = &edgePreference{
+			host: host, address: addr, openURL: strings.TrimRight(cfg.ServerURL, "/") + tunnelBasePath(cfg.TunnelPath) + "/open",
+			ranges: &cloudflareEdgeRanges, cooldown: make(map[netip.Addr]time.Time), wake: make(chan uint64, 1),
+			onChange: func() {
+				adaptive.retryHTTP3OnTCPFailure(true)
+				adaptive.CloseIdleConnections()
+			},
+		}
+		for _, ip := range cfg.EdgeIPs {
+			adaptive.edge.fixed = append(adaptive.edge.fixed, netip.MustParseAddr(ip))
+		}
+		for _, tcp := range []*http.Transport{transport, down} {
+			tcp.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				tlsCfg := tcp.TLSClientConfig.Clone()
+				if tlsCfg.ServerName == "" {
+					tlsCfg.ServerName, _, _ = net.SplitHostPort(addr)
+				}
+				return adaptive.dialTCP(ctx, network, addr, true, tlsCfg, adaptive.edge.sharedSelection(ctx))
+			}
+		}
+	}
 	if cfg.http3Enabled() && strings.TrimSpace(cfg.Socks5Proxy) == "" && strings.HasPrefix(cfg.ServerURL, "https://") {
-		adaptive.h3 = &http3.Transport{
+		h3 := &http3.Transport{
 			DisableCompression: true,
 			QUICConfig: &quic.Config{
 				HandshakeIdleTimeout: cfg.DialTimeout,
@@ -102,6 +141,10 @@ func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
 				MaxIdleTimeout:       30 * time.Second,
 			},
 		}
+		if adaptive.edge != nil {
+			h3.Dial = adaptive.dialSharedQUIC
+		}
+		adaptive.h3 = h3
 		adaptive.probeTimeout = cfg.DialTimeout
 		adaptive.probeURL = strings.TrimRight(cfg.ServerURL, "/") + tunnelBasePath(cfg.TunnelPath) + "/open"
 		adaptive.probeCtx, adaptive.cancelProbe = context.WithCancel(context.Background())
@@ -148,6 +191,9 @@ func (h h2Download) roundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (t *adaptiveHTTPTransport) roundTripTCP(req *http.Request) (*http.Response, error) {
+	if t.edge != nil {
+		req = withDialOwner(req)
+	}
 	if req.Method != http.MethodGet {
 		return t.base.RoundTrip(req)
 	}
@@ -166,7 +212,7 @@ func (t *adaptiveHTTPTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	useH3 := t.selectHTTP3(req)
 	if useH3 {
-		resp, err := t.h3.RoundTrip(req)
+		resp, err := t.roundTripHTTP3(req)
 		if err != nil && req.Context().Err() == nil {
 			t.mu.Lock()
 			t.fallbackToTCP()
@@ -176,15 +222,67 @@ func (t *adaptiveHTTPTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	resp, err := t.roundTripTCP(req)
 	if err != nil && req.Context().Err() == nil {
-		t.retryHTTP3OnTCPFailure()
+		t.retryHTTP3OnTCPFailure(false)
 	}
 	return resp, err
 }
 
-func (t *adaptiveHTTPTransport) retryHTTP3OnTCPFailure() {
+func (t *adaptiveHTTPTransport) roundTripHTTP3(req *http.Request) (*http.Response, error) {
+	if t.edge == nil {
+		return t.h3.RoundTrip(req)
+	}
+	t.h3IdleMu.Lock()
+	t.h3Active++
+	t.h3IdleMu.Unlock()
+	resp, err := t.h3.RoundTrip(req)
+	if err != nil {
+		t.releaseHTTP3()
+	} else {
+		// quic-go counts the request only until it returns the response headers.
+		resp.Body = &activeHTTP3Body{ReadCloser: resp.Body, release: t.releaseHTTP3}
+	}
+	return resp, err
+}
+
+type activeHTTP3Body struct {
+	io.ReadCloser
+	once    sync.Once
+	release func()
+}
+
+func (b *activeHTTP3Body) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.release)
+	return err
+}
+
+func (t *adaptiveHTTPTransport) releaseHTTP3() {
+	t.h3IdleMu.Lock()
+	defer t.h3IdleMu.Unlock()
+	t.h3Active--
+	if t.h3Active == 0 && t.h3CloseIdle {
+		t.h3CloseIdle = false
+		t.h3.CloseIdleConnections()
+	}
+}
+
+func (t *adaptiveHTTPTransport) closeIdleHTTP3() {
+	if t.h3 == nil {
+		return
+	}
+	t.h3IdleMu.Lock()
+	defer t.h3IdleMu.Unlock()
+	if t.h3Active == 0 {
+		t.h3.CloseIdleConnections()
+	} else {
+		t.h3CloseIdle = true
+	}
+}
+
+func (t *adaptiveHTTPTransport) retryHTTP3OnTCPFailure(edgeChanged bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.useH3 && !t.probing {
+	if edgeChanged || !t.useH3 && !t.probing {
 		t.h3RetryAt = time.Time{}
 	}
 }
@@ -196,29 +294,33 @@ func (t *adaptiveHTTPTransport) selectHTTP3(req *http.Request) bool {
 		req.Method == http.MethodPost && req.URL.String() == t.probeURL &&
 		req.Context().Err() == nil && t.probeCtx.Err() == nil {
 		t.probing = true
-		t.probeWG.Go(t.probeHTTP3)
+		selection := t.edge.selection()
+		t.probeWG.Go(func() { t.probeHTTP3(selection) })
 	}
 	return t.useH3
 }
 
-func (t *adaptiveHTTPTransport) probeHTTP3() {
+func (t *adaptiveHTTPTransport) probeHTTP3(selection edgeSelection) {
 	ctx, cancel := context.WithTimeout(t.probeCtx, t.probeTimeout)
 	defer cancel()
+	if t.edge != nil {
+		ctx = context.WithValue(ctx, quicEdgeKey{}, selection)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, t.probeURL, nil)
 	if err == nil {
 		var resp *http.Response
-		resp, err = t.h3.RoundTrip(req)
+		resp, err = t.roundTripHTTP3(req)
 		if err == nil {
 			_ = resp.Body.Close()
 		}
 		if t.sessionMode {
-			t.h3.CloseIdleConnections()
+			t.closeIdleHTTP3()
 		}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.probing = false
-	if t.probeCtx.Err() != nil {
+	if t.probeCtx.Err() != nil || t.edge.selection() != selection {
 		return
 	}
 	if err != nil {
@@ -249,9 +351,7 @@ func (t *adaptiveHTTPTransport) CloseIdleConnections() {
 	t.base.CloseIdleConnections()
 	t.down.CloseIdleConnections()
 	t.h2.CloseIdleConnections()
-	if t.h3 != nil {
-		t.h3.CloseIdleConnections()
-	}
+	t.closeIdleHTTP3()
 }
 
 func (t *adaptiveHTTPTransport) stopProbe() {
@@ -260,12 +360,28 @@ func (t *adaptiveHTTPTransport) stopProbe() {
 	if t.cancelProbe != nil {
 		t.cancelProbe()
 	}
+	if t.edge != nil && t.edge.cancel != nil {
+		t.edge.cancel()
+	}
+}
+
+func (t *adaptiveHTTPTransport) startEdge(parent context.Context) {
+	if t.edge != nil {
+		ctx, cancel := context.WithCancel(parent)
+		t.mu.Lock()
+		t.edge.cancel = cancel
+		t.edge.wg.Go(func() { t.edge.run(ctx, t.base.TLSClientConfig) })
+		t.mu.Unlock()
+	}
 }
 
 func (t *adaptiveHTTPTransport) Close() {
 	t.closeOnce.Do(func() {
 		t.stopProbe()
 		t.probeWG.Wait()
+		if t.edge != nil {
+			t.edge.wg.Wait()
+		}
 		t.base.CloseIdleConnections()
 		t.down.CloseIdleConnections()
 		t.h2.CloseIdleConnections()

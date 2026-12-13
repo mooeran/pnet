@@ -27,6 +27,8 @@ type ClientConfig struct {
 	EnableHTTP3       *bool
 	ConnectionSharing string
 	Socks5Proxy       string
+	EdgePrefer        bool
+	EdgeIPs           []string
 	DialTimeout       time.Duration
 	RequestTimeout    time.Duration
 	MaxFrameSize      int
@@ -105,6 +107,9 @@ func (c *Client) Start(parent context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	c.listener, c.cancel = ln, cancel
+	if transport, ok := c.httpClient.Transport.(*adaptiveHTTPTransport); ok {
+		transport.startEdge(ctx)
+	}
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	c.wg.Go(func() {
 		defer stop()
@@ -161,6 +166,7 @@ func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
 	defer stop()
 
 	requests := c.clientRequests
+	openCtx := ctx
 	if c.cfg.ConnectionSharing == "session" {
 		transport := c.httpClient.Transport.(*adaptiveHTTPTransport)
 		client, closeConn, err := transport.newSessionClient(ctx, cancel, c.cfg)
@@ -169,9 +175,14 @@ func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
 		}
 		defer closeConn()
 		requests.httpClient = client
+	} else if transport, ok := c.httpClient.Transport.(*adaptiveHTTPTransport); ok && transport.edge != nil {
+		if !transport.edge.newSession().ip.IsValid() {
+			// Starting the scan can produce a result before /open dials.
+			openCtx = context.WithValue(ctx, sharedDNSKey{}, true)
+		}
 	}
 
-	x, err := requests.open(ctx)
+	x, err := requests.open(openCtx)
 	if err != nil {
 		return err
 	}
