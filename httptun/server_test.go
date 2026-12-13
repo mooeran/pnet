@@ -242,8 +242,9 @@ func TestWrongDownloadTokenDoesNotCloseSession(t *testing.T) {
 			}
 			clientState := clientSession{id: x.SessionID}
 			const uploaded = "upload survives"
-			body := appendFrame(authBody(t, x), FrameData, []byte(uploaded))
-			if err := c.sendUpload(t.Context(), clientState, 1, body); err != nil {
+			var body uploadBuffer
+			body.append(appendFrame(authBody(t, x), FrameData, []byte(uploaded)), minUploadSize)
+			if err := c.sendUpload(t.Context(), clientState, 1, &body); err != nil {
 				t.Fatal(err)
 			}
 			got := make([]byte, len(uploaded))
@@ -414,4 +415,37 @@ func TestDataExtendsIdleDeadline(t *testing.T) {
 	transfer(t, local, target, []byte("still open"))
 	requireClosed(t, target)
 	requireClosed(t, local)
+}
+
+func TestServerUploadTimeoutClosesStalledSession(t *testing.T) {
+	const timeout = 80 * time.Millisecond
+	h, _, target := pipeServer(t, ServerConfig{UploadTimeout: timeout})
+	x := openRaw(t, h, "target", "")
+	conn, err := net.Dial("tcp", strings.TrimPrefix(h.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	body := authBody(t, x)
+	header := fmt.Sprintf("POST /tun/up/%s/1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n",
+		x.SessionID, len(body)+HeaderSize+1)
+	start := time.Now()
+	if _, err := conn.Write(append([]byte(header), body...)); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the request socket open without supplying the rest of the body.
+	// If the configured deadline isn't applied, the target stays open.
+	if err := target.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := target.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("target received %d bytes and %v, want EOF", n, err)
+	}
+	if elapsed := time.Since(start); elapsed < timeout/2 {
+		t.Fatalf("server timed out too early: %v", elapsed)
+	}
+	postRaw(t, h, "/close/"+x.SessionID, nil, http.StatusNotFound)
 }

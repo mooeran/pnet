@@ -403,3 +403,98 @@ func TestClientDownloadWatchdogAllowsRotationGrace(t *testing.T) {
 	}
 	transfer(t, target, local, []byte("after rotation grace"))
 }
+
+func TestClientClosesSessionExceptOnNotFound(t *testing.T) {
+	for _, direction := range []string{"down", "up"} {
+		for _, status := range []int{http.StatusNotFound, http.StatusConflict} {
+			t.Run(direction+"/"+http.StatusText(status), func(t *testing.T) {
+				var closes atomic.Int32
+				h, ln := tcpSession(t, ServerConfig{}, func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						switch {
+						case strings.HasPrefix(r.URL.Path, "/tun/"+direction+"/"):
+							w.WriteHeader(status)
+						case strings.HasPrefix(r.URL.Path, "/tun/close/"):
+							closes.Add(1)
+							next.ServeHTTP(w, r)
+						default:
+							next.ServeHTTP(w, r)
+						}
+					})
+				})
+				c := newTestClient(t, h, ln.Addr().String(), 0)
+				local := localTunnel(t, c)
+				if direction == "up" {
+					_, _ = local.Write([]byte("trigger upload"))
+				}
+				if _, err := local.Read(make([]byte, 1)); err != io.EOF {
+					t.Fatalf("local connection didn't close: %v", err)
+				}
+				c.Close()
+				want := int32(1)
+				if status == http.StatusNotFound {
+					want = 0
+				}
+				if got := closes.Load(); got != want {
+					t.Fatalf("close requests = %d, want %d", got, want)
+				}
+			})
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+type closeResponse struct {
+	ctx    context.Context
+	stall  bool
+	read   int
+	closed bool
+}
+
+func (r *closeResponse) Read(p []byte) (int, error) {
+	if r.stall {
+		<-r.ctx.Done()
+		return 0, r.ctx.Err()
+	}
+	r.read += len(p)
+	return len(p), nil
+}
+
+func (r *closeResponse) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestCloseSessionDeadlineAndBoundedDrain(t *testing.T) {
+	for _, requestTimeout := range []time.Duration{time.Millisecond, time.Minute} {
+		t.Run(requestTimeout.String(), func(t *testing.T) {
+			body := &closeResponse{stall: requestTimeout == time.Minute}
+			c := &Client{
+				cfg: ClientConfig{ServerURL: "http://example.test", TunnelPath: "/tun", RequestTimeout: requestTimeout},
+				httpClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					deadline, ok := r.Context().Deadline()
+					if remaining := time.Until(deadline); !ok || remaining < 2500*time.Millisecond || remaining > 3*time.Second {
+						t.Fatalf("close timeout = %v, want 3s", remaining)
+					}
+					body.ctx = r.Context()
+					return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+				})},
+			}
+			start := time.Now()
+			c.closeSession(clientSession{id: "test", secret: make([]byte, secretSize)})
+			if !body.closed {
+				t.Fatal("close response body left open")
+			}
+			if body.stall {
+				if elapsed := time.Since(start); elapsed < 2500*time.Millisecond || elapsed > 4*time.Second {
+					t.Fatalf("stalled close took %v, want about 3s", elapsed)
+				}
+			} else if body.read != controlBodyLimit {
+				t.Fatalf("drained %d bytes, want %d", body.read, controlBodyLimit)
+			}
+		})
+	}
+}

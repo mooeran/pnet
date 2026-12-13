@@ -452,7 +452,7 @@ reverse_proxy:
 virtual_network:
   buffer_size: 262144
 
-# HTTP 隧道客户端（HTTP/3 默认开启；不可用时自动回退 HTTP/1.1）
+# HTTP 隧道客户端（HTTPS 默认后台探测 HTTP/3，其余请求由 TLS 协商 HTTP/2 或 HTTP/1.1）
 httptun:
   enabled: true
   clients:
@@ -465,7 +465,8 @@ httptun:
       # 上行 POST 请求体上限，默认 1 MiB。
       max_upload_size: 1048576
 
-# httptun 服务端可设 max_upload_size 与 rotate_interval（默认 75s）。
+# httptun 服务端可设 max_upload_size、rotate_interval（默认 75s）与 upload_timeout。
+# upload_timeout 默认 20s，大于零且不超过 10m，限制 AUTH 校验通过后读取剩余上行请求体。
 # 客户端上行取两端 max_upload_size 的较小值。
 
 # SNI TCP 代理（根据 TLS SNI 路由）

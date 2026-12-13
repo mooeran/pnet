@@ -9,46 +9,53 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/idna"
 	"golang.org/x/net/proxy"
 )
 
 const (
-	httpTransportUnknown int32 = iota
-	httpTransportH3
-	httpTransportH1
-
 	http3RetryInitial = 30 * time.Second
 	http3RetryMax     = 10 * time.Minute
 )
 
+type http3Transport interface {
+	http.RoundTripper
+	CloseIdleConnections()
+	Close() error
+}
+
 type adaptiveHTTPTransport struct {
-	h1           *http.Transport
-	h1Down       *http.Transport
-	h3           *http3.Transport
+	base         *http.Transport
+	down         *http.Transport
+	h2           *http2.Transport
+	h3           http3Transport
 	probeTimeout time.Duration
 	probeURL     string
-	mode         atomic.Int32
-	h3RetryAt    atomic.Int64
-	h3Backoff    atomic.Int64
-	probeMu      sync.Mutex
-	retryMu      sync.Mutex
+	probeCtx     context.Context
+	cancelProbe  context.CancelFunc
+	probeWG      sync.WaitGroup
+	closeOnce    sync.Once
+
+	mu        sync.Mutex
+	useH3     bool
+	probing   bool
+	h3RetryAt time.Time
+	h3Backoff time.Duration
 }
 
 func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
 	transport := &http.Transport{
-		// Keep-alive reduces connection overhead and helps with rate limiting.
 		DisableCompression:  true,
-		MaxIdleConns:        10,
-		MaxIdleConnsPerHost: 2,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: cfg.DialTimeout,
-		// Keep HTTP/2 disabled. HTTPS falls back from HTTP/3 to HTTP/1.1.
-		TLSNextProto: make(map[string]func(string, *tls.Conn) http.RoundTripper),
 	}
 	if strings.TrimSpace(cfg.Socks5Proxy) != "" {
 		dialContext, err := socks5DialContext(cfg.Socks5Proxy, cfg.DialTimeout)
@@ -59,18 +66,33 @@ func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
 	} else {
 		transport.DialContext = (&net.Dialer{Timeout: cfg.DialTimeout}).DialContext
 	}
+	h2, err := http2.ConfigureTransports(transport)
+	if err != nil {
+		return nil, err
+	}
 	down := transport.Clone()
-	// net/http may replay a GET sent on a reused socket if it loses the
-	// response before headers. Down URLs contain single-use tokens.
+	// A fresh HTTP/1 socket prevents net/http from replaying a token-bearing
+	// GET. If ALPN selects h2, the upgrade callback feeds the shared pool,
+	// whose keep-alive policy belongs to transport, not down.
 	down.DisableKeepAlives = true
-	adaptive := &adaptiveHTTPTransport{h1: transport, h1Down: down}
-	if cfg.http3Enabled() && strings.TrimSpace(cfg.Socks5Proxy) == "" {
+	upgrade := down.TLSNextProto[http2.NextProtoTLS]
+	down.TLSNextProto[http2.NextProtoTLS] = func(authority string, conn *tls.Conn) http.RoundTripper {
+		rt := upgrade(authority, conn)
+		if rt != h2 {
+			return rt
+		}
+		return h2Download{h2.ConnPool}
+	}
+
+	adaptive := &adaptiveHTTPTransport{base: transport, down: down, h2: h2}
+	if cfg.http3Enabled() && strings.TrimSpace(cfg.Socks5Proxy) == "" && strings.HasPrefix(cfg.ServerURL, "https://") {
 		adaptive.h3 = &http3.Transport{
 			DisableCompression: true,
 			QUICConfig:         &quic.Config{HandshakeIdleTimeout: cfg.DialTimeout},
 		}
 		adaptive.probeTimeout = cfg.DialTimeout
 		adaptive.probeURL = strings.TrimRight(cfg.ServerURL, "/") + tunnelBasePath(cfg.TunnelPath) + "/open"
+		adaptive.probeCtx, adaptive.cancelProbe = context.WithCancel(context.Background())
 	}
 	return &http.Client{
 		Transport:     adaptive,
@@ -82,97 +104,152 @@ func (c ClientConfig) http3Enabled() bool {
 	return c.EnableHTTP3 == nil || *c.EnableHTTP3
 }
 
-func (t *adaptiveHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	h1 := t.h1
-	if req.Method == http.MethodGet {
-		h1 = t.h1Down
-	}
-	if t.h3 == nil || req.URL.Scheme != "https" {
-		return h1.RoundTrip(req)
-	}
-	if t.selectTransport(req) != httpTransportH3 {
-		resp, err := h1.RoundTrip(req)
-		if err != nil {
-			t.mode.CompareAndSwap(httpTransportH1, httpTransportUnknown)
-			t.h3RetryAt.Store(0)
-		}
-		return resp, err
-	}
+// Use a single h2 stream attempt for a down token, bypassing the HTTP/2
+// transport's retry loop. A pool miss occurs before any request is sent.
+type h2Download struct{ pool http2.ClientConnPool }
 
-	resp, err := t.h3.RoundTrip(req)
-	if err != nil {
-		t.fallbackToHTTP1()
+func (h h2Download) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := h.roundTrip(req)
+	if err == http2.ErrNoCachedConn {
+		return nil, fmt.Errorf("negotiated HTTP/2 connection unavailable")
 	}
 	return resp, err
 }
 
-func (t *adaptiveHTTPTransport) selectTransport(req *http.Request) int32 {
-	mode := t.mode.Load()
-	if req.URL.String() != t.probeURL || mode == httpTransportH3 {
-		return mode
+func (h h2Download) roundTrip(req *http.Request) (*http.Response, error) {
+	host, port := req.URL.Hostname(), req.URL.Port()
+	if ascii, err := idna.ToASCII(host); err == nil {
+		host = ascii
 	}
-	if mode == httpTransportH1 && time.Now().UnixNano() < t.h3RetryAt.Load() {
-		return mode
+	if port == "" {
+		port = "443"
 	}
-	return t.probeHTTP3(req)
+	conn, err := h.pool.GetClientConn(req, net.JoinHostPort(host, port))
+	if err != nil {
+		return nil, err
+	}
+	return conn.RoundTrip(req)
 }
 
-func (t *adaptiveHTTPTransport) probeHTTP3(req *http.Request) int32 {
-	t.probeMu.Lock()
-	defer t.probeMu.Unlock()
-	mode := t.mode.Load()
-	if mode == httpTransportH3 {
-		return mode
+func (t *adaptiveHTTPTransport) roundTripTCP(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet {
+		return t.base.RoundTrip(req)
 	}
-	if mode == httpTransportH1 && time.Now().UnixNano() < t.h3RetryAt.Load() {
-		return mode
-	}
-
-	ctx, cancel := context.WithTimeout(req.Context(), t.probeTimeout)
-	defer cancel()
-	probe, err := http.NewRequestWithContext(ctx, http.MethodHead, t.probeURL, nil)
-	if err != nil {
-		return httpTransportH1
-	}
-
-	resp, err := t.h3.RoundTrip(probe)
-	if err != nil {
-		t.fallbackToHTTP1()
-		return httpTransportH1
-	}
-	_ = resp.Body.Close()
-	t.h3Backoff.Store(0)
-	t.h3RetryAt.Store(0)
-	t.mode.Store(httpTransportH3)
-	return httpTransportH3
-}
-
-func (t *adaptiveHTTPTransport) fallbackToHTTP1() {
-	t.retryMu.Lock()
-	defer t.retryMu.Unlock()
-	now := time.Now()
-	if t.mode.Swap(httpTransportH1) == httpTransportH1 && now.UnixNano() < t.h3RetryAt.Load() {
-		return
-	}
-	backoff := time.Duration(t.h3Backoff.Load())
-	if backoff <= 0 {
-		backoff = http3RetryInitial
-	} else {
-		backoff *= 2
-		if backoff > http3RetryMax {
-			backoff = http3RetryMax
+	if req.URL.Scheme == "https" {
+		resp, err := (h2Download{t.h2.ConnPool}).roundTrip(req)
+		if err != http2.ErrNoCachedConn {
+			return resp, err
 		}
 	}
-	t.h3Backoff.Store(int64(backoff))
-	t.h3RetryAt.Store(now.Add(backoff).UnixNano())
+	return t.down.RoundTrip(req)
+}
+
+func (t *adaptiveHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.h3 == nil || req.URL.Scheme != "https" {
+		return t.roundTripTCP(req)
+	}
+	useH3 := t.selectHTTP3(req)
+	if useH3 {
+		resp, err := t.h3.RoundTrip(req)
+		if err != nil && req.Context().Err() == nil {
+			t.mu.Lock()
+			t.fallbackToTCP()
+			t.mu.Unlock()
+		}
+		return resp, err
+	}
+	resp, err := t.roundTripTCP(req)
+	if err != nil && req.Context().Err() == nil {
+		t.mu.Lock()
+		if !t.useH3 && !t.probing {
+			t.h3RetryAt = time.Time{}
+		}
+		t.mu.Unlock()
+	}
+	return resp, err
+}
+
+func (t *adaptiveHTTPTransport) selectHTTP3(req *http.Request) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.useH3 && !t.probing && !time.Now().Before(t.h3RetryAt) &&
+		req.Method == http.MethodPost && req.URL.String() == t.probeURL &&
+		req.Context().Err() == nil && t.probeCtx.Err() == nil {
+		t.probing = true
+		t.probeWG.Go(t.probeHTTP3)
+	}
+	return t.useH3
+}
+
+func (t *adaptiveHTTPTransport) probeHTTP3() {
+	ctx, cancel := context.WithTimeout(t.probeCtx, t.probeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, t.probeURL, nil)
+	if err == nil {
+		var resp *http.Response
+		resp, err = t.h3.RoundTrip(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.probing = false
+	if t.probeCtx.Err() != nil {
+		return
+	}
+	if err != nil {
+		t.fallbackToTCP()
+		return
+	}
+	t.h3Backoff = 0
+	t.h3RetryAt = time.Time{}
+	t.useH3 = true
+}
+
+// fallbackToTCP requires mu.
+func (t *adaptiveHTTPTransport) fallbackToTCP() {
+	now := time.Now()
+	if !t.useH3 && now.Before(t.h3RetryAt) {
+		return
+	}
+	t.useH3 = false
+	if t.h3Backoff == 0 {
+		t.h3Backoff = http3RetryInitial
+	} else {
+		t.h3Backoff = min(t.h3Backoff*2, http3RetryMax)
+	}
+	t.h3RetryAt = now.Add(t.h3Backoff)
 }
 
 func (t *adaptiveHTTPTransport) CloseIdleConnections() {
-	t.h1.CloseIdleConnections()
-	t.h1Down.CloseIdleConnections()
+	t.base.CloseIdleConnections()
+	t.down.CloseIdleConnections()
+	t.h2.CloseIdleConnections()
 	if t.h3 != nil {
 		t.h3.CloseIdleConnections()
 	}
+}
+
+func (t *adaptiveHTTPTransport) stopProbe() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cancelProbe != nil {
+		t.cancelProbe()
+	}
+}
+
+func (t *adaptiveHTTPTransport) Close() {
+	t.closeOnce.Do(func() {
+		t.stopProbe()
+		t.probeWG.Wait()
+		t.base.CloseIdleConnections()
+		t.down.CloseIdleConnections()
+		t.h2.CloseIdleConnections()
+		if t.h3 != nil {
+			_ = t.h3.Close()
+		}
+	})
 }
 
 // socks5DialContext builds a DialContext that connects through an upstream

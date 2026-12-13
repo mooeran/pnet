@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestHttpTunConfigValidateServer(t *testing.T) {
 	cfg := HttpTunConfig{
@@ -186,5 +190,39 @@ func TestHttpTunUploadSizeAndTimeouts(t *testing.T) {
 	server.RotateInterval, client.RequestTimeout = "0s", "-1s"
 	if server.Validate() == nil || client.Validate() == nil {
 		t.Fatal("expected invalid duration to fail")
+	}
+}
+
+func TestHTTPTunUploadTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"", 20 * time.Second},
+		{"40ms", 40 * time.Millisecond},
+		{"10m", 10 * time.Minute},
+		{"0s", 0},
+		{"-1s", 0},
+		{"malformed", 0},
+		{"10m1ns", 0},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			cfg := HttpTunServerConfig{
+				Listen: "127.0.0.1:8080", TunnelPath: "/tun", AllowTargets: []string{"target"}, UploadTimeout: tc.raw,
+			}
+			err := cfg.Validate()
+			if tc.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "httptun.upload_timeout") {
+					t.Fatalf("expected upload_timeout validation error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := cfg.ParseUploadTimeout(); err != nil || got != tc.want {
+				t.Fatalf("timeout = %v, %v; want %v", got, err, tc.want)
+			}
+		})
 	}
 }

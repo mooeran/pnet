@@ -18,6 +18,7 @@ httptun:
       - 127.0.0.1:5432
     rotate_interval: 75s
     max_upload_size: 1048576
+    upload_timeout: 20s
     session_idle_timeout: 180s
 ```
 
@@ -49,9 +50,12 @@ httptun:
 | `rotate_interval` | 服务端 | 每条下行 GET 的轮换周期，默认 `75s`。 |
 | `session_idle_timeout` | 服务端 | 无 DATA 业务字节的会话超时，默认 `180s`。 |
 | `max_sessions` | 服务端 | 并发会话上限，默认 512。 |
-| `request_timeout` | 客户端 | 默认 `20s`，仅限制 open、up 和 close 短请求。 |
-| `enable_http3` | 客户端 | HTTPS 默认探测 HTTP/3，不可用时用 HTTP/1.1。设为 `false` 可直接使用 HTTP/1.1。 |
-| `socks5_proxy` | 客户端 | 可填 `host:port` 或 `socks5://[user:pass@]host:port`，经 SOCKS5 使用 HTTP/1.1。 |
+| `upload_timeout` | 服务端 | 默认 `20s`，范围大于零且不超过 `10m`，限制 AUTH 校验通过后读取剩余上行请求体的时间。 |
+| `request_timeout` | 客户端 | 默认 `20s`，限制 open 和 up 请求。主动 close 使用独立的 `3s` 超时。 |
+| `enable_http3` | 客户端 | HTTPS 默认在后台探测 HTTP/3，探测成功后优先使用。探测期间及不可用时由 TLS 协商 HTTP/2 或 HTTP/1.1。设为 `false` 可关闭 HTTP/3 探测。 |
+| `socks5_proxy` | 客户端 | 可填 `host:port` 或 `socks5://[user:pass@]host:port`，HTTPS 经 SOCKS5 协商 HTTP/2 或 HTTP/1.1。 |
+
+HTTP/2 下行 GET 与短 POST 可复用同一条 TLS 连接，HTTP/1.1 为每条下行 GET 建立新连接。服务端限制请求头读取时间为 10 秒，空闲 HTTP 连接保留 120 秒。
 
 服务端只在上行 POST 在途时缓存请求体，每会话限一个，上行请求体容量约为 `max_sessions × max_upload_size`。估算进程内存时还需计入下行每条活跃 GET 的帧缓冲、未知长度请求体扩容时的临时分配、连接与代理开销。
 
@@ -79,6 +83,6 @@ httptun:
 
 - 每会话只接受一条下行 GET。首次绑定限 10 秒。服务端先发送响应头并 flush，再发送 PING。此后逐帧 flush，空闲时每 15 秒发 PING。响应为 `application/octet-stream`，带 `Cache-Control: no-store, no-transform` 和 `X-Accel-Buffering: no`。
 - 轮换到点后，服务端在帧边界暂停读取 target。已读尾帧和 ROTATE 共用至多 5 秒的轮换写入窗口。客户端读到完整 ROTATE 并确认旧 HTTP body 正常结束后，用新令牌接续。服务端等待最多 5 秒，等待期间由 TCP 或 VirtConn 提供背压。令牌不匹配的 GET 返回 409，原会话继续运行。携带当前令牌的重复 GET 或错过绑定期限会终止会话。
-- 上行读到首字节后最多合批 2 毫秒，达到请求大小上限或遇到 FIN 就发送。客户端等 ACK 时暂停读取本地。服务端完整校验请求体和序号后才向 target 写入，成功后发送 ACK。普通帧写入超时为 10 秒。单个上行 POST 从发送到读完 ACK 也受客户端 `request_timeout` 限制，写 target 过慢导致请求超时会关闭整个会话。
-- 任一路异常都会拆除会话。客户端关闭本地连接并尝试主动关闭服务端会话。下行从发出首条 GET 起，连续 3 个 PING 间隔未收到完整帧即关闭。收到 ROTATE 后额外计入一次轮换宽限，直到下一条 GET 收到 PING。上传序号不会重试，下行仅按计划轮换。FIN 只关闭该方向的写端，另一方向可继续传输。下行 FIN 后停止轮换，两端 FIN 和最后的 ACK 发送后回收会话。
+- 上行最多一个 POST 在途。等待 ACK 时客户端最多预读一批，满后向本地连接施加反压。ACK 到达时已有数据就立即发，空槽从读到首字节起最多合批 2 毫秒。每会话两个上行批次缓冲合计最多占用两倍生效的 `max_upload_size`。服务端完整校验请求体和序号后才向 target 写入，成功后发送 ACK。普通帧写入超时为 10 秒。单个上行 POST 从发送到读完 ACK 受客户端 `request_timeout` 限制，写 target 过慢导致请求超时会关闭整个会话。
+- 任一路异常都会拆除会话。客户端关闭本地连接，除非已收到表示会话不存在的 404，否则会尝试主动关闭服务端会话。下行从发出首条 GET 起，连续 3 个 PING 间隔未收到完整帧即关闭。收到 ROTATE 后额外计入一次轮换宽限，直到下一条 GET 收到 PING。上传序号不会重试，下行仅按计划轮换。FIN 只关闭该方向的写端，另一方向可继续传输。下行 FIN 后停止轮换，两端 FIN 和最后的 ACK 发送后回收会话。
 - 只有 DATA 字节刷新空闲计时，PING、ROTATE、ACK、FIN 和空闲的 POST 间隔都不会延长会话。

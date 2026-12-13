@@ -70,6 +70,7 @@ type HttpTunServerConfig struct {
 	MaxFrameSize       int    `yaml:"max_frame_size,omitempty"`
 	MaxSessions        int    `yaml:"max_sessions,omitempty"`
 	DialTimeout        string `yaml:"dial_timeout,omitempty"`    // Default: 8s.
+	UploadTimeout      string `yaml:"upload_timeout,omitempty"`  // Default: 20s.
 	RotateInterval     string `yaml:"rotate_interval,omitempty"` // Default: 75s.
 	MaxUploadSize      int    `yaml:"max_upload_size,omitempty"` // Default: 1 MiB.
 }
@@ -87,8 +88,8 @@ type HttpTunClientEntry struct {
 	// Socks5Proxy routes the connection to ServerURL through an upstream SOCKS5
 	// proxy. Accepts "host:port" or "socks5://[user:pass@]host:port".
 	Socks5Proxy string `yaml:"socks5_proxy,omitempty"`
-	// EnableHTTP3 enables HTTP/3 with automatic HTTP/1.1 fallback. It defaults
-	// to true when omitted; set it to false to force HTTP/1.1.
+	// EnableHTTP3 enables HTTP/3 with HTTP/2 or HTTP/1.1 fallback. It defaults
+	// to true when omitted.
 	EnableHTTP3 *bool `yaml:"enable_http3,omitempty"`
 
 	MaxFrameSize   int    `yaml:"max_frame_size,omitempty"`

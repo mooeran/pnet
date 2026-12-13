@@ -41,6 +41,7 @@ type ServerConfig struct {
 	MaxUploadSize      int
 	MaxSessions        int
 	DialTimeout        time.Duration
+	UploadTimeout      time.Duration
 	RotateInterval     time.Duration
 	Dialer             ContextDialer
 
@@ -105,6 +106,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 8 * time.Second
+	}
+	if cfg.UploadTimeout == 0 {
+		cfg.UploadTimeout = shortReadTimeout
+	}
+	if cfg.UploadTimeout < 0 || cfg.UploadTimeout > 10*time.Minute {
+		return nil, fmt.Errorf("upload timeout must be > 0 and <= 10m")
 	}
 	if cfg.RotateInterval <= 0 {
 		cfg.RotateInterval = 75 * time.Second
@@ -362,12 +369,15 @@ func (s *Server) handleUp(w http.ResponseWriter, r *http.Request, x *session, ra
 	defer func() {
 		x.finishUpload(finishes, success)
 	}()
+	_ = rc.SetReadDeadline(time.Now().Add(s.cfg.UploadTimeout))
 	stopRead := watch(x.ctx, func() { _ = rc.SetReadDeadline(time.Now()) })
 	defer stopRead()
 	stopRequest := watch(r.Context(), x.close)
 	defer stopRequest()
 	body, err := readUploadBody(r, s.cfg.MaxUploadSize)
-	stopRead()
+	if stopRead() && err == nil {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 	if err != nil {
 		var oversized *http.MaxBytesError
 		if errors.As(err, &oversized) {

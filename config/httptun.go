@@ -58,10 +58,21 @@ func (c HttpTunServerConfig) Validate() error {
 	if _, err := ParseHTTPTunDuration(c.DialTimeout, 8*time.Second); err != nil {
 		return fmt.Errorf("httptun.dial_timeout: %w", err)
 	}
+	if _, err := c.ParseUploadTimeout(); err != nil {
+		return fmt.Errorf("httptun.upload_timeout: %w", err)
+	}
 	if _, err := ParseHTTPTunDuration(c.RotateInterval, 75*time.Second); err != nil {
 		return fmt.Errorf("httptun.rotate_interval: %w", err)
 	}
 	return nil
+}
+
+func (c HttpTunServerConfig) ParseUploadTimeout() (time.Duration, error) {
+	timeout, err := ParseHTTPTunDuration(c.UploadTimeout, 20*time.Second)
+	if err == nil && timeout > 10*time.Minute {
+		return 0, fmt.Errorf("must be <= 10m")
+	}
+	return timeout, err
 }
 
 func (c HttpTunClientEntry) Validate() error {

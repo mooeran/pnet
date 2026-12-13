@@ -47,6 +47,12 @@ func TestStartHttpTunServerSupportsH2C(t *testing.T) {
 	}
 	defer svc.close()
 
+	if srv := svc.serverHTTP; srv.ReadHeaderTimeout != 10*time.Second || srv.IdleTimeout != 120*time.Second ||
+		srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
+		t.Fatalf("unexpected HTTP timeouts: header=%v idle=%v read=%v write=%v",
+			srv.ReadHeaderTimeout, srv.IdleTimeout, srv.ReadTimeout, srv.WriteTimeout)
+	}
+
 	client := &http.Client{Transport: &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, network, addr)

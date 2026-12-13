@@ -59,6 +59,11 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			cancel()
 			return nil, err
 		}
+		uploadTimeout, err := cfg.Server.ParseUploadTimeout()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
 
 		h, err := httptun.NewServer(httptun.ServerConfig{
 			TunnelPath:         cfg.Server.TunnelPath,
@@ -70,6 +75,7 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			RotateInterval:     rotateInterval,
 			MaxSessions:        cfg.Server.MaxSessions,
 			DialTimeout:        dialTimeout,
+			UploadTimeout:      uploadTimeout,
 			Dialer:             NetDialerWithTimeout(dialTimeout),
 		})
 		if err != nil {
@@ -95,7 +101,12 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 		protocols := new(http.Protocols)
 		protocols.SetHTTP1(true)
 		protocols.SetUnencryptedHTTP2(true)
-		httpSrv := &http.Server{Handler: router, Protocols: protocols}
+		httpSrv := &http.Server{
+			Handler:           router,
+			Protocols:         protocols,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
 		svc.serverHandler = h
 		svc.serverListener = ln
 		svc.serverHTTP = httpSrv
@@ -147,6 +158,7 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			return nil, fmt.Errorf("create httptun client[%d]: %w", i, err)
 		}
 		if err := client.Start(svcCtx); err != nil {
+			client.Close()
 			svc.close()
 			cancel()
 			return nil, fmt.Errorf("start httptun client[%d]: %w", i, err)

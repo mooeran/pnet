@@ -3,7 +3,6 @@ package httptun
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,8 +10,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -132,8 +129,16 @@ func (c *Client) Close() {
 		c.listener = nil
 	}
 	c.mu.Unlock()
+	transport, ok := c.httpClient.Transport.(*adaptiveHTTPTransport)
+	if ok {
+		transport.stopProbe()
+	}
 	c.wg.Wait()
-	c.httpClient.CloseIdleConnections()
+	if ok {
+		transport.Close()
+	} else {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
@@ -152,13 +157,19 @@ func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
 	go func() { done <- c.upload(ctx, local, x) }()
 	go func() { done <- c.download(ctx, local, x) }()
 	var failure error
+	missing := false
 	for range 2 {
-		if err := <-done; err != nil && failure == nil {
+		err := <-done
+		var status *sessionStatusError
+		missing = missing || errors.As(err, &status) && status.status == http.StatusNotFound
+		if err != nil && failure == nil {
 			failure = err
 			cancel()
 			_ = local.Close()
-			c.closeSession(x)
 		}
+	}
+	if failure != nil && !missing {
+		c.closeSession(x)
 	}
 	return failure
 }
@@ -168,11 +179,16 @@ func (c *Client) endpoint(path string) string {
 }
 
 func (c *Client) post(ctx context.Context, path, contentType string, body []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(path), bytes.NewReader(body))
+	return c.postBody(ctx, path, contentType, bytes.NewReader(body), len(body))
+}
+
+func (c *Client) postBody(ctx context.Context, path, contentType string, body io.Reader, size int) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(path), body)
 	if err != nil {
 		return nil, fmt.Errorf("invalid POST endpoint")
 	}
 	req.GetBody = nil // Each POST can change session state.
+	req.ContentLength = int64(size)
 	req.Header.Set("Content-Type", contentType)
 	return c.httpClient.Do(req)
 }
@@ -223,100 +239,27 @@ func (c *Client) open(parent context.Context) (clientSession, error) {
 	return x, nil
 }
 
+const closeSessionTimeout = 3 * time.Second
+
+type sessionStatusError struct {
+	direction string
+	status    int
+}
+
+func (e *sessionStatusError) Error() string {
+	return fmt.Sprintf("%s status %d", e.direction, e.status)
+}
+
 func (c *Client) closeSession(x clientSession) {
-	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RequestTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), closeSessionTimeout)
 	defer cancel()
 	body := appendFrame(nil, FrameAuth, x.secret)
 	body = appendFrame(body, FrameRST, nil)
 	resp, err := c.post(ctx, "/close/"+x.id, "application/octet-stream", body)
 	if err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, controlBodyLimit))
 		_ = resp.Body.Close()
 	}
-}
-
-func (c *Client) upload(ctx context.Context, local net.Conn, x clientSession) error {
-	auth := appendFrame(nil, FrameAuth, x.secret)
-	body := make([]byte, len(auth), min(4096, x.uploadSize))
-	copy(body, auth)
-	buf := make([]byte, min(x.upFrameSize, x.uploadSize-len(auth)-HeaderSize))
-	for seq := uint64(1); ; seq++ {
-		body = body[:len(auth)]
-		fin := false
-		var batchUntil time.Time
-		for space := x.uploadSize - len(body) - HeaderSize; space > 0; space = x.uploadSize - len(body) - HeaderSize {
-			if !batchUntil.IsZero() && !time.Now().Before(batchUntil) {
-				break
-			}
-			n, err := local.Read(buf[:min(len(buf), space)])
-			if n > 0 {
-				if batchUntil.IsZero() && err == nil {
-					batchUntil = time.Now().Add(x.coalesce)
-					if err := local.SetReadDeadline(batchUntil); err != nil {
-						return err
-					}
-				}
-				body = growBatch(body, HeaderSize+n, x.uploadSize)
-				body = appendFrame(body, FrameData, buf[:n])
-			}
-			if err == io.EOF {
-				fin = true
-				break
-			}
-			if err != nil {
-				if !batchUntil.IsZero() && errors.Is(err, os.ErrDeadlineExceeded) {
-					break
-				}
-				return fmt.Errorf("read local upload: %w", err)
-			}
-		}
-		if !batchUntil.IsZero() {
-			if err := local.SetReadDeadline(time.Time{}); err != nil {
-				return err
-			}
-		}
-		finInBatch := fin && len(body)+HeaderSize <= x.uploadSize
-		if finInBatch {
-			body = appendFrame(growBatch(body, HeaderSize, x.uploadSize), FrameFIN, nil)
-		}
-
-		if err := c.sendUpload(ctx, x, seq, body); err != nil {
-			return err
-		}
-		if finInBatch {
-			return nil
-		}
-		if fin {
-			body = appendFrame(body[:len(auth)], FrameFIN, nil)
-			return c.sendUpload(ctx, x, seq+1, body)
-		}
-	}
-}
-
-func growBatch(body []byte, extra, limit int) []byte {
-	if cap(body)-len(body) >= extra {
-		return body
-	}
-	bigger := make([]byte, len(body), min(max(len(body)+extra, 2*cap(body)), limit))
-	copy(bigger, body)
-	return bigger
-}
-
-func (c *Client) sendUpload(parent context.Context, x clientSession, seq uint64, body []byte) error {
-	ctx, cancel := context.WithTimeout(parent, c.cfg.RequestTimeout)
-	defer cancel()
-	resp, err := c.post(ctx, "/up/"+x.id+"/"+strconv.FormatUint(seq, 10), "application/octet-stream", body)
-	if err != nil {
-		return fmt.Errorf("upload request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("upload status %d", resp.StatusCode)
-	}
-	ack, err := readFrame(resp.Body, 0, FrameACK)
-	if err != nil || binary.BigEndian.Uint64(ack.Payload) != seq || !bodyEnded(resp.Body) {
-		return fmt.Errorf("invalid upload ACK for sequence %d", seq)
-	}
-	return nil
 }
 
 func (c *Client) download(parent context.Context, local net.Conn, x clientSession) (err error) {
@@ -331,7 +274,11 @@ func (c *Client) download(parent context.Context, local net.Conn, x clientSessio
 	defer func() {
 		if !timer.Stop() {
 			<-timedOut
-			err = fmt.Errorf("download watchdog expired")
+			if err == nil {
+				err = fmt.Errorf("download watchdog expired")
+			} else {
+				err = fmt.Errorf("download watchdog expired: %w", err)
+			}
 		}
 	}()
 	onFrame := func(typ FrameType) {
@@ -369,7 +316,7 @@ func (c *Client) download(parent context.Context, local net.Conn, x clientSessio
 
 func receiveDownload(resp *http.Response, local net.Conn, maxFrame int, onFrame func(FrameType)) (string, error) {
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download status %d", resp.StatusCode)
+		return "", &sessionStatusError{"download", resp.StatusCode}
 	}
 	_, err := readFrame(resp.Body, maxFrame, FramePing)
 	if err != nil {
