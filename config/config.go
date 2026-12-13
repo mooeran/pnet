@@ -63,22 +63,15 @@ type HttpTunServerConfig struct {
 	TunnelPath string `yaml:"tunnel_path,omitempty"`
 	ProxyPass  string `yaml:"proxypass,omitempty"`
 	AuthToken  string `yaml:"auth_token,omitempty"`
-	Mode       string `yaml:"mode,omitempty"` // auto | stream | packet
 
 	AllowTargets []string `yaml:"allow_targets,omitempty"`
-	// SessionIdleTimeout defaults to 180s, leaving room for transient CDN outages.
+	// SessionIdleTimeout defaults to 180s, without DATA.
 	SessionIdleTimeout string `yaml:"session_idle_timeout,omitempty"`
 	MaxFrameSize       int    `yaml:"max_frame_size,omitempty"`
 	MaxSessions        int    `yaml:"max_sessions,omitempty"`
-	DialTimeout        string `yaml:"dial_timeout,omitempty"` // Default: 8s.
-	// PacketDownloadTimeout controls how long the server holds a packet-mode
-	// download request open before returning an empty response. A longer value
-	// reduces polling frequency (fewer HTTP requests through Cloudflare) at the
-	// cost of slightly higher latency when traffic resumes after an idle period.
-	// Default: 10s. Suggested range: 5s–30s.
-	PacketDownloadTimeout string `yaml:"packet_download_timeout,omitempty"`
-	ResumeGracePeriod     string `yaml:"resume_grace_period,omitempty"`
-	ResumeBufferSize      int    `yaml:"resume_buffer_size,omitempty"`
+	DialTimeout        string `yaml:"dial_timeout,omitempty"`    // Default: 8s.
+	RotateInterval     string `yaml:"rotate_interval,omitempty"` // Default: 75s.
+	MaxUploadSize      int    `yaml:"max_upload_size,omitempty"` // Default: 1 MiB.
 }
 
 // HttpTunClientEntry defines one local client tunnel.
@@ -90,7 +83,6 @@ type HttpTunClientEntry struct {
 	TunnelPath string `yaml:"tunnel_path,omitempty"`
 	Target     string `yaml:"target,omitempty"`
 	AuthToken  string `yaml:"auth_token,omitempty"`
-	Mode       string `yaml:"mode,omitempty"` // auto | stream | packet
 
 	// Socks5Proxy routes the connection to ServerURL through an upstream SOCKS5
 	// proxy. Accepts "host:port" or "socks5://[user:pass@]host:port".
@@ -99,20 +91,10 @@ type HttpTunClientEntry struct {
 	// to true when omitted; set it to false to force HTTP/1.1.
 	EnableHTTP3 *bool `yaml:"enable_http3,omitempty"`
 
-	MaxFrameSize int    `yaml:"max_frame_size,omitempty"`
-	DialTimeout  string `yaml:"dial_timeout,omitempty"` // Default: 8s.
-	// PacketPollInterval is the base poll interval for packet-mode download.
-	// The client uses adaptive back-off: doubling the interval on empty
-	// responses (up to PacketPollMaxInterval) and resetting on data. Default:
-	// 100ms. Suggested range: 100ms–500ms.
-	PacketPollInterval string `yaml:"packet_poll_interval,omitempty"`
-	// PacketPollMaxInterval caps the adaptive back-off. Default: 1s.
-	PacketPollMaxInterval string `yaml:"packet_poll_max_interval,omitempty"`
-	RequestTimeout        string `yaml:"request_timeout,omitempty"`
-	RetryWindow           string `yaml:"retry_window,omitempty"`
-	RetryInitialBackoff   string `yaml:"retry_initial_backoff,omitempty"`
-	RetryMaxBackoff       string `yaml:"retry_max_backoff,omitempty"`
-	ResumeBufferSize      int    `yaml:"resume_buffer_size,omitempty"`
+	MaxFrameSize   int    `yaml:"max_frame_size,omitempty"`
+	DialTimeout    string `yaml:"dial_timeout,omitempty"`    // Default: 8s.
+	RequestTimeout string `yaml:"request_timeout,omitempty"` // Short requests only.
+	MaxUploadSize  int    `yaml:"max_upload_size,omitempty"` // Default: 1 MiB.
 }
 
 func (c HttpTunClientEntry) HTTP3Enabled() bool {

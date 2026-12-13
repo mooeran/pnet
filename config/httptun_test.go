@@ -59,22 +59,22 @@ func TestHttpTunConfigValidateClients(t *testing.T) {
 		Enabled: true,
 		Clients: []HttpTunClientEntry{
 			{
-				Name:        "db-main",
-				Listen:      "127.0.0.1:15432",
-				ServerURL:   "https://example.com",
-				TunnelPath:  "/_tunnel/test",
-				Target:      "127.0.0.1:5432",
-				Mode:        "auto",
+				Name:       "db-main",
+				Listen:     "127.0.0.1:15432",
+				ServerURL:  "https://example.com",
+				TunnelPath: "/_tunnel/test",
+				Target:     "127.0.0.1:5432",
+
 				EnableHTTP3: &enableHTTP3,
 				DialTimeout: "2s",
 			},
 			{
-				Name:        "db-replica",
-				Listen:      "127.0.0.1:15433",
-				ServerURL:   "https://example.com",
-				TunnelPath:  "/_tunnel/test2",
-				Target:      "127.0.0.1:5433",
-				Mode:        "stream",
+				Name:       "db-replica",
+				Listen:     "127.0.0.1:15433",
+				ServerURL:  "https://example.com",
+				TunnelPath: "/_tunnel/test2",
+				Target:     "127.0.0.1:5433",
+
 				DialTimeout: "2s",
 			},
 		},
@@ -91,10 +91,6 @@ func TestHttpTunConfigValidateClients(t *testing.T) {
 		t.Fatal("expected explicit HTTP/3 disable to be honored")
 	}
 
-	cfg.Clients[0].Mode = "invalid"
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("expected invalid mode validation error")
-	}
 }
 
 func TestHttpTunClientRejectsSensitiveOrAmbiguousServerURL(t *testing.T) {
@@ -136,12 +132,12 @@ func TestHttpTunConfigValidateClientSocks5Proxy(t *testing.T) {
 			Enabled: true,
 			Clients: []HttpTunClientEntry{
 				{
-					Name:        "db-main",
-					Listen:      "127.0.0.1:15432",
-					ServerURL:   "https://example.com",
-					TunnelPath:  "/_tunnel/test",
-					Target:      "127.0.0.1:5432",
-					Mode:        "auto",
+					Name:       "db-main",
+					Listen:     "127.0.0.1:15432",
+					ServerURL:  "https://example.com",
+					TunnelPath: "/_tunnel/test",
+					Target:     "127.0.0.1:5432",
+
 					Socks5Proxy: proxy,
 				},
 			},
@@ -173,34 +169,22 @@ func TestHttpTunConfigValidateClientSocks5Proxy(t *testing.T) {
 	}
 }
 
-func TestHttpTunConfigValidateRetrySettings(t *testing.T) {
-	entry := HttpTunClientEntry{Listen: "127.0.0.1:1", ServerURL: "https://example.com", TunnelPath: "/t", Target: "127.0.0.1:2", RequestTimeout: "20s", RetryWindow: "60s", RetryInitialBackoff: "300ms", RetryMaxBackoff: "5s", ResumeBufferSize: 1024}
-	if err := entry.Validate(); err != nil {
-		t.Fatalf("valid retry settings: %v", err)
+func TestHttpTunUploadSizeAndTimeouts(t *testing.T) {
+	server := HttpTunServerConfig{Listen: "127.0.0.1:1", TunnelPath: "/t", AllowTargets: []string{"127.0.0.1:2"}, RotateInterval: "75s"}
+	client := HttpTunClientEntry{Listen: "127.0.0.1:1", ServerURL: "https://example.com", TunnelPath: "/t", Target: "127.0.0.1:2", RequestTimeout: "20s"}
+	for _, size := range []int{0, 64 << 10, 1 << 20, 64 << 20, -1, (64 << 10) - 1, (64 << 20) + 1} {
+		server.MaxUploadSize, client.MaxUploadSize = size, size
+		valid := size == 0 || size >= 64<<10 && size <= 64<<20
+		if err := server.Validate(); (err == nil) != valid {
+			t.Errorf("server max_upload_size=%d: %v", size, err)
+		}
+		if err := client.Validate(); (err == nil) != valid {
+			t.Errorf("client max_upload_size=%d: %v", size, err)
+		}
 	}
-	entry.RetryWindow = "0s"
-	if err := entry.Validate(); err == nil {
-		t.Fatal("expected zero retry_window to fail")
-	}
-	entry.RetryWindow = "60s"
-	entry.ResumeBufferSize = -1
-	if err := entry.Validate(); err == nil {
-		t.Fatal("expected negative resume_buffer_size to fail")
-	}
-}
-
-func TestHttpTunServerValidateResumeGracePeriod(t *testing.T) {
-	cfg := HttpTunServerConfig{Listen: "127.0.0.1:1", TunnelPath: "/t", AllowTargets: []string{"127.0.0.1:2"}, ResumeGracePeriod: "60s", ResumeBufferSize: 1024}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("valid resume grace: %v", err)
-	}
-	cfg.ResumeGracePeriod = "0s"
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("expected invalid resume grace")
-	}
-	cfg.ResumeGracePeriod = "60s"
-	cfg.ResumeBufferSize = -1
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("expected invalid server resume_buffer_size")
+	server.MaxUploadSize, client.MaxUploadSize = 0, 0
+	server.RotateInterval, client.RequestTimeout = "0s", "-1s"
+	if server.Validate() == nil || client.Validate() == nil {
+		t.Fatal("expected invalid duration to fail")
 	}
 }

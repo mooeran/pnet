@@ -64,14 +64,17 @@ gen_snapshot() {
   echo
 
   if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "### 近期变更文件（git diff --name-only HEAD~1 HEAD 或工作区）"
+    echo "### 近期变更文件（工作区有变更时列工作区，否则列最近一次提交）"
     echo
     local changed
     changed="$( {
-      git -C "$ROOT" diff --name-only HEAD~1 HEAD 2>/dev/null || true
-      git -C "$ROOT" diff --name-only 2>/dev/null || true
-      git -C "$ROOT" diff --cached --name-only 2>/dev/null || true
-    } | grep -E '\.(go|md|yml|sh)$' | grep -v '^AGENTS\.md$' | sort -u | head -20 )"
+      if [[ -n "$(git -C "$ROOT" status --porcelain)" ]]; then
+        git -C "$ROOT" diff --name-only --diff-filter=ACMRT HEAD
+        git -C "$ROOT" ls-files --others --exclude-standard
+      else
+        git -C "$ROOT" diff --name-only --diff-filter=ACMRT HEAD~1 HEAD 2>/dev/null || true
+      fi
+    } | sort -u | awk '/\.(go|md|yml|sh)$/ && $0 != "AGENTS.md" && shown++ < 20' )"
     if [[ -n "$changed" ]]; then
       echo '```'
       echo "$changed"

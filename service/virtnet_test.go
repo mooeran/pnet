@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -154,5 +155,34 @@ func TestVirtConnHalfClosePreservesBufferedReverseTraffic(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVirtPipeReadDeadlineWakesEmptyPipe(t *testing.T) {
+	pipe := NewVirtPipe(t.Context())
+	defer pipe.Close()
+	pending := make(chan error, 1)
+	go func() {
+		var buf [1]byte
+		_, err := pipe.Read(buf[:])
+		pending <- err
+	}()
+	_ = pipe.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+	select {
+	case err := <-pending:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("read returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read stayed blocked past its deadline")
+	}
+
+	_ = pipe.SetReadDeadline(time.Time{})
+	if _, err := pipe.Write([]byte{42}); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	if _, err := pipe.Read(buf[:]); err != nil || buf[0] != 42 {
+		t.Fatalf("read after clearing deadline: %v, %v", buf, err)
 	}
 }

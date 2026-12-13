@@ -43,17 +43,14 @@ func (c HttpTunServerConfig) Validate() error {
 	if len(c.AllowTargets) == 0 {
 		return fmt.Errorf("httptun.allow_targets is required for server role")
 	}
-	if c.MaxFrameSize < 0 {
-		return fmt.Errorf("httptun.max_frame_size must be >= 0")
+	if c.MaxFrameSize < 0 || c.MaxFrameSize > 64<<20 {
+		return fmt.Errorf("httptun.max_frame_size must be between 0 and 64 MiB")
+	}
+	if c.MaxUploadSize != 0 && (c.MaxUploadSize < 64<<10 || c.MaxUploadSize > 64<<20) {
+		return fmt.Errorf("httptun.max_upload_size must be between 64 KiB and 64 MiB")
 	}
 	if c.MaxSessions < 0 {
 		return fmt.Errorf("httptun.max_sessions must be >= 0")
-	}
-	if strings.TrimSpace(c.Mode) != "" {
-		mode := strings.ToLower(strings.TrimSpace(c.Mode))
-		if mode != "auto" && mode != "stream" && mode != "packet" {
-			return fmt.Errorf("httptun.mode must be auto/stream/packet")
-		}
 	}
 	if _, err := ParseHTTPTunDuration(c.SessionIdleTimeout, 180*time.Second); err != nil {
 		return fmt.Errorf("httptun.session_idle_timeout: %w", err)
@@ -61,14 +58,8 @@ func (c HttpTunServerConfig) Validate() error {
 	if _, err := ParseHTTPTunDuration(c.DialTimeout, 8*time.Second); err != nil {
 		return fmt.Errorf("httptun.dial_timeout: %w", err)
 	}
-	if _, err := ParseHTTPTunDuration(c.PacketDownloadTimeout, 10*time.Second); err != nil {
-		return fmt.Errorf("httptun.packet_download_timeout: %w", err)
-	}
-	if _, err := ParseHTTPTunDuration(c.ResumeGracePeriod, 60*time.Second); err != nil {
-		return fmt.Errorf("httptun.resume_grace_period: %w", err)
-	}
-	if c.ResumeBufferSize < 0 {
-		return fmt.Errorf("httptun.resume_buffer_size must be >= 0")
+	if _, err := ParseHTTPTunDuration(c.RotateInterval, 75*time.Second); err != nil {
+		return fmt.Errorf("httptun.rotate_interval: %w", err)
 	}
 	return nil
 }
@@ -89,14 +80,11 @@ func (c HttpTunClientEntry) Validate() error {
 	if strings.TrimSpace(c.Target) == "" {
 		return fmt.Errorf("httptun.target is required for client role")
 	}
-	if strings.TrimSpace(c.Mode) != "" {
-		mode := strings.ToLower(strings.TrimSpace(c.Mode))
-		if mode != "auto" && mode != "stream" && mode != "packet" {
-			return fmt.Errorf("httptun.mode must be auto/stream/packet")
-		}
+	if c.MaxFrameSize < 0 || c.MaxFrameSize > 64<<20 {
+		return fmt.Errorf("httptun.max_frame_size must be between 0 and 64 MiB")
 	}
-	if c.MaxFrameSize < 0 {
-		return fmt.Errorf("httptun.max_frame_size must be >= 0")
+	if c.MaxUploadSize != 0 && (c.MaxUploadSize < 64<<10 || c.MaxUploadSize > 64<<20) {
+		return fmt.Errorf("httptun.max_upload_size must be between 64 KiB and 64 MiB")
 	}
 	if err := validateSocks5Proxy(c.Socks5Proxy); err != nil {
 		return fmt.Errorf("httptun.socks5_proxy: %w", err)
@@ -104,26 +92,8 @@ func (c HttpTunClientEntry) Validate() error {
 	if _, err := ParseHTTPTunDuration(c.DialTimeout, 8*time.Second); err != nil {
 		return fmt.Errorf("httptun.dial_timeout: %w", err)
 	}
-	if _, err := ParseHTTPTunDuration(c.PacketPollInterval, 100*time.Millisecond); err != nil {
-		return fmt.Errorf("httptun.packet_poll_interval: %w", err)
-	}
-	if _, err := ParseHTTPTunDuration(c.PacketPollMaxInterval, time.Second); err != nil {
-		return fmt.Errorf("httptun.packet_poll_max_interval: %w", err)
-	}
 	if _, err := ParseHTTPTunDuration(c.RequestTimeout, 20*time.Second); err != nil {
 		return fmt.Errorf("httptun.request_timeout: %w", err)
-	}
-	if _, err := ParseHTTPTunDuration(c.RetryWindow, 60*time.Second); err != nil {
-		return fmt.Errorf("httptun.retry_window: %w", err)
-	}
-	if _, err := ParseHTTPTunDuration(c.RetryInitialBackoff, 300*time.Millisecond); err != nil {
-		return fmt.Errorf("httptun.retry_initial_backoff: %w", err)
-	}
-	if _, err := ParseHTTPTunDuration(c.RetryMaxBackoff, 5*time.Second); err != nil {
-		return fmt.Errorf("httptun.retry_max_backoff: %w", err)
-	}
-	if c.ResumeBufferSize < 0 {
-		return fmt.Errorf("httptun.resume_buffer_size must be >= 0")
 	}
 	return nil
 }

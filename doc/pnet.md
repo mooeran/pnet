@@ -462,11 +462,11 @@ httptun:
       tunnel_path: /_tunnel/db
       target: 127.0.0.1:5432  # 也支持服务端 allow_targets 中允许的 @虚拟端口
       enable_http3: true
-      # 客户端上传重放缓存；默认 4194304，可按并发量适当下调。
-      resume_buffer_size: 1048576
+      # 上行 POST 请求体上限，默认 1 MiB。
+      max_upload_size: 1048576
 
-# httptun 服务端同样支持 resume_buffer_size。显式配置会覆盖按
-# max_sessions 计算的 64 MiB 总预算默认值，请同时评估会话数与容器内存。
+# httptun 服务端可设 max_upload_size 与 rotate_interval（默认 75s）。
+# 客户端上行取两端 max_upload_size 的较小值。
 
 # SNI TCP 代理（根据 TLS SNI 路由）
 sni_proxy:

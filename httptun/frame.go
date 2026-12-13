@@ -4,20 +4,31 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 )
 
 const (
 	HeaderSize = 5
+
+	secretSize        = 32
+	downTokenSize     = 16
+	defaultUploadSize = 1 << 20
+	minUploadSize     = 64 << 10
+	maxUploadSize     = 64 << 20
+	defaultFrameSize  = 64 << 10
+	maxFrameSizeLimit = 64 << 20
 )
 
 type FrameType uint8
 
 const (
-	FrameData FrameType = 0x00
-	FrameFIN  FrameType = 0x01
-	FrameRST  FrameType = 0x02
-	FramePing FrameType = 0x03
-	FramePong FrameType = 0x04
+	FrameData   FrameType = 0x00
+	FrameFIN    FrameType = 0x01
+	FrameRST    FrameType = 0x02
+	FramePing   FrameType = 0x03
+	FrameRotate FrameType = 0x05
+	FrameACK    FrameType = 0x06
+	FrameAuth   FrameType = 0x07
 )
 
 type Frame struct {
@@ -25,70 +36,73 @@ type Frame struct {
 	Payload []byte
 }
 
-func (t FrameType) Valid() bool {
-	switch t {
-	case FrameData, FrameFIN, FrameRST, FramePing, FramePong:
-		return true
+func validSize(typ FrameType, n uint32, maxData int) bool {
+	switch typ {
+	case FrameData:
+		return n > 0 && uint64(n) <= uint64(maxData)
+	case FrameFIN, FrameRST, FramePing:
+		return n == 0
+	case FrameRotate:
+		return n == downTokenSize
+	case FrameACK:
+		return n == 8
+	case FrameAuth:
+		return n == secretSize
 	default:
 		return false
 	}
 }
 
-func ReadFrame(r io.Reader, maxFrameSize int) (Frame, error) {
-	if maxFrameSize <= 0 {
-		return Frame{}, fmt.Errorf("maxFrameSize must be > 0")
-	}
-
+func readFrame(r io.Reader, maxData int, allowed ...FrameType) (Frame, error) {
 	var header [HeaderSize]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return Frame{}, err
 	}
-
-	typeVal := FrameType(header[0])
-	if !typeVal.Valid() {
-		return Frame{}, fmt.Errorf("invalid frame type %d", typeVal)
-	}
-
-	length := int(binary.BigEndian.Uint32(header[1:]))
-	if length < 0 {
-		return Frame{}, fmt.Errorf("invalid frame length %d", length)
-	}
-	if length > maxFrameSize {
-		return Frame{}, fmt.Errorf("frame too large: %d > %d", length, maxFrameSize)
-	}
-
-	payload := make([]byte, length)
-	if length > 0 {
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return Frame{}, err
+	typ := FrameType(header[0])
+	n := binary.BigEndian.Uint32(header[1:])
+	for _, want := range allowed {
+		if typ == want && validSize(typ, n, maxData) {
+			f := Frame{Type: typ, Payload: make([]byte, n)}
+			_, err := io.ReadFull(r, f.Payload)
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return f, err
 		}
 	}
-	return Frame{Type: typeVal, Payload: payload}, nil
+	return Frame{}, fmt.Errorf("invalid frame type or length")
 }
 
-func WriteFrame(w io.Writer, typ FrameType, payload []byte, maxFrameSize int) error {
-	if maxFrameSize <= 0 {
-		return fmt.Errorf("maxFrameSize must be > 0")
-	}
-	if !typ.Valid() {
-		return fmt.Errorf("invalid frame type %d", typ)
-	}
-	if len(payload) > maxFrameSize {
-		return fmt.Errorf("frame too large: %d > %d", len(payload), maxFrameSize)
-	}
-	if typ != FrameData && len(payload) > 0 {
-		return fmt.Errorf("frame type %d does not allow payload", typ)
-	}
+func appendFrameHeader(dst []byte, typ FrameType, size int) []byte {
+	return binary.BigEndian.AppendUint32(append(dst, byte(typ)), uint32(size))
+}
 
+func appendFrame(dst []byte, typ FrameType, payload []byte) []byte {
+	return append(appendFrameHeader(dst, typ, len(payload)), payload...)
+}
+
+func writeFrame(w io.Writer, typ FrameType, payload []byte) error {
 	var header [HeaderSize]byte
-	header[0] = byte(typ)
-	binary.BigEndian.PutUint32(header[1:], uint32(len(payload)))
-	if _, err := w.Write(header[:]); err != nil {
+	if err := writeAll(w, appendFrameHeader(header[:0], typ, len(payload))); err != nil {
 		return err
 	}
 	if len(payload) == 0 {
 		return nil
 	}
-	_, err := w.Write(payload)
+	return writeAll(w, payload)
+}
+
+func writeAll(w io.Writer, data []byte) error {
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
 	return err
+}
+
+func closeWrite(conn net.Conn) error {
+	if half, ok := conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return fmt.Errorf("connection does not support CloseWrite")
 }

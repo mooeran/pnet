@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"pnet/config"
+	"pnet/httptun"
 
 	"github.com/gorilla/websocket"
 	"golang.org/x/net/http2"
@@ -51,12 +52,11 @@ func TestStartHttpTunServerSupportsH2C(t *testing.T) {
 		return d.DialContext(ctx, network, addr)
 	}}}
 
-	reqBody := []byte(`{"version":1,"target":"` + targetAddr + `","mode":"stream"}`)
-	req, err := http.NewRequest(http.MethodPost, "http://"+serverListen+"/_tunnel/test/v1/open", bytes.NewReader(reqBody))
+	reqBody := []byte(`{"auth_token":"token","target":"` + targetAddr + `"}`)
+	req, err := http.NewRequest(http.MethodPost, "http://"+serverListen+"/_tunnel/test/open", bytes.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer token")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -100,12 +100,11 @@ func TestStartHttpTunServerSupportsHTTP11(t *testing.T) {
 	}
 	defer svc.close()
 
-	reqBody := []byte(`{"version":1,"target":"` + targetAddr + `","mode":"stream"}`)
-	req, err := http.NewRequest(http.MethodPost, "http://"+serverListen+"/_tunnel/test/v1/open", bytes.NewReader(reqBody))
+	reqBody := []byte(`{"auth_token":"token","target":"` + targetAddr + `"}`)
+	req, err := http.NewRequest(http.MethodPost, "http://"+serverListen+"/_tunnel/test/open", bytes.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer token")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -148,10 +147,11 @@ func TestStartHttpTunServerSupportsVirtualTarget(t *testing.T) {
 	svc, err := startHttpTun(ctx, config.HttpTunConfig{
 		Enabled: true,
 		Server: config.HttpTunServerConfig{
-			Enabled:      true,
-			Listen:       serverListen,
-			TunnelPath:   "/_tunnel/test",
-			AllowTargets: []string{virtualTarget},
+			Enabled:        true,
+			Listen:         serverListen,
+			TunnelPath:     "/_tunnel/test",
+			AllowTargets:   []string{virtualTarget},
+			RotateInterval: "30ms",
 		},
 	})
 	if err != nil {
@@ -167,22 +167,53 @@ func TestStartHttpTunServerSupportsVirtualTarget(t *testing.T) {
 		}
 	}()
 
-	resp, err := http.Post("http://"+serverListen+"/_tunnel/test/v1/open", "application/json",
-		strings.NewReader(`{"version":1,"target":"@httptun-echo","mode":"stream"}`))
+	client, err := httptun.NewClient(httptun.ClientConfig{
+		Listen: "127.0.0.1:0", ServerURL: "http://" + serverListen,
+		TunnelPath: "/_tunnel/test", Target: virtualTarget,
+	})
 	if err != nil {
-		t.Fatalf("open virtual target: %v", err)
+		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("unexpected status=%d body=%s", resp.StatusCode, body)
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
 	}
+	defer client.Close()
+	conn, err := net.DialTimeout("tcp", client.ListenAddr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	local := conn.(*net.TCPConn)
+	_ = local.SetDeadline(time.Now().Add(2 * time.Second))
 
+	var target net.Conn
 	select {
-	case conn := <-accepted:
-		_ = conn.Close()
+	case target = <-accepted:
+		defer target.Close()
 	case <-time.After(time.Second):
 		t.Fatal("virtual target did not accept httptun connection")
+	}
+	_ = target.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(local, "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(target); err != nil || string(got) != "request" {
+		t.Fatalf("virtual target upload: %q, %v", got, err)
+	}
+
+	// Keep the virtual target idle through several read deadlines and rotations.
+	time.Sleep(100 * time.Millisecond)
+	if _, err := io.WriteString(target, "response after upload FIN"); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(local); err != nil || string(got) != "response after upload FIN" {
+		t.Fatalf("virtual target download: %q, %v", got, err)
 	}
 }
 

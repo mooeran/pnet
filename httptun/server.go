@@ -1,107 +1,101 @@
 package httptun
 
 import (
-	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	log "github.com/sirupsen/logrus"
 )
+
+const (
+	controlBodyLimit     = 16 << 10
+	frameWriteTimeout    = 10 * time.Second
+	rotationWriteTimeout = 5 * time.Second
+	shortReadTimeout     = 20 * time.Second
+)
+
+var tokenEncoding = base64.RawURLEncoding.Strict()
+
+type ContextDialer interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+}
 
 type ServerConfig struct {
 	TunnelPath         string
 	AuthToken          string
 	AllowTargets       []string
-	Mode               string
 	SessionIdleTimeout time.Duration
 	MaxFrameSize       int
+	MaxUploadSize      int
 	MaxSessions        int
 	DialTimeout        time.Duration
+	RotateInterval     time.Duration
 	Dialer             ContextDialer
-	// PacketDownloadTimeout controls how long the server blocks waiting for
-	// backend data on a packet-mode download request. A longer value reduces
-	// the polling frequency seen by an upstream proxy (e.g. Cloudflare).
-	// Default: 10s when zero.
-	PacketDownloadTimeout time.Duration
-	ResumeBufferSize      int
-	ResumeGracePeriod     time.Duration
-}
 
-type ContextDialer interface {
-	DialContext(ctx context.Context, network, address string) (net.Conn, error)
-}
-
-type Server struct {
-	cfg            ServerConfig
-	basePath       string
-	allowTargetSet map[string]struct{}
-	sessions       *SessionManager
-	dialer         ContextDialer
-	openReqMu      sync.Mutex
-	openReq        map[string]*openRequestEntry
-	openReqOrder   []string
-}
-
-const maxTrackedOpenRequestIDs = 2048
-const defaultServerResumeBufferSize = 1024 * 1024
-const defaultServerResumeMemoryBudget = 64 * 1024 * 1024
-
-func defaultResumeBufferSize(maxSessions, maxFrameSize int) int {
-	perSession := defaultServerResumeBufferSize
-	if maxSessions > 0 {
-		perSession = min(perSession, defaultServerResumeMemoryBudget/maxSessions)
-	}
-	return max(perSession, maxFrameSize)
-}
-
-type openRequestEntry struct {
-	inFlight bool
-	resp     OpenResponse
+	bindTimeout  time.Duration
+	rotateGrace  time.Duration
+	pingInterval time.Duration
 }
 
 type OpenRequest struct {
-	Version  int    `json:"version"`
-	Target   string `json:"target"`
-	Mode     string `json:"mode"`
-	ClientID string `json:"client_id,omitempty"`
+	AuthToken string `json:"auth_token,omitempty"`
+	Target    string `json:"target"`
 }
 
 type OpenResponse struct {
-	Version                 int    `json:"version,omitempty"`
-	SessionID               string `json:"session_id"`
-	Mode                    string `json:"mode"`
-	MaxFrameSize            int    `json:"max_frame_size"`
-	IdleTimeoutMS           int64  `json:"idle_timeout_ms"`
-	ResumeToken             string `json:"resume_token,omitempty"`
-	PacketDownloadTimeoutMS int64  `json:"packet_download_timeout_ms,omitempty"`
-	ResumeGraceMS           int64  `json:"resume_grace_ms,omitempty"`
+	SessionID        string `json:"session_id"`
+	SessionSecret    string `json:"session_secret"`
+	DownToken        string `json:"down_token"`
+	MaxFrameSize     int    `json:"max_frame_size"`
+	MaxUploadSize    int    `json:"max_upload_size"`
+	CoalesceMS       int64  `json:"coalesce_ms"`
+	RotateIntervalMS int64  `json:"rotate_interval_ms"`
+	RotateGraceMS    int64  `json:"rotate_grace_ms"`
+	PingIntervalMS   int64  `json:"ping_interval_ms"`
+	IdleTimeoutMS    int64  `json:"idle_timeout_ms"`
 }
 
-type RSTPayload struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
+type Server struct {
+	cfg      ServerConfig
+	basePath string
+	authHash [sha256.Size]byte
+	targets  map[string]struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
 
-type closeRequest struct {
-	Reason string `json:"reason,omitempty"`
+	mu       sync.Mutex
+	sessions map[string]*session
+	slots    int
 }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
-	base := strings.TrimSpace(cfg.TunnelPath)
-	if base == "" {
+	base := tunnelBasePath(cfg.TunnelPath)
+	if base == "/" {
 		return nil, fmt.Errorf("tunnel path is required")
 	}
-	base = "/" + strings.Trim(strings.TrimPrefix(base, "/"), "/")
-
-	if cfg.MaxFrameSize <= 0 {
-		cfg.MaxFrameSize = 64 * 1024
+	targets := make(map[string]struct{}, len(cfg.AllowTargets))
+	for _, raw := range cfg.AllowTargets {
+		if target := strings.TrimSpace(raw); target != "" {
+			targets[target] = struct{}{}
+		}
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("allow targets must not be empty")
+	}
+	if err := setSizeDefaults(&cfg.MaxFrameSize, &cfg.MaxUploadSize); err != nil {
+		return nil, err
 	}
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 512
@@ -112,725 +106,379 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 8 * time.Second
 	}
-	if cfg.PacketDownloadTimeout <= 0 {
-		cfg.PacketDownloadTimeout = 10 * time.Second
+	if cfg.RotateInterval <= 0 {
+		cfg.RotateInterval = 75 * time.Second
 	}
-	if cfg.ResumeBufferSize <= 0 {
-		cfg.ResumeBufferSize = defaultResumeBufferSize(cfg.MaxSessions, cfg.MaxFrameSize)
+	if cfg.bindTimeout <= 0 {
+		cfg.bindTimeout = 10 * time.Second
 	}
-	if cfg.ResumeGracePeriod <= 0 {
-		cfg.ResumeGracePeriod = 60 * time.Second
+	if cfg.rotateGrace <= 0 {
+		cfg.rotateGrace = 5 * time.Second
 	}
-	if strings.TrimSpace(cfg.Mode) == "" {
-		cfg.Mode = "auto"
+	if cfg.pingInterval <= 0 {
+		cfg.pingInterval = 15 * time.Second
 	}
-
-	allowSet := make(map[string]struct{}, len(cfg.AllowTargets))
-	for _, t := range cfg.AllowTargets {
-		t = strings.TrimSpace(t)
-		if t == "" {
-			continue
-		}
-		allowSet[t] = struct{}{}
+	if cfg.Dialer == nil {
+		cfg.Dialer = &net.Dialer{Timeout: cfg.DialTimeout}
 	}
-	if len(allowSet) == 0 {
-		return nil, fmt.Errorf("allow targets must not be empty")
-	}
-
-	dialer := cfg.Dialer
-	if dialer == nil {
-		dialer = &net.Dialer{Timeout: cfg.DialTimeout}
-	}
-
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{
-		cfg:            cfg,
-		basePath:       base,
-		allowTargetSet: allowSet,
-		sessions:       NewSessionManager(cfg.MaxSessions, cfg.SessionIdleTimeout),
-		dialer:         dialer,
-		openReq:        make(map[string]*openRequestEntry),
+		cfg: cfg, basePath: base, authHash: sha256.Sum256([]byte(cfg.AuthToken)),
+		targets: targets, ctx: ctx, cancel: cancel, sessions: make(map[string]*session),
 	}, nil
 }
 
+func tunnelBasePath(path string) string {
+	return "/" + strings.Trim(strings.TrimSpace(path), "/")
+}
+
+func setSizeDefaults(frame, upload *int) error {
+	if *frame == 0 {
+		*frame = defaultFrameSize
+	}
+	if *frame < 1 || *frame > maxFrameSizeLimit {
+		return fmt.Errorf("max_frame_size must be between 1 and %d", maxFrameSizeLimit)
+	}
+	if *upload == 0 {
+		*upload = defaultUploadSize
+	}
+	if *upload < minUploadSize || *upload > maxUploadSize {
+		return fmt.Errorf("max_upload_size must be between %d and %d", minUploadSize, maxUploadSize)
+	}
+	return nil
+}
+
 func (s *Server) Close() {
-	s.sessions.Close()
+	s.cancel()
+	s.mu.Lock()
+	sessions := make([]*session, 0, len(s.sessions))
+	for _, x := range s.sessions {
+		sessions = append(sessions, x)
+	}
+	s.mu.Unlock()
+	for _, x := range sessions {
+		x.close()
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		log.WithFields(log.Fields{"remote": r.RemoteAddr, "method": r.Method, "path": r.URL.Path}).Warn("httptun server unauthorized request")
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	path, ok := strings.CutPrefix(r.URL.Path, s.basePath+"/")
+	if !ok || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		http.NotFound(w, r)
 		return
 	}
-
-	path := r.URL.Path
-	openPath := s.basePath + "/v1/open"
-	if r.Method == http.MethodPost && (path == openPath || path == s.basePath+"/v2/open") {
-		s.handleOpen(w, r)
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	if path == "open" {
+		switch r.Method {
+		case http.MethodPost:
+			s.handleOpen(w, r)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
 		return
 	}
-	if r.Method == http.MethodPost && strings.HasPrefix(path, s.basePath+"/v2/upload/") {
-		s.handleUploadV2(w, r, strings.TrimPrefix(path, s.basePath+"/v2/upload/"))
-		return
+	parts := strings.Split(path, "/")
+	switch {
+	case len(parts) == 3 && parts[0] == "down" && r.Method == http.MethodGet:
+		s.withSession(w, parts[1], func(x *session) { s.handleDown(w, r, x, parts[2]) })
+	case len(parts) == 3 && parts[0] == "up" && r.Method == http.MethodPost:
+		s.withSession(w, parts[1], func(x *session) { s.handleUp(w, r, x, parts[2]) })
+	case len(parts) == 2 && parts[0] == "close" && r.Method == http.MethodPost:
+		s.withSession(w, parts[1], func(x *session) { s.handleClose(w, r, x) })
+	default:
+		http.NotFound(w, r)
 	}
-	if r.Method == http.MethodGet && strings.HasPrefix(path, s.basePath+"/v2/download/") {
-		s.handleDownloadV2(w, r, strings.TrimPrefix(path, s.basePath+"/v2/download/"))
-		return
-	}
-	if r.Method == http.MethodPost && strings.HasPrefix(path, s.basePath+"/v2/ack/") {
-		s.handleAckV2(w, r, strings.TrimPrefix(path, s.basePath+"/v2/ack/"))
-		return
-	}
-	if r.Method == http.MethodPost && strings.HasPrefix(path, s.basePath+"/v2/resume/") {
-		s.handleResumeV2(w, r, strings.TrimPrefix(path, s.basePath+"/v2/resume/"))
-		return
-	}
-
-	uploadPrefix := s.basePath + "/v1/upload/"
-	if r.Method == http.MethodPost && strings.HasPrefix(path, uploadPrefix) {
-		s.handleUpload(w, r, strings.TrimPrefix(path, uploadPrefix))
-		return
-	}
-
-	downloadPrefix := s.basePath + "/v1/download/"
-	if r.Method == http.MethodGet && strings.HasPrefix(path, downloadPrefix) {
-		s.handleDownload(w, r, strings.TrimPrefix(path, downloadPrefix))
-		return
-	}
-
-	closePrefix := s.basePath + "/v1/close/"
-	if r.Method == http.MethodPost && strings.HasPrefix(path, closePrefix) {
-		s.handleClose(w, r, strings.TrimPrefix(path, closePrefix))
-		return
-	}
-
-	http.Error(w, "not found", http.StatusNotFound)
 }
 
-func (s *Server) authorized(r *http.Request) bool {
-	token := strings.TrimSpace(s.cfg.AuthToken)
-	if token == "" {
-		return true
+func (s *Server) withSession(w http.ResponseWriter, id string, handle func(*session)) {
+	s.mu.Lock()
+	x := s.sessions[id]
+	s.mu.Unlock()
+	if x == nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
 	}
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if auth == "" {
-		return false
-	}
-	const prefix = "Bearer "
-	if !strings.HasPrefix(auth, prefix) {
-		return false
-	}
-	return strings.TrimSpace(strings.TrimPrefix(auth, prefix)) == token
-}
-
-func (s *Server) authSubject(r *http.Request) string {
-	return strings.TrimSpace(r.Header.Get("Authorization"))
+	handle(x)
 }
 
 func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(shortReadTimeout))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, controlBodyLimit))
 	var req OpenRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		log.WithFields(log.Fields{"remote": r.RemoteAddr}).WithError(err).Warn("httptun server decode open request failed")
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if err != nil || json.Unmarshal(body, &req) != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if req.Version == 0 {
-		req.Version = 1
-	}
-	if req.Version != 1 && req.Version != 2 {
-		http.Error(w, "unsupported version", http.StatusBadRequest)
+	hash := sha256.Sum256([]byte(req.AuthToken))
+	if s.cfg.AuthToken != "" && subtle.ConstantTimeCompare(hash[:], s.authHash[:]) != 1 {
+		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-
-	req.Target = strings.TrimSpace(req.Target)
-	if req.Target == "" {
-		log.WithField("remote", r.RemoteAddr).Warn("httptun server open request missing target")
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	if _, ok := s.allowTargetSet[req.Target]; !ok {
-		log.WithFields(log.Fields{"remote": r.RemoteAddr, "target": req.Target}).Warn("httptun server target not allowed")
-		http.Error(w, "forbidden", http.StatusForbidden)
+	target := strings.TrimSpace(req.Target)
+	if _, ok := s.targets[target]; !ok {
+		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 
-	openKey := strings.TrimSpace(req.ClientID)
-	if openKey != "" {
-		cached, inFlight, cachedResp := s.startOpenRequest(openKey)
-		if inFlight {
-			http.Error(w, "request in-flight", http.StatusConflict)
-			return
-		}
-		if cached {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(cachedResp)
-			return
-		}
-		defer func() {
-			if rec := recover(); rec != nil {
-				s.clearOpenRequest(openKey)
-				panic(rec)
-			}
-		}()
-	}
-
-	conn, err := s.dialer.DialContext(r.Context(), "tcp", req.Target)
-	if err != nil {
-		if openKey != "" {
-			s.clearOpenRequest(openKey)
-		}
-		log.WithFields(log.Fields{"remote": r.RemoteAddr, "target": req.Target}).WithError(err).Warn("httptun server dial target failed")
-		http.Error(w, "bad gateway", http.StatusBadGateway)
+	s.mu.Lock()
+	if s.ctx.Err() != nil || s.slots >= s.cfg.MaxSessions {
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-
-	session, err := s.sessions.Create(req.Target)
-	if err != nil {
-		if openKey != "" {
-			s.clearOpenRequest(openKey)
+	s.slots++
+	s.mu.Unlock()
+	published := false
+	defer func() {
+		if !published {
+			s.mu.Lock()
+			s.slots--
+			s.mu.Unlock()
 		}
-		_ = conn.Close()
-		log.WithFields(log.Fields{"remote": r.RemoteAddr, "target": req.Target, "max_sessions": s.cfg.MaxSessions}).WithError(err).Warn("httptun server create session failed")
-		http.Error(w, "too many requests", http.StatusTooManyRequests)
-		return
-	}
-	session.BindConn(conn)
-	resumeToken := ""
-	if req.Version == 2 {
-		session.ConfigureV2(s.cfg.ResumeBufferSize)
-		resumeToken, err = session.InitializeResume(s.authSubject(r), s.cfg.ResumeGracePeriod)
-		if err != nil {
-			session.Close("token_failed", time.Now())
-			s.sessions.Delete(session.ID)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-	}
-	log.WithFields(log.Fields{"session_id": session.ID, "target": req.Target, "remote": r.RemoteAddr}).Debug("httptun server session opened")
-
-	resp := OpenResponse{
-		Version:                 req.Version,
-		SessionID:               session.ID,
-		Mode:                    s.pickMode(req.Mode, r),
-		MaxFrameSize:            s.cfg.MaxFrameSize,
-		IdleTimeoutMS:           s.cfg.SessionIdleTimeout.Milliseconds(),
-		ResumeToken:             resumeToken,
-		PacketDownloadTimeoutMS: s.cfg.PacketDownloadTimeout.Milliseconds(),
-		ResumeGraceMS:           s.cfg.ResumeGracePeriod.Milliseconds(),
-	}
-	if openKey != "" {
-		s.completeOpenRequest(openKey, resp)
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
-}
-
-func (s *Server) startOpenRequest(key string) (cached bool, inFlight bool, resp OpenResponse) {
-	s.openReqMu.Lock()
-	defer s.openReqMu.Unlock()
-	if entry, ok := s.openReq[key]; ok {
-		if entry.inFlight {
-			return false, true, OpenResponse{}
-		}
-		return true, false, entry.resp
-	}
-	s.openReq[key] = &openRequestEntry{inFlight: true}
-	s.openReqOrder = append(s.openReqOrder, key)
-	s.trimOpenRequestCacheLocked()
-	return false, false, OpenResponse{}
-}
-
-func (s *Server) completeOpenRequest(key string, resp OpenResponse) {
-	s.openReqMu.Lock()
-	defer s.openReqMu.Unlock()
-	entry, ok := s.openReq[key]
-	if !ok {
-		entry = &openRequestEntry{}
-		s.openReq[key] = entry
-		s.openReqOrder = append(s.openReqOrder, key)
-	}
-	entry.inFlight = false
-	entry.resp = resp
-	s.trimOpenRequestCacheLocked()
-}
-
-func (s *Server) clearOpenRequest(key string) {
-	s.openReqMu.Lock()
-	defer s.openReqMu.Unlock()
-	entry, ok := s.openReq[key]
-	if !ok || !entry.inFlight {
-		return
-	}
-	delete(s.openReq, key)
-	for i := range s.openReqOrder {
-		if s.openReqOrder[i] == key {
-			s.openReqOrder = append(s.openReqOrder[:i], s.openReqOrder[i+1:]...)
-			break
-		}
-	}
-}
-
-func (s *Server) trimOpenRequestCacheLocked() {
-	for len(s.openReqOrder) > maxTrackedOpenRequestIDs {
-		evictIdx := -1
-		for i, key := range s.openReqOrder {
-			entry, ok := s.openReq[key]
-			if !ok {
-				evictIdx = i
-				break
-			}
-			if entry.inFlight {
-				continue
-			}
-			evictIdx = i
-			break
-		}
-		if evictIdx < 0 {
-			break
-		}
-		evictKey := s.openReqOrder[evictIdx]
-		s.openReqOrder = append(s.openReqOrder[:evictIdx], s.openReqOrder[evictIdx+1:]...)
-		delete(s.openReq, evictKey)
-	}
-}
-
-func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, sid string) {
-	session, ok := s.lookupSession(sid)
-	if !ok {
-		log.WithFields(log.Fields{"session_id": sid, "remote": r.RemoteAddr}).Warn("httptun server upload session not found")
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-	conn := session.Conn()
-	if conn == nil {
-		log.WithFields(log.Fields{"session_id": sid, "remote": r.RemoteAddr}).Warn("httptun server upload session missing backend conn")
-		http.Error(w, "conflict", http.StatusConflict)
-		return
-	}
-	marker := ""
-	if reqID := strings.TrimSpace(r.URL.Query().Get("req_id")); reqID != "" {
-		marker = "upload:" + reqID
-		if cached, statusCode, body, inFlight := session.StartPacketRequest(marker); inFlight {
-			log.WithFields(log.Fields{"session_id": sid, "req_id": reqID, "remote": r.RemoteAddr}).Warn("httptun server packet upload request already in-flight")
-			http.Error(w, "request in-flight", http.StatusConflict)
-			return
-		} else if cached {
-			if statusCode == 0 {
-				statusCode = http.StatusOK
-			}
-			w.WriteHeader(statusCode)
-			if len(body) > 0 {
-				_, _ = w.Write(body)
-			}
-			return
-		}
-		defer func() {
-			if rec := recover(); rec != nil {
-				session.ClearInFlightPacketRequest(marker)
-				panic(rec)
-			}
-		}()
-	}
-
-	respondErr := func(statusCode int, msg string) {
-		if marker != "" {
-			session.ClearInFlightPacketRequest(marker)
-		}
-		http.Error(w, msg, statusCode)
-	}
-
-	log.WithFields(log.Fields{"session_id": sid, "remote": r.RemoteAddr}).Debug("httptun server upload stream opened")
-	seenDataFrame := false
-
-	for {
-		frame, err := ReadFrame(r.Body, s.cfg.MaxFrameSize)
-		if err != nil {
-			if err == io.EOF {
-				if !seenDataFrame {
-					log.WithField("session_id", sid).Warn("httptun server upload closed before first data frame")
-				}
-				log.WithField("session_id", sid).Debug("httptun server upload stream eof")
-				if marker != "" {
-					session.CompletePacketRequest(marker, http.StatusOK, nil)
-				}
-				s.abortStreamUpload(session, marker, "upload_eof_without_fin")
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-			log.WithField("session_id", sid).WithError(err).Warn("httptun server read upload frame failed")
-			s.abortStreamUpload(session, marker, "upload_read_error")
-			respondErr(http.StatusBadRequest, "bad request")
-			return
-		}
-
-		now := time.Now()
-		session.Touch(now)
-
-		switch frame.Type {
-		case FrameData:
-			if !seenDataFrame {
-				seenDataFrame = true
-				log.WithFields(log.Fields{"session_id": sid, "payload_bytes": len(frame.Payload)}).Debug("httptun server received first upload data frame")
-			}
-			if _, err := conn.Write(frame.Payload); err != nil {
-				log.WithField("session_id", sid).WithError(err).Warn("httptun server forward upload payload failed")
-				s.abortStreamUpload(session, marker, "upload_backend_error")
-				respondErr(http.StatusBadGateway, "bad gateway")
-				return
-			}
-		case FramePing:
-			continue
-		case FrameFIN:
-			if tcpConn, ok := conn.(*net.TCPConn); ok {
-				_ = tcpConn.CloseWrite()
-			}
-			session.CloseUpload(now)
-			s.gcClosedSession(session)
-			if marker != "" {
-				session.CompletePacketRequest(marker, http.StatusOK, nil)
-			}
-			log.WithField("session_id", sid).Debug("httptun server upload closed by FIN")
-			w.WriteHeader(http.StatusOK)
-			return
-		case FrameRST:
-			session.Close("upload_rst", now)
-			s.sessions.Delete(session.ID)
-			if marker != "" {
-				session.CompletePacketRequest(marker, http.StatusOK, nil)
-			}
-			log.WithField("session_id", sid).Warn("httptun server upload reset by client")
-			w.WriteHeader(http.StatusOK)
-			return
-		default:
-			log.WithFields(log.Fields{"session_id": sid, "frame_type": frame.Type}).Warn("httptun server upload got unsupported frame")
-			s.abortStreamUpload(session, marker, "upload_bad_frame")
-			respondErr(http.StatusBadRequest, "bad request")
-			return
-		}
-	}
-}
-
-func (s *Server) abortStreamUpload(session *Session, marker, reason string) {
-	if marker != "" {
-		return
-	}
-	session.Close(reason, time.Now())
-	s.sessions.Delete(session.ID)
-	log.WithFields(log.Fields{"session_id": session.ID, "reason": reason}).Warn("httptun server stream upload aborted")
-}
-
-func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, sid string) {
-	session, ok := s.lookupSession(sid)
-	if !ok {
-		log.WithFields(log.Fields{"session_id": sid, "remote": r.RemoteAddr}).Warn("httptun server download session not found")
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-	conn := session.Conn()
-	if conn == nil {
-		log.WithFields(log.Fields{"session_id": sid, "remote": r.RemoteAddr}).Warn("httptun server download session missing backend conn")
-		http.Error(w, "conflict", http.StatusConflict)
-		return
-	}
-
-	packetMode := strings.TrimSpace(r.URL.Query().Get("packet")) == "1"
-	if packetMode {
-		if reqID := strings.TrimSpace(r.URL.Query().Get("req_id")); reqID != "" {
-			marker := "download:" + reqID
-			if cached, statusCode, body, inFlight := session.StartPacketRequest(marker); inFlight {
-				log.WithFields(log.Fields{"session_id": sid, "req_id": reqID, "remote": r.RemoteAddr}).Warn("httptun server packet download request already in-flight")
-				http.Error(w, "request in-flight", http.StatusConflict)
-				return
-			} else if cached {
-				if statusCode == 0 {
-					statusCode = http.StatusOK
-				}
-				w.Header().Set("Content-Type", "application/octet-stream")
-				w.Header().Set("Cache-Control", "no-store")
-				w.WriteHeader(statusCode)
-				if len(body) > 0 {
-					_, _ = w.Write(body)
-				}
-				return
-			}
-
-			var cache bytes.Buffer
-			complete := func() {
-				session.CompletePacketRequest(marker, http.StatusOK, cache.Bytes())
-			}
-			clear := func() {
-				session.ClearInFlightPacketRequest(marker)
-			}
-
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusOK)
-
-			flusher, _ := w.(http.Flusher)
-			buf := make([]byte, s.cfg.MaxFrameSize)
-			packetDeadline := time.Now().Add(s.cfg.PacketDownloadTimeout)
-			session.TouchFuture(packetDeadline)
-			_ = conn.SetReadDeadline(packetDeadline)
-
-			for {
-				n, err := conn.Read(buf)
-				now := time.Now()
-				session.Touch(now)
-
-				if n > 0 {
-					payload := append([]byte(nil), buf[:n]...)
-					if err := WriteFrame(&cache, FrameData, payload, s.cfg.MaxFrameSize); err != nil {
-						clear()
-						return
-					}
-					if err := WriteFrame(w, FrameData, payload, s.cfg.MaxFrameSize); err != nil {
-						complete()
-						return
-					}
-					if flusher != nil {
-						flusher.Flush()
-					}
-				}
-
-				if err != nil {
-					if err == io.EOF {
-						if err := WriteFrame(&cache, FrameFIN, nil, s.cfg.MaxFrameSize); err != nil {
-							clear()
-							return
-						}
-						if err := WriteFrame(w, FrameFIN, nil, s.cfg.MaxFrameSize); err != nil {
-							complete()
-							return
-						}
-						if flusher != nil {
-							flusher.Flush()
-						}
-						session.CloseDownload(now)
-						s.gcClosedSession(session)
-						complete()
-						log.WithField("session_id", sid).Debug("httptun server backend connection closed (EOF)")
-						return
-					}
-
-					if ne, ok := err.(net.Error); ok && ne.Timeout() {
-						log.WithField("session_id", sid).Debug("httptun server packet-mode download timeout")
-						complete()
-						return
-					}
-
-					session.Close("download_read_failed", now)
-					s.sessions.Delete(session.ID)
-					clear()
-					log.WithField("session_id", sid).WithError(err).Warn("httptun server read backend payload failed")
-					return
-				}
-			}
-		}
-	}
-
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-
-	flusher, _ := w.(http.Flusher)
-	buf := make([]byte, s.cfg.MaxFrameSize)
-	if packetMode {
-		packetDeadline := time.Now().Add(s.cfg.PacketDownloadTimeout)
-		session.TouchFuture(packetDeadline)
-		_ = conn.SetReadDeadline(packetDeadline)
-	}
-
-	for {
-		if !packetMode && s.cfg.SessionIdleTimeout > 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(s.cfg.SessionIdleTimeout))
-		}
-
-		n, err := conn.Read(buf)
-		now := time.Now()
-		session.Touch(now)
-
-		if n > 0 {
-			if err := WriteFrame(w, FrameData, buf[:n], s.cfg.MaxFrameSize); err != nil {
-				session.Close("download_write_failed", now)
-				s.sessions.Delete(session.ID)
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-
-		if err != nil {
-			if err == io.EOF {
-				_ = WriteFrame(w, FrameFIN, nil, s.cfg.MaxFrameSize)
-				if flusher != nil {
-					flusher.Flush()
-				}
-				session.CloseDownload(now)
-				s.gcClosedSession(session)
-				log.WithField("session_id", sid).Debug("httptun server backend connection closed (EOF)")
-				return
-			}
-
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				if packetMode {
-					log.WithField("session_id", sid).Debug("httptun server packet-mode download timeout")
-					return
-				}
-				if session.IsExpired(now, s.cfg.SessionIdleTimeout) {
-					session.Expire("idle_timeout", now)
-					s.sessions.Delete(session.ID)
-					log.WithField("session_id", sid).Warn("httptun server session expired during download")
-					return
-				}
-				continue
-			}
-
-			session.Close("download_read_failed", now)
-			s.sessions.Delete(session.ID)
-			log.WithField("session_id", sid).WithError(err).Warn("httptun server read backend payload failed")
-			return
-		}
-	}
-}
-
-func (s *Server) handleClose(w http.ResponseWriter, r *http.Request, sid string) {
-	session, ok := s.lookupSession(sid)
-	if !ok {
-		log.WithFields(log.Fields{"session_id": sid, "remote": r.RemoteAddr}).Debug("httptun server close session not found")
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-
-	var req closeRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	reason := strings.TrimSpace(req.Reason)
-	if reason == "" {
-		reason = "client_closed"
-	}
-	session.Close(reason, time.Now())
-	s.sessions.Delete(session.ID)
-	log.WithFields(log.Fields{"session_id": sid, "reason": reason, "remote": r.RemoteAddr}).Info("httptun server session closed")
-	w.WriteHeader(http.StatusOK)
-}
-
-func (s *Server) lookupSession(sid string) (*Session, bool) {
-	sid = strings.TrimSpace(sid)
-	if sid == "" {
-		return nil, false
-	}
-	session, ok := s.sessions.Get(sid)
-	if !ok {
-		return nil, false
-	}
-	now := time.Now()
-	if state := session.State(); state == SessionExpired || (state == SessionClosed && !session.HasDownloadTombstone(now)) {
-		s.sessions.Delete(sid)
-		return nil, false
-	}
-	if reason := session.ExpirationReason(now, s.cfg.SessionIdleTimeout); reason != "" {
-		session.Expire(reason, now)
-		s.sessions.Delete(sid)
-		return nil, false
-	}
-	return session, true
-}
-
-func (s *Server) gcClosedSession(session *Session) {
-	state := session.State()
-	if state == SessionClosed && session.HasDownloadTombstone(time.Now()) {
-		return
-	}
-	if state == SessionClosed || state == SessionExpired {
-		s.sessions.Delete(session.ID)
-	}
-}
-
-func NewHTTPServer(addr string, cfg ServerConfig) (*http.Server, *Server, error) {
-	h, err := NewServer(cfg)
-	if err != nil {
-		return nil, nil, err
-	}
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
-	srv := &http.Server{
-		Addr:      addr,
-		Handler:   h,
-		Protocols: protocols,
-	}
-	return srv, h, nil
-}
-
-func (s *Server) pickMode(reqMode string, r *http.Request) string {
-	selected := pickMode(reqMode, s.cfg.Mode)
-	if selected == "packet" || selected == "stream" {
-		if selected == "packet" || !shouldPreferPacketForRequest(r) {
-			return selected
-		}
-	}
-	if shouldPreferPacketForRequest(r) {
-		log.WithFields(log.Fields{
-			"remote": r.RemoteAddr,
-			"path":   r.URL.Path,
-		}).Debug("httptun server auto mode selected packet for proxy/CDN request")
-		return "packet"
-	}
-	return selected
-}
-
-func pickMode(reqMode, serverMode string) string {
-	reqMode = strings.ToLower(strings.TrimSpace(reqMode))
-	serverMode = strings.ToLower(strings.TrimSpace(serverMode))
-	if serverMode == "stream" || serverMode == "packet" {
-		return serverMode
-	}
-	if reqMode == "stream" || reqMode == "packet" {
-		return reqMode
-	}
-	return "stream"
-}
-
-func shouldPreferPacketForRequest(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	headers := []string{"CF-Ray", "CF-Connecting-IP", "CDN-Loop", "X-CDN-Loop", "X-Forwarded-For"}
-	for _, key := range headers {
-		if strings.TrimSpace(r.Header.Get(key)) != "" {
-			return true
-		}
-	}
-	via := strings.ToLower(strings.TrimSpace(r.Header.Get("Via")))
-	if via != "" && (strings.Contains(via, "cloudflare") || strings.Contains(via, "cdn") || strings.Contains(via, "proxy")) {
-		return true
-	}
-	xfp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")))
-	if xfp == "https" {
-		return true
-	}
-	xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
-	if xff != "" && !strings.HasPrefix(strings.TrimSpace(r.RemoteAddr), "127.0.0.1:") {
-		return true
-	}
-	return false
-}
-
-func StartHTTPServer(ctx context.Context, srv *http.Server) error {
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- srv.ListenAndServe()
 	}()
 
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return srv.Shutdown(shutdownCtx)
-	case err := <-errCh:
-		if err == http.ErrServerClosed {
-			return nil
-		}
-		return err
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.DialTimeout)
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	network := "tcp"
+	if strings.HasPrefix(target, "/") {
+		network = "unix"
 	}
+	conn, err := s.cfg.Dialer.DialContext(ctx, network, target)
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	var id [16]byte
+	rand.Read(id[:])
+	x := &session{id: tokenEncoding.EncodeToString(id[:]), conn: conn, server: s, nextSeq: 1}
+	rand.Read(x.secret[:])
+	rand.Read(x.token[:])
+	x.ctx, x.cancel = context.WithCancel(context.Background())
+
+	s.mu.Lock()
+	if s.ctx.Err() != nil || ctx.Err() != nil {
+		s.mu.Unlock()
+		x.cancel()
+		_ = conn.Close()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	x.mu.Lock() // Initialize timers before publishing the session.
+	x.lastData = time.Now()
+	x.bindTimer = time.AfterFunc(s.cfg.bindTimeout, x.checkBinding)
+	x.bindUntil = x.lastData.Add(s.cfg.bindTimeout)
+	x.idleTimer = time.AfterFunc(s.cfg.SessionIdleTimeout, x.checkIdle)
+	s.sessions[x.id] = x
+	published = true
+	resp := OpenResponse{
+		SessionID:     x.id,
+		SessionSecret: tokenEncoding.EncodeToString(x.secret[:]),
+		DownToken:     tokenEncoding.EncodeToString(x.token[:]),
+		MaxFrameSize:  s.cfg.MaxFrameSize, MaxUploadSize: s.cfg.MaxUploadSize,
+		CoalesceMS:       2,
+		RotateIntervalMS: s.cfg.RotateInterval.Milliseconds(),
+		RotateGraceMS:    s.cfg.rotateGrace.Milliseconds(),
+		PingIntervalMS:   s.cfg.pingInterval.Milliseconds(),
+		IdleTimeoutMS:    s.cfg.SessionIdleTimeout.Milliseconds(),
+	}
+	s.mu.Unlock()
+	x.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = rc.SetWriteDeadline(time.Now().Add(frameWriteTimeout))
+	if err := json.NewEncoder(w).Encode(resp); err != nil || rc.Flush() != nil || r.Context().Err() != nil {
+		x.close()
+	}
+}
+
+func readAuth(r io.Reader, x *session) bool {
+	f, err := readFrame(r, 0, FrameAuth)
+	return err == nil && subtle.ConstantTimeCompare(f.Payload, x.secret[:]) == 1
+}
+
+func bodyEnded(r io.Reader) bool {
+	var extra [1]byte
+	n, err := io.ReadFull(r, extra[:])
+	return n == 0 && err == io.EOF
+}
+
+// watch joins the callback on exit so it cannot act on a returned ResponseWriter.
+func watch(ctx context.Context, f func()) func() bool {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		f()
+	})
+	var once sync.Once
+	var stopped bool
+	return func() bool {
+		once.Do(func() {
+			stopped = stop()
+			if !stopped {
+				<-done
+			}
+		})
+		return stopped
+	}
+}
+
+func (s *Server) handleClose(w http.ResponseWriter, r *http.Request, x *session) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(shortReadTimeout))
+	if !readAuth(r.Body, x) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	_, err := readFrame(r.Body, 0, FrameRST)
+	valid := err == nil && bodyEnded(r.Body)
+	x.close()
+	if !valid {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) handleUp(w http.ResponseWriter, r *http.Request, x *session, rawSeq string) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(shortReadTimeout))
+	if !readAuth(r.Body, x) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	seq, err := strconv.ParseUint(rawSeq, 10, 64)
+	if err != nil || strconv.FormatUint(seq, 10) != rawSeq {
+		x.close()
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if !x.beginUpload(seq) {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	success, finishes := false, false
+	defer func() {
+		x.finishUpload(finishes, success)
+	}()
+	stopRead := watch(x.ctx, func() { _ = rc.SetReadDeadline(time.Now()) })
+	defer stopRead()
+	stopRequest := watch(r.Context(), x.close)
+	defer stopRequest()
+	body, err := readUploadBody(r, s.cfg.MaxUploadSize)
+	stopRead()
+	if err != nil {
+		var oversized *http.MaxBytesError
+		if errors.As(err, &oversized) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		} else {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+		return
+	}
+	fin, valid := validateUpload(body, s.cfg.MaxFrameSize)
+	if !valid {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if x.ctx.Err() != nil || writeUpload(x, body, fin) != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	stopWrite := watch(x.ctx, func() { _ = rc.SetWriteDeadline(time.Now()) })
+	defer stopWrite()
+	if err := rc.SetWriteDeadline(time.Now().Add(frameWriteTimeout)); err != nil || x.ctx.Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	var ack [8]byte
+	binary.BigEndian.PutUint64(ack[:], seq)
+	if writeFrame(w, FrameACK, ack[:]) != nil || rc.Flush() != nil || !stopRequest() || r.Context().Err() != nil || !stopWrite() || x.ctx.Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
+	success, finishes = true, fin
+}
+
+func readUploadBody(r *http.Request, limit int) ([]byte, error) {
+	limit -= HeaderSize + secretSize
+	if r.ContentLength >= 0 {
+		size := r.ContentLength - HeaderSize - secretSize
+		if size > int64(limit) {
+			return nil, &http.MaxBytesError{Limit: int64(limit)}
+		}
+		if size < 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		body := make([]byte, int(size))
+		_, err := io.ReadFull(r.Body, body)
+		return body, err
+	}
+	// Grow only as bytes arrive and keep the allocation within the wire limit.
+	body := make([]byte, 0, min(4096, limit))
+	for {
+		at := len(body)
+		if at == cap(body) {
+			if at == limit {
+				var extra [1]byte
+				n, err := io.ReadFull(r.Body, extra[:])
+				if n != 0 {
+					return nil, &http.MaxBytesError{Limit: int64(limit)}
+				}
+				if err == io.EOF {
+					return body, nil
+				}
+				return nil, err
+			}
+			bigger := make([]byte, at, min(at*2, limit))
+			copy(bigger, body)
+			body = bigger
+		}
+		body = body[:cap(body)]
+		n, err := r.Body.Read(body[at:])
+		body = body[:at+n]
+		switch err {
+		case nil:
+		case io.EOF:
+			return body, nil
+		default:
+			return nil, err
+		}
+	}
+}
+
+func validateUpload(body []byte, maxFrame int) (fin, valid bool) {
+	if len(body) == 0 {
+		return false, false
+	}
+	for len(body) >= HeaderSize {
+		typ := FrameType(body[0])
+		n := binary.BigEndian.Uint32(body[1:HeaderSize])
+		if typ == FrameFIN {
+			return true, n == 0 && len(body) == HeaderSize
+		}
+		if typ != FrameData || !validSize(typ, n, maxFrame) || uint64(n) > uint64(len(body)-HeaderSize) {
+			return false, false
+		}
+		body = body[HeaderSize+int(n):]
+	}
+	return false, len(body) == 0
+}
+
+func writeUpload(x *session, body []byte, fin bool) error {
+	for len(body) > HeaderSize {
+		if err := x.conn.SetWriteDeadline(time.Now().Add(frameWriteTimeout)); err != nil {
+			return err
+		}
+		end := HeaderSize + int(binary.BigEndian.Uint32(body[1:HeaderSize]))
+		if err := writeAll(x.conn, body[HeaderSize:end]); err != nil {
+			return err
+		}
+		x.touch()
+		body = body[end:]
+	}
+	if fin {
+		return closeWrite(x.conn)
+	}
+	return nil
 }

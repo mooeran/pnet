@@ -54,30 +54,23 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			cancel()
 			return nil, err
 		}
-		packetDownloadTimeout, err := config.ParseHTTPTunDuration(cfg.Server.PacketDownloadTimeout, 10*time.Second)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		resumeGracePeriod, err := config.ParseHTTPTunDuration(cfg.Server.ResumeGracePeriod, 60*time.Second)
+		rotateInterval, err := config.ParseHTTPTunDuration(cfg.Server.RotateInterval, 75*time.Second)
 		if err != nil {
 			cancel()
 			return nil, err
 		}
 
 		h, err := httptun.NewServer(httptun.ServerConfig{
-			TunnelPath:            cfg.Server.TunnelPath,
-			AuthToken:             cfg.Server.AuthToken,
-			AllowTargets:          cfg.Server.AllowTargets,
-			Mode:                  cfg.Server.Mode,
-			SessionIdleTimeout:    idleTimeout,
-			MaxFrameSize:          cfg.Server.MaxFrameSize,
-			MaxSessions:           cfg.Server.MaxSessions,
-			DialTimeout:           dialTimeout,
-			Dialer:                NetDialerWithTimeout(dialTimeout),
-			PacketDownloadTimeout: packetDownloadTimeout,
-			ResumeBufferSize:      cfg.Server.ResumeBufferSize,
-			ResumeGracePeriod:     resumeGracePeriod,
+			TunnelPath:         cfg.Server.TunnelPath,
+			AuthToken:          cfg.Server.AuthToken,
+			AllowTargets:       cfg.Server.AllowTargets,
+			SessionIdleTimeout: idleTimeout,
+			MaxFrameSize:       cfg.Server.MaxFrameSize,
+			MaxUploadSize:      cfg.Server.MaxUploadSize,
+			RotateInterval:     rotateInterval,
+			MaxSessions:        cfg.Server.MaxSessions,
+			DialTimeout:        dialTimeout,
+			Dialer:             NetDialerWithTimeout(dialTimeout),
 		})
 		if err != nil {
 			cancel()
@@ -127,37 +120,7 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			cancel()
 			return nil, err
 		}
-		packetPollInterval, err := config.ParseHTTPTunDuration(entry.PacketPollInterval, 100*time.Millisecond)
-		if err != nil {
-			svc.close()
-			cancel()
-			return nil, err
-		}
-		packetPollMaxInterval, err := config.ParseHTTPTunDuration(entry.PacketPollMaxInterval, time.Second)
-		if err != nil {
-			svc.close()
-			cancel()
-			return nil, err
-		}
 		requestTimeout, err := config.ParseHTTPTunDuration(entry.RequestTimeout, 20*time.Second)
-		if err != nil {
-			svc.close()
-			cancel()
-			return nil, err
-		}
-		retryWindow, err := config.ParseHTTPTunDuration(entry.RetryWindow, 60*time.Second)
-		if err != nil {
-			svc.close()
-			cancel()
-			return nil, err
-		}
-		retryInitialBackoff, err := config.ParseHTTPTunDuration(entry.RetryInitialBackoff, 300*time.Millisecond)
-		if err != nil {
-			svc.close()
-			cancel()
-			return nil, err
-		}
-		retryMaxBackoff, err := config.ParseHTTPTunDuration(entry.RetryMaxBackoff, 5*time.Second)
 		if err != nil {
 			svc.close()
 			cancel()
@@ -165,24 +128,18 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 		}
 
 		client, err := httptun.NewClient(httptun.ClientConfig{
-			Name:                  entry.Name,
-			Listen:                entry.Listen,
-			ServerURL:             entry.ServerURL,
-			TunnelPath:            entry.TunnelPath,
-			Target:                entry.Target,
-			AuthToken:             entry.AuthToken,
-			Mode:                  entry.Mode,
-			EnableHTTP3:           entry.EnableHTTP3,
-			Socks5Proxy:           entry.Socks5Proxy,
-			DialTimeout:           dialTimeout,
-			MaxFrameSize:          entry.MaxFrameSize,
-			PacketPollInterval:    packetPollInterval,
-			PacketPollMaxInterval: packetPollMaxInterval,
-			RequestTimeout:        requestTimeout,
-			RetryWindow:           retryWindow,
-			RetryInitialBackoff:   retryInitialBackoff,
-			RetryMaxBackoff:       retryMaxBackoff,
-			ResumeBufferSize:      entry.ResumeBufferSize,
+			Name:           entry.Name,
+			Listen:         entry.Listen,
+			ServerURL:      entry.ServerURL,
+			TunnelPath:     entry.TunnelPath,
+			Target:         entry.Target,
+			AuthToken:      entry.AuthToken,
+			EnableHTTP3:    entry.EnableHTTP3,
+			Socks5Proxy:    entry.Socks5Proxy,
+			DialTimeout:    dialTimeout,
+			MaxFrameSize:   entry.MaxFrameSize,
+			MaxUploadSize:  entry.MaxUploadSize,
+			RequestTimeout: requestTimeout,
 		})
 		if err != nil {
 			svc.close()
@@ -238,7 +195,7 @@ func newHTTPTunServerRouter(tunnelPath, proxyPass string, tunnelHandler http.Han
 
 func (h *httpTunServerRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.isTunnelPath(r.URL.Path) {
-		log.WithFields(log.Fields{"route": "tunnel", "method": r.Method, "path": r.URL.Path, "remote": r.RemoteAddr}).Debug("httptun router dispatch")
+		log.WithFields(log.Fields{"route": "tunnel", "method": r.Method, "remote": r.RemoteAddr}).Debug("httptun router dispatch")
 		h.tunnelHandler.ServeHTTP(w, r)
 		return
 	}
@@ -331,6 +288,10 @@ func (s *httpTunService) close() {
 			s.clients[i].Close()
 		}
 		s.clients = nil
+		if s.serverHandler != nil {
+			s.serverHandler.Close()
+			s.serverHandler = nil
+		}
 		if s.serverHTTP != nil {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = s.serverHTTP.Shutdown(shutdownCtx)
@@ -340,10 +301,6 @@ func (s *httpTunService) close() {
 		if s.serverListener != nil {
 			_ = s.serverListener.Close()
 			s.serverListener = nil
-		}
-		if s.serverHandler != nil {
-			s.serverHandler.Close()
-			s.serverHandler = nil
 		}
 	})
 }

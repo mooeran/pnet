@@ -17,7 +17,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -296,7 +295,7 @@ func (p *VirtPipe) checkReadTimeout() {
 		select {
 		case <-p.ctx.Done():
 			return
-		case action.retErr <- errors.New("read timeout"):
+		case action.retErr <- os.ErrDeadlineExceeded:
 		}
 	}
 }
@@ -433,16 +432,29 @@ func (p *VirtPipe) notifySpaceLocked() {
 }
 
 func (p *VirtPipe) run() {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
 	for {
+		p.locker.Lock()
+		var readDeadline <-chan time.Time
+		if len(p.pendingActions[actReadPipe]) != 0 && !p.readTimeout.IsZero() {
+			timer.Reset(time.Until(p.readTimeout))
+			readDeadline = timer.C
+		}
+		p.locker.Unlock()
+
 		select {
 		case <-p.ctx.Done():
 			return
 		case <-p.evt:
-			p.processWriteActions()
-			p.processReadActions()
-			if p.isReadEOF() {
-				return
-			}
+		case <-readDeadline:
+		}
+		timer.Stop()
+		p.processWriteActions()
+		p.processReadActions()
+		if p.isReadEOF() {
+			return
 		}
 	}
 }
