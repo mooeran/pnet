@@ -144,3 +144,54 @@ func TestValidateSSHPasswordRequiresBcrypt(t *testing.T) {
 		t.Fatalf("Validate() rejected bcrypt password: %v", err)
 	}
 }
+
+func TestSocksProxyAuthValidation(t *testing.T) {
+	if err := (SocksProxyConfig{}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := (SocksProxyConfig{Username: "a", Password: strings.Repeat("b", 255)}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := (SocksProxyConfig{Username: strings.Repeat("a", 255), Password: " "}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []SocksProxyConfig{
+		{Username: "alice"},
+		{Password: "secret"},
+		{Username: " alice", Password: "secret"},
+		{Username: "alice\t", Password: "secret"},
+		{Username: strings.Repeat("a", 256), Password: "secret"},
+		{Username: "alice", Password: strings.Repeat("é", 128)},
+	} {
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate() accepted %+v", cfg)
+		}
+	}
+	if err := (SocksProxyConfig{Upstream: "127.0.0.1:1080"}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := (SocksProxyConfig{Upstream: "@exit", UpstreamUsername: "exit", UpstreamPassword: "secret"}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []SocksProxyConfig{
+		{UpstreamUsername: "exit", UpstreamPassword: "secret"},
+		{Upstream: "@exit", UpstreamUsername: "exit"},
+		{Upstream: " @exit"},
+		{Upstream: "@"},
+		{Upstream: "$peer"},
+		{Upstream: "not-a-port"},
+	} {
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate() accepted upstream %+v", cfg)
+		}
+	}
+}
+
+func TestValidateSupplementRejectsIncompleteSocksProxyCredentials(t *testing.T) {
+	for _, credential := range []string{"username: alice", "password: secret"} {
+		err := ValidateSupplement([]byte("socks5:\n  enabled: true\n  " + credential + "\n"))
+		if err == nil || !strings.Contains(err.Error(), "socks5.username and socks5.password must both be set") {
+			t.Errorf("ValidateSupplement() = %v, want incomplete SOCKS5 credential error", err)
+		}
+	}
+}

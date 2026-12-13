@@ -408,6 +408,13 @@ ftun:
 socks5:
   enabled: true
   listen: 127.0.0.1:1080
+  # 两者都填写后只接受用户名密码。留空则只接受无认证。
+  # username: alice
+  # password: replace-with-a-secret
+  # 经另一个 pnet SOCKS5 出口转发 TCP 和 UDP。upstream 可以是 host:port、@虚拟端口或 $peer/resource。
+  # upstream: "@exit-socks"
+  # upstream_username: exit
+  # upstream_password: replace-with-the-exit-secret
 
 # HTTP 代理（支持普通 HTTP 转发和 CONNECT，可选上游 SOCKS5）
 http_proxy:
@@ -704,7 +711,10 @@ socks5:
 ### SOCKS5
 
 - 监听：`127.0.0.1:1080`（默认）
-- 路由规则：TCP CONNECT 目标主机以 `.pnet` 结尾 → p2p 隧道；其他 TCP 目标和非 `.pnet` UDP ASSOCIATE 数据报 → 直接拨号；UDP `.pnet` 目标不支持
+- 认证：`username` 与 `password` 都留空时只接受无认证。两者都填写后只接受 RFC 1929 用户名密码。只填其中一项会导致配置校验失败。两项各 1–255 字节，用户名首尾不能有空白，密码按客户端发送的原始字节比较
+- 路由规则：TCP CONNECT 目标主机以 `.pnet` 结尾 → p2p 隧道；配置了 `upstream` 时，其余 TCP 和 UDP 经该上游 SOCKS5 转发；否则直接拨号。UDP `.pnet` 目标不支持
+- 未配置 `upstream` 时，UDP ASSOCIATE 使用独立 UDP 套接字。监听地址是 `@虚拟端口` 或 Unix socket 时，这个套接字绑在 `127.0.0.1`，只对本机客户端可达
+- 配置 `upstream` 后，客户端仍按 RFC 1928 把数据报发到本机 UDP 口。pnet 把这些数据报封装进一条到上游的 TCP 连接，由上游发出真正的 UDP，并把响应原路送回。一条 UDP ASSOCIATE 共用这一条上游连接。配置了 `upstream` 的监听器拒绝入站 UDP over TCP 帧模式请求，因此接收该模式的出口监听器必须省略 `upstream`。经 httptun 使用时，把 httptun 客户端 `listen` 设成同一个 `@name`，`target` 指向上游的 SOCKS 虚拟端口
 - 主机名格式：`<peername>.pnet` 或 `<peername>.<resourcename>.pnet`
 - 固定域名 `host.pnet` → 当前默认网关 IP（Docker/WSL 访问宿主机），经本代理或 ftun 拨号时自动替换
 

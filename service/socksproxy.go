@@ -1,9 +1,12 @@
 // socksproxy implements a minimal SOCKS5 proxy server (RFC 1928).
 //
 // CONNECT and UDP ASSOCIATE are supported. Non-pnet UDP targets are dialled
-// directly; the pnet tunnel is stream-based and therefore does not carry UDP
-// resources.
-// Authentication: no-authentication method only.
+// directly unless socks5.upstream is set. The pnet stream tunnel does not carry
+// UDP resources. A direct UDP ASSOCIATE uses a separate UDP socket. With an
+// upstream, clients still use that socket locally, and datagrams are framed on
+// one TCP connection to another pnet SOCKS5, which sends the real UDP.
+// Authentication: no-authentication, or RFC 1929 username/password when both
+// socks5.username and socks5.password are set.
 //
 // The listen address supports TCP ("127.0.0.1:1080") and Unix sockets
 // ("/run/socks.sock" or "unix:///run/socks.sock").
@@ -11,12 +14,14 @@
 // P2P routing: if the SOCKS5 destination hostname ends with ".pnet",
 // the suffix is stripped and the remainder is treated as
 // "peer_name.resource_name" — resolved and dialled via tunnel.Dial.
-// All other destinations are dialled directly over TCP.
+// Other TCP destinations use the configured upstream, or are dialled directly
+// when there is no upstream.
 
 package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -41,20 +46,40 @@ const (
 	socks5ReplyCommandNotSupported  = 0x07
 	socks5ReplyAddrTypeNotSupported = 0x08
 	socks5NoAuth                    = 0x00
+	socks5UserPass                  = 0x02
+	socks5UserPassVersion           = 0x01
 	socks5NoAcceptableMethods       = 0xff
 	socks5UDPMaxDatagramSize        = 65535
 	socks5UDPMaxTrackedTargets      = 256
+	// socks5UDPOverTCP is the reserved byte on UDP ASSOCIATE that asks a pnet
+	// SOCKS5 server to carry datagrams on this TCP connection.
+	socks5UDPOverTCP = 0x01
 )
 
 type socks5Request struct {
-	command byte
-	address socks5Address
+	command  byte
+	reserved byte
+	address  socks5Address
 }
 
 type socks5Address struct {
 	atyp byte
 	host string
 	port uint16
+}
+
+type socks5Auth struct {
+	username string
+	password string
+}
+
+func (a socks5Auth) required() bool {
+	return a.username != "" || a.password != ""
+}
+
+type socks5Upstream struct {
+	addr string
+	auth socks5Auth
 }
 
 func (a socks5Address) hostPort() string {
@@ -76,14 +101,24 @@ func startSocksProxy(ctx context.Context, cfg config.SocksProxyConfig, runtime *
 	if listen == "" {
 		listen = "127.0.0.1:1080"
 	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	ln, err := NetListen(listen)
 	if err != nil {
 		return nil, fmt.Errorf("socks5 listen %s: %w", listen, err)
 	}
 	svcCtx, cancel := context.WithCancel(ctx)
 	svc := &socksProxyService{ln: ln, cancel: cancel}
-	log.WithField("listen", listen).Info("pnet socks5 proxy started")
-	go svc.serve(svcCtx, runtime)
+	log.WithFields(log.Fields{
+		"listen":   listen,
+		"auth":     cfg.Username != "",
+		"upstream": cfg.Upstream != "",
+	}).Info("pnet socks5 proxy started")
+	go svc.serve(svcCtx, runtime, socks5Auth{username: cfg.Username, password: cfg.Password}, socks5Upstream{
+		addr: cfg.Upstream,
+		auth: socks5Auth{username: cfg.UpstreamUsername, password: cfg.UpstreamPassword},
+	})
 	return svc, nil
 }
 
@@ -95,7 +130,7 @@ func (s *socksProxyService) close() {
 	s.ln.Close()
 }
 
-func (s *socksProxyService) serve(ctx context.Context, runtime *nodeRuntime) {
+func (s *socksProxyService) serve(ctx context.Context, runtime *nodeRuntime, auth socks5Auth, upstream socks5Upstream) {
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
@@ -107,20 +142,33 @@ func (s *socksProxyService) serve(ctx context.Context, runtime *nodeRuntime) {
 				return
 			}
 		}
-		go handleSOCKS5(ctx, conn, runtime)
+		go handleSOCKS5(ctx, conn, runtime, auth, upstream)
 	}
 }
 
-func handleSOCKS5(ctx context.Context, conn net.Conn, runtime *nodeRuntime) {
+func handleSOCKS5(ctx context.Context, conn net.Conn, runtime *nodeRuntime, auth socks5Auth, upstream socks5Upstream) {
 	defer conn.Close()
-	request, err := socks5Handshake(conn)
+	request, err := socks5Handshake(conn, auth)
 	if err != nil {
 		log.WithError(err).Debug("socks5 handshake failed")
 		return
 	}
 	if request.command == socks5CmdUDP {
-		if err := handleSOCKS5UDPAssociate(ctx, conn, request.address, runtime); err != nil {
-			log.WithError(err).Debug("socks5 UDP associate failed")
+		var udpErr error
+		switch {
+		case request.reserved == socks5UDPOverTCP:
+			if upstream.addr != "" {
+				socks5WriteReply(conn, socks5ReplyCommandNotSupported)
+				return
+			}
+			udpErr = handleSOCKS5UDPOverTCP(ctx, conn, runtime)
+		case upstream.addr != "":
+			udpErr = handleSOCKS5UDPViaUpstream(ctx, conn, request.address, runtime, upstream)
+		default:
+			udpErr = handleSOCKS5UDPAssociate(ctx, conn, request.address, runtime)
+		}
+		if udpErr != nil {
+			log.WithError(udpErr).Debug("socks5 UDP associate failed")
 		}
 		return
 	}
@@ -132,6 +180,16 @@ func handleSOCKS5(ctx context.Context, conn net.Conn, runtime *nodeRuntime) {
 		// strip ".pnet" suffix → "peer_name.resource_name"
 		p2pTarget := host[:len(host)-len(".pnet")]
 		remote, err = dialP2PTarget(ctx, p2pTarget, runtime)
+	} else if upstream.addr != "" {
+		if runtime != nil {
+			hostport, err = runtime.rewriteHostPort(hostport)
+			if err != nil {
+				log.WithError(err).WithField("target", hostport).Debug("socks5 host.pnet rewrite failed")
+				socks5WriteReply(conn, socks5ReplyHostUnreach)
+				return
+			}
+		}
+		remote, err = dialUpstreamTCP(ctx, upstream, hostport, runtime)
 	} else {
 		if runtime != nil {
 			hostport, err = runtime.rewriteHostPort(hostport)
@@ -156,7 +214,7 @@ func handleSOCKS5(ctx context.Context, conn net.Conn, runtime *nodeRuntime) {
 }
 
 // socks5Handshake performs the SOCKS5 negotiation and parses the request.
-func socks5Handshake(conn net.Conn) (socks5Request, error) {
+func socks5Handshake(conn net.Conn, auth socks5Auth) (socks5Request, error) {
 	buf := make([]byte, 2)
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		return socks5Request{}, err
@@ -165,23 +223,35 @@ func socks5Handshake(conn net.Conn) (socks5Request, error) {
 		return socks5Request{}, fmt.Errorf("not SOCKS5")
 	}
 	nmethods := int(buf[1])
+	if nmethods == 0 {
+		return socks5Request{}, fmt.Errorf("SOCKS5 method list is empty")
+	}
 	methods := make([]byte, nmethods)
 	if _, err := io.ReadFull(conn, methods); err != nil {
 		return socks5Request{}, err
 	}
-	noAuth := false
+	selected := byte(socks5NoAuth)
+	if auth.required() {
+		selected = socks5UserPass
+	}
+	offered := false
 	for _, method := range methods {
-		if method == socks5NoAuth {
-			noAuth = true
+		if method == selected {
+			offered = true
 			break
 		}
 	}
-	if !noAuth {
+	if !offered {
 		_, _ = conn.Write([]byte{socks5Version, socks5NoAcceptableMethods})
 		return socks5Request{}, fmt.Errorf("no supported authentication method")
 	}
-	if _, err := conn.Write([]byte{socks5Version, socks5NoAuth}); err != nil {
+	if _, err := conn.Write([]byte{socks5Version, selected}); err != nil {
 		return socks5Request{}, err
+	}
+	if selected == socks5UserPass {
+		if err := socks5UserPassAuth(conn, auth); err != nil {
+			return socks5Request{}, err
+		}
 	}
 	// Request header
 	hdr := make([]byte, 4)
@@ -203,7 +273,50 @@ func socks5Handshake(conn net.Conn) (socks5Request, error) {
 	if err != nil {
 		return socks5Request{}, err
 	}
-	return socks5Request{command: hdr[1], address: address}, nil
+	return socks5Request{command: hdr[1], reserved: hdr[2], address: address}, nil
+}
+
+func socks5UserPassAuth(conn net.Conn, auth socks5Auth) error {
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		return err
+	}
+	fail := func(reason string) error {
+		_, _ = conn.Write([]byte{socks5UserPassVersion, 0x01})
+		return fmt.Errorf("%s", reason)
+	}
+	if header[0] != socks5UserPassVersion {
+		return fail("unsupported SOCKS5 auth version")
+	}
+	ulen := int(header[1])
+	if ulen == 0 {
+		return fail("empty SOCKS5 username")
+	}
+	user := make([]byte, ulen)
+	if _, err := io.ReadFull(conn, user); err != nil {
+		return err
+	}
+	var plenBuf [1]byte
+	if _, err := io.ReadFull(conn, plenBuf[:]); err != nil {
+		return err
+	}
+	plen := int(plenBuf[0])
+	if plen == 0 {
+		return fail("empty SOCKS5 password")
+	}
+	pass := make([]byte, plen)
+	if _, err := io.ReadFull(conn, pass); err != nil {
+		return err
+	}
+	userOK := subtle.ConstantTimeCompare(user, []byte(auth.username))
+	passOK := subtle.ConstantTimeCompare(pass, []byte(auth.password))
+	if userOK&passOK != 1 {
+		return fail("SOCKS5 authentication failed")
+	}
+	if _, err := conn.Write([]byte{socks5UserPassVersion, 0x00}); err != nil {
+		return err
+	}
+	return nil
 }
 
 func socks5WriteReply(conn net.Conn, rep byte) {
@@ -211,6 +324,10 @@ func socks5WriteReply(conn net.Conn, rep byte) {
 }
 
 func socks5WriteReplyAddr(conn net.Conn, rep byte, addr *net.UDPAddr) error {
+	return socks5WriteReplyAddrRSV(conn, rep, 0x00, addr)
+}
+
+func socks5WriteReplyAddrRSV(conn net.Conn, rep, reserved byte, addr *net.UDPAddr) error {
 	ip := net.IPv4zero
 	port := 0
 	if addr != nil {
@@ -220,7 +337,7 @@ func socks5WriteReplyAddr(conn net.Conn, rep byte, addr *net.UDPAddr) error {
 		port = addr.Port
 	}
 
-	reply := []byte{socks5Version, rep, 0x00}
+	reply := []byte{socks5Version, rep, reserved}
 	if ip4 := ip.To4(); ip4 != nil {
 		reply = append(reply, socks5AtypIPv4)
 		reply = append(reply, ip4...)

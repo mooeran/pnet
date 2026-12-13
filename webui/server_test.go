@@ -19,19 +19,20 @@ import (
 	"pnet/enroll"
 
 	"golang.org/x/crypto/bcrypt"
+	"gopkg.in/yaml.v3"
 )
 
 type mockBackend struct {
-	mu            sync.Mutex
-	store         *ConfigStore
-	enrollEnabled bool
-	nodes         []NodeItem
-	pending       []enroll.PendingView
-	authKeys      []enroll.AuthKey
-	revoked       []enroll.RevokedEntry
-	crlNum        int64
-	pushedNodes   []string
-	aclChanged    int
+	mu              sync.Mutex
+	store           *ConfigStore
+	enrollEnabled   bool
+	nodes           []NodeItem
+	pending         []enroll.PendingView
+	authKeys        []enroll.AuthKey
+	revoked         []enroll.RevokedEntry
+	crlNum          int64
+	pushedNodes     []string
+	aclChanged      int
 	pingRTT         time.Duration
 	pingErr         error
 	updateGroupsErr error
@@ -979,6 +980,13 @@ http_proxy:
   enabled: true
   socks5_proxy: "socks5://proxyuser:proxypass@127.0.0.1:9050"
 
+socks5:
+  enabled: true
+  username: socks-user
+  password: socks-secret
+  upstream: 127.0.0.1:1080
+  upstream_password: upstream-secret
+
 ftun:
   - listen: 127.0.0.1:8080
     target: 10.0.0.2:80
@@ -1014,6 +1022,8 @@ httptun:
 		"direct-client-secret",
 		"bobpass",
 		"bob",
+		"socks-secret",
+		"upstream-secret",
 	} {
 		if strings.Contains(out, secret) {
 			t.Fatalf("redacted output leaked %q:\n%s", secret, out)
@@ -1021,6 +1031,21 @@ httptun:
 	}
 	if !strings.Contains(out, "REDACTED:REDACTED@192.0.2.1:1080") || !strings.Contains(out, "REDACTED:REDACTED@10.0.0.5:1080") {
 		t.Fatalf("expected scrubbed socks5_proxy hosts preserved:\n%s", out)
+	}
+}
+
+func TestRedactControlConfigSOCKS5WhitespacePassword(t *testing.T) {
+	raw := []byte("socks5:\n  enabled: true\n  username: alice\n  password: \" \\t \"\n")
+	out, err := RedactControlConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg config.Config
+	if err := yaml.Unmarshal(out, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Socks5.Password != redactedPlaceholder {
+		t.Fatal("SOCKS5 whitespace password was not redacted")
 	}
 }
 

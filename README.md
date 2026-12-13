@@ -293,13 +293,17 @@ Deny rules take precedence. If an allow list is present, the peer must match an 
 socks5:
   enabled: true
   listen: 127.0.0.1:1080
+  # username: alice
+  # password: replace-with-a-secret
 
 http_proxy:
   enabled: true
   listen: 127.0.0.1:8080
 ```
 
-The SOCKS5 and HTTP services are local listeners. Bind them to loopback unless you deliberately need remote clients. See [doc/pnet.md](doc/pnet.md) for the complete routing and proxy behavior.
+The SOCKS5 and HTTP services are local listeners. Bind them to loopback unless you deliberately need remote clients.
+
+SOCKS5 accepts only unauthenticated clients when both `username` and `password` are empty. Set both to require RFC 1929 username/password authentication. Setting just one fails configuration validation. Each value must be 1–255 bytes, and the username cannot start or end with whitespace. The proxy compares the password byte for byte. Without `upstream`, UDP ASSOCIATE uses a separate UDP socket. With `upstream`, clients still send UDP to that local socket, and pnet carries the datagrams on one TCP connection to another pnet SOCKS5, which sends the real UDP. See [doc/pnet.md](doc/pnet.md) for routing and proxy details.
 
 ### Use a relay for nodes behind NAT
 

@@ -112,7 +112,7 @@ func NetDialerWithTimeout(timeout time.Duration) NetDialer {
 // falls back to streamDial (Unix or TCP).
 func netVirtDial(ctx context.Context, addr string) (net.Conn, error) {
 	if VSMgr != nil && isVirtAddr(addr) {
-		return VSMgr.Dial(addr)
+		return VSMgr.dial(ctx, addr)
 	}
 	return streamDial(ctx, addr)
 }
@@ -153,14 +153,14 @@ func isVirtAddr(addr string) bool {
 
 // Dial connects to a virtual listener registered under addr (e.g. "@name").
 func (m *VirtSrvMgr) Dial(addr string) (net.Conn, error) {
-	return m.dial(addr)
+	return m.dial(context.Background(), addr)
 }
 
 func (m *VirtSrvMgr) NetDialer(timeout time.Duration) NetDialer {
 	d := net.Dialer{Timeout: timeout}
 	return NetDialContextFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if isVirtAddr(addr) {
-			return m.dial(addr)
+			return m.dial(ctx, addr)
 		}
 		if strings.HasPrefix(addr, "/") {
 			return net.Dial("unix", addr)
@@ -169,7 +169,10 @@ func (m *VirtSrvMgr) NetDialer(timeout time.Duration) NetDialer {
 	})
 }
 
-func (m *VirtSrvMgr) dial(addr string) (net.Conn, error) {
+func (m *VirtSrvMgr) dial(ctx context.Context, addr string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	hostPart, _, _ := net.SplitHostPort(addr)
 	if hostPart == "" {
 		hostPart = addr
@@ -189,12 +192,18 @@ func (m *VirtSrvMgr) dial(addr string) (net.Conn, error) {
 	clientConn.peerConn = serverConn
 	serverConn.peerConn = clientConn
 
+	var err error
 	select {
+	case <-ctx.Done():
+		err = ctx.Err()
 	case <-srv.ctx.Done():
-		return nil, fmt.Errorf("virtnet: listener %v is closed", addr)
+		err = fmt.Errorf("virtnet: listener %v is closed", addr)
 	case srv.accept <- serverConn:
+		return clientConn, nil
 	}
-	return clientConn, nil
+	_ = clientConn.Close()
+	_ = serverConn.Close()
+	return nil, err
 }
 
 // Listen returns a listener for addr.  If addr starts with '@' a virtual

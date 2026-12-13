@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"strings"
 
@@ -334,11 +335,87 @@ type FtunConfig struct {
 
 // SocksProxyConfig configures the built-in SOCKS5 proxy.
 // CONNECT requests for hosts ending with ".pnet" are routed through the p2p
-// tunnel; other CONNECT and non-pnet UDP ASSOCIATE targets are dialled
-// directly. UDP .pnet targets are not supported by the stream tunnel.
+// tunnel. Other CONNECT and non-pnet UDP targets are dialled directly unless
+// Upstream is set, in which case they are relayed through that SOCKS5 server.
+// UDP .pnet targets are not supported. Username and Password are the RFC 1929
+// credential for clients of this listener. Leave both empty to accept only the
+// no-authentication method. UpstreamUsername and UpstreamPassword are the
+// credential for the upstream server.
 type SocksProxyConfig struct {
-	Enabled bool   `yaml:"enabled"`
-	Listen  string `yaml:"listen,omitempty"` // default "127.0.0.1:1080"
+	Enabled          bool   `yaml:"enabled"`
+	Listen           string `yaml:"listen,omitempty"` // default "127.0.0.1:1080"
+	Username         string `yaml:"username,omitempty"`
+	Password         string `yaml:"password,omitempty"`
+	Upstream         string `yaml:"upstream,omitempty"` // host:port, @name, unix path, or $peer/resource
+	UpstreamUsername string `yaml:"upstream_username,omitempty"`
+	UpstreamPassword string `yaml:"upstream_password,omitempty"`
+}
+
+// Validate checks the SOCKS5 listener credential, upstream address, and
+// upstream credential.
+func (c SocksProxyConfig) Validate() error {
+	if err := validateSOCKS5UserPass("socks5.username", "socks5.password", c.Username, c.Password); err != nil {
+		return err
+	}
+	if err := validateSOCKS5Upstream(c.Upstream); err != nil {
+		return err
+	}
+	if c.Upstream == "" && (c.UpstreamUsername != "" || c.UpstreamPassword != "") {
+		return fmt.Errorf("socks5.upstream_username requires socks5.upstream")
+	}
+	if c.Upstream != "" {
+		if err := validateSOCKS5UserPass("socks5.upstream_username", "socks5.upstream_password", c.UpstreamUsername, c.UpstreamPassword); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSOCKS5UserPass(userField, passField, user, pass string) error {
+	if user == "" && pass == "" {
+		return nil
+	}
+	if user == "" || pass == "" {
+		return fmt.Errorf("%s and %s must both be set", userField, passField)
+	}
+	if strings.TrimSpace(user) != user {
+		return fmt.Errorf("%s must not have leading or trailing whitespace", userField)
+	}
+	if len(user) > 255 || len(pass) > 255 {
+		return fmt.Errorf("%s and %s must each be 1 to 255 bytes", userField, passField)
+	}
+	return nil
+}
+
+func validateSOCKS5Upstream(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	if strings.TrimSpace(addr) != addr {
+		return fmt.Errorf("socks5.upstream must not have leading or trailing whitespace")
+	}
+	switch {
+	case strings.HasPrefix(addr, "@"):
+		if strings.TrimSpace(addr[1:]) == "" || strings.TrimSpace(addr[1:]) != addr[1:] {
+			return fmt.Errorf("socks5.upstream virtual address %q must have a non-empty name", addr)
+		}
+	case strings.HasPrefix(addr, "$"):
+		peer, resource, ok := strings.Cut(addr[1:], "/")
+		if !ok || peer == "" || resource == "" {
+			return fmt.Errorf("socks5.upstream %q must be $peer/resource", addr)
+		}
+	case strings.HasPrefix(addr, "unix://"):
+		if strings.TrimSpace(strings.TrimPrefix(addr, "unix://")) == "" {
+			return fmt.Errorf("socks5.upstream unix socket %q must have a non-empty path", addr)
+		}
+	case strings.HasPrefix(addr, "/"):
+		return nil
+	default:
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			return fmt.Errorf("socks5.upstream %q must be host:port, @name, unix path, or $peer/resource", addr)
+		}
+	}
+	return nil
 }
 
 // HttpProxyConfig configures the built-in HTTP proxy.
@@ -562,6 +639,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.WebUI.Validate(); err != nil {
+		return err
+	}
+	if err := c.Socks5.Validate(); err != nil {
 		return err
 	}
 	for idx, user := range c.SshService.Users {

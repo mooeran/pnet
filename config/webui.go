@@ -194,6 +194,9 @@ func ValidateSupplement(data []byte) error {
 	if err := validateFtun(cfg.Ftun); err != nil {
 		return err
 	}
+	if err := cfg.Socks5.Validate(); err != nil {
+		return err
+	}
 	if err := validateReverseProxy(cfg.Reverse); err != nil {
 		return err
 	}

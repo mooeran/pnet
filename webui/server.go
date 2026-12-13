@@ -1656,6 +1656,14 @@ func RedactControlConfig(data []byte) ([]byte, error) {
 	for _, httpProxy := range mappingValues(root, "http_proxy", nil) {
 		scrubProxyUserinfoKey(httpProxy, "socks5_proxy")
 	}
+	for _, socks := range mappingValues(root, "socks5", nil) {
+		for _, password := range mappingValues(socks, "password", nil) {
+			redactSecretNode(password, false)
+		}
+		for _, password := range mappingValues(socks, "upstream_password", nil) {
+			redactSecretNode(password, false)
+		}
+	}
 	for _, sshSvc := range mappingValues(root, "ssh_service", nil) {
 		for _, users := range mappingValues(sshSvc, "users", nil) {
 			for _, item := range sequenceItems(users) {
@@ -1739,17 +1747,23 @@ func mappingValues(m *yaml.Node, key string, visited map[*yaml.Node]bool) []*yam
 
 func redactMappingKey(m *yaml.Node, key string) {
 	for _, v := range mappingValues(m, key, nil) {
-		redactSecretNode(v)
+		redactSecretNode(v, true)
 	}
 }
 
-func redactSecretNode(v *yaml.Node) {
+func redactSecretNode(v *yaml.Node, trimSpace bool) {
 	target := resolveAlias(v, nil)
 	if target == nil {
 		return
 	}
-	if target.Kind == yaml.ScalarNode && strings.TrimSpace(target.Value) == "" {
-		return
+	if target.Kind == yaml.ScalarNode {
+		value := target.Value
+		if trimSpace {
+			value = strings.TrimSpace(value)
+		}
+		if value == "" {
+			return
+		}
 	}
 	target.Kind = yaml.ScalarNode
 	target.Tag = "!!str"
