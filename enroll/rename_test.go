@@ -8,10 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"regexp"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -249,11 +249,11 @@ func TestAdminRenamePeer(t *testing.T) {
 func TestBundlePayloadOrdinaryRenewGolden(t *testing.T) {
 	b := &Bundle{
 		PeerName: "node-g", PeerID: "12D3KooWTest", Groups: []string{"ops"},
-		NotAfter: time.Unix(1700000000, 0),
-		CertPEM:  "-----BEGIN CERT-----\nMIIB\n-----END CERT-----\n",
-		CAFiles:  []string{"-----BEGIN CERT-----\nCA\n-----END CERT-----\n"},
-		CRLs:     nil,
-		ConfigYAML: "",
+		NotAfter:       time.Unix(1700000000, 0),
+		CertPEM:        "-----BEGIN CERT-----\nMIIB\n-----END CERT-----\n",
+		CAFiles:        []string{"-----BEGIN CERT-----\nCA\n-----END CERT-----\n"},
+		CRLs:           nil,
+		ConfigYAML:     "",
 		ServerPeerName: "center",
 	}
 	payload, err := bundlePayload(b)
@@ -465,8 +465,8 @@ func (b *beginSpyRenamer) Begin(old, new string) (NodeConfigRenameHandle, bool, 
 func (b *beginSpyRenamer) Rollback(NodeConfigRenameHandle, FileSnapshot) (bool, bool, error) {
 	return false, false, nil
 }
-func (b *beginSpyRenamer) Commit(NodeConfigRenameHandle)  {}
-func (b *beginSpyRenamer) Close(NodeConfigRenameHandle)     {}
+func (b *beginSpyRenamer) Commit(NodeConfigRenameHandle) {}
+func (b *beginSpyRenamer) Close(NodeConfigRenameHandle)  {}
 func (b *beginSpyRenamer) LayoutDigest(NodeConfigRenameHandle, FileSnapshot) RenameLayoutDigest {
 	return RenameLayoutDigest{}
 }

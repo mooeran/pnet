@@ -122,7 +122,7 @@ type memberSyncManager struct {
 	// regSuperseded: peername → registry announcements that must not be refetched
 	// or re-ingested after a corrected lower timestamp displaces an unusable future.
 	regSupersededMu sync.Mutex
-	regSuperseded    map[string][]supersededRegistryRecord
+	regSuperseded   map[string][]supersededRegistryRecord
 	// regPublishMu serializes change-driven registry publication decisions.
 	regPublishMu    sync.Mutex
 	regPublishedSum [32]byte

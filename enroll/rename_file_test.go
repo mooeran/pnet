@@ -14,9 +14,9 @@ import (
 )
 
 type testConfigRenamer struct {
-	dir           string
-	afterBegin    func()
-	afterReverse  func(dir, oldName string)
+	dir          string
+	afterBegin   func()
+	afterReverse func(dir, oldName string)
 }
 
 type testRenameSess struct {
@@ -82,7 +82,7 @@ func (t *testConfigRenamer) Rollback(handle NodeConfigRenameHandle, snap FileSna
 }
 
 func (t *testConfigRenamer) Commit(NodeConfigRenameHandle) {}
-func (t *testConfigRenamer) Close(NodeConfigRenameHandle)   {}
+func (t *testConfigRenamer) Close(NodeConfigRenameHandle)  {}
 
 func (t *testConfigRenamer) LayoutDigest(handle NodeConfigRenameHandle, _ FileSnapshot) RenameLayoutDigest {
 	sess, _ := handle.(*testRenameSess)

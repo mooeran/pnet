@@ -27,18 +27,18 @@ type IssuedCert struct {
 }
 
 type NodeRecord struct {
-	PeerName        string       `json:"peername"`
-	PeerID          string       `json:"peerid"`
-	Groups          []string     `json:"groups,omitempty"`
-	Hostname        string       `json:"hostname,omitempty"`
-	OS              string       `json:"os,omitempty"`
-	Status          NodeStatus   `json:"status"`
-	Certs           []IssuedCert `json:"certs,omitempty"`
-	SupersededCerts           []IssuedCert `json:"superseded_certs,omitempty"`
-	RenameSupersededSerials   []string     `json:"rename_superseded_serials,omitempty"`
-	CreatedAt                 time.Time    `json:"created_at"`
-	UpdatedAt       time.Time    `json:"updated_at"`
-	RevokedAt       *time.Time   `json:"revoked_at,omitempty"`
+	PeerName                string       `json:"peername"`
+	PeerID                  string       `json:"peerid"`
+	Groups                  []string     `json:"groups,omitempty"`
+	Hostname                string       `json:"hostname,omitempty"`
+	OS                      string       `json:"os,omitempty"`
+	Status                  NodeStatus   `json:"status"`
+	Certs                   []IssuedCert `json:"certs,omitempty"`
+	SupersededCerts         []IssuedCert `json:"superseded_certs,omitempty"`
+	RenameSupersededSerials []string     `json:"rename_superseded_serials,omitempty"`
+	CreatedAt               time.Time    `json:"created_at"`
+	UpdatedAt               time.Time    `json:"updated_at"`
+	RevokedAt               *time.Time   `json:"revoked_at,omitempty"`
 }
 
 // NotAfter returns the expiry of the newest certificate.

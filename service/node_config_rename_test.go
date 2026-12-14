@@ -26,17 +26,17 @@ func TestNodeConfigRenameSessionForwardAndRollback(t *testing.T) {
 	if err != nil || !moved {
 		t.Fatalf("Begin: moved=%v err=%v", moved, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, newName + ".yml")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, newName+".yml")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, oldName + ".yml")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, oldName+".yml")); !os.IsNotExist(err) {
 		t.Fatal("old should be gone")
 	}
 	rev, finished, err := ren.Rollback(sess, snap)
 	if err != nil || !rev || !finished {
 		t.Fatalf("Rollback: rev=%v finished=%v err=%v", rev, finished, err)
 	}
-	data, _ := os.ReadFile(filepath.Join(dir, oldName + ".yml"))
+	data, _ := os.ReadFile(filepath.Join(dir, oldName+".yml"))
 	if string(data) != "version: 1\n" {
 		t.Fatalf("rollback content = %q", data)
 	}

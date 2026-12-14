@@ -36,9 +36,9 @@ type webuiBackend struct {
 }
 
 type presenceSpan struct {
-	status            string
-	since             time.Time
-	presenceDeadline  time.Time
+	status           string
+	since            time.Time
+	presenceDeadline time.Time
 }
 
 func resolveWebUIMetaPath(cfg *config.Config, configPath string) string {

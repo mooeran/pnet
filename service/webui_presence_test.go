@@ -27,7 +27,7 @@ func TestRegistryPresenceSinceUsesArrivalNotSignedTimestamp(t *testing.T) {
 	if !ok || reg.SeenAt.IsZero() {
 		t.Fatalf("registry SeenAt missing: %+v", reg)
 	}
-	if reg.SeenAt.Before(newIngest.Add(-500 * time.Millisecond)) || reg.SeenAt.After(newIngest.Add(500*time.Millisecond)) {
+	if reg.SeenAt.Before(newIngest.Add(-500*time.Millisecond)) || reg.SeenAt.After(newIngest.Add(500*time.Millisecond)) {
 		t.Fatalf("expected arrival SeenAt near ingest, got %v ingest %v", reg.SeenAt, newIngest)
 	}
 	if !reg.SeenAt.After(signedAt) {

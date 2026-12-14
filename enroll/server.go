@@ -669,10 +669,10 @@ func (s *Server) issueLocked(csr *x509.CertificateRequest, peerName, peerID stri
 		}
 	}
 	leafReq := pki.LeafRequest{
-		PeerName: peerName,
-		PeerID:   peerID,
-		Groups:   groups,
-		Validity: s.opts.CertValidity,
+		PeerName:  peerName,
+		PeerID:    peerID,
+		Groups:    groups,
+		Validity:  s.opts.CertValidity,
 		NotBefore: s.now(),
 	}
 	if s.opts.IssueSerial != nil {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
-	"sync/atomic"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pnet/config"
@@ -54,8 +54,8 @@ const (
 	// registryCacheMaxFutureSkew is how far ahead of local time a signed
 	// registry timestamp may be while still updating dial cache addresses.
 	registryCacheMaxFutureSkew = 24 * time.Hour
-	aclFileName       = "_acl.yml"
-	maxACLFileBytes   = 1 << 20
+	aclFileName                = "_acl.yml"
+	maxACLFileBytes            = 1 << 20
 )
 
 var errPeerCertificateUnavailable = errors.New("peer certificate unavailable from connection security")

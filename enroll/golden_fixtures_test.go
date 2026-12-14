@@ -22,11 +22,11 @@ import (
 )
 
 const (
-	goldenCADir      = "testdata/golden_ca"
-	goldenNodeKey    = "testdata/golden_node.key"
-	goldenNotBefore  = "2024-06-01T12:00:00Z"
-	goldenNotAfter   = "2034-06-01T12:00:00Z"
-	goldenRootSerial = 1001
+	goldenCADir       = "testdata/golden_ca"
+	goldenNodeKey     = "testdata/golden_node.key"
+	goldenNotBefore   = "2024-06-01T12:00:00Z"
+	goldenNotAfter    = "2034-06-01T12:00:00Z"
+	goldenRootSerial  = 1001
 	goldenInterSerial = 1002
 )
 
