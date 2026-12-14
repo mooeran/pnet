@@ -141,6 +141,7 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 		client, err := httptun.NewClient(httptun.ClientConfig{
 			Name:              entry.Name,
 			Listen:            entry.Listen,
+			ListenFunc:        NetListen,
 			ServerURL:         entry.ServerURL,
 			TunnelPath:        entry.TunnelPath,
 			Target:            entry.Target,

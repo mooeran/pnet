@@ -6,6 +6,42 @@ import (
 	"time"
 )
 
+func TestHTTPTunListenValidation(t *testing.T) {
+	server := HttpTunServerConfig{Enabled: true, TunnelPath: "/tun", AllowTargets: []string{"@target"}}
+	client := HttpTunClientEntry{ServerURL: "http://localhost", TunnelPath: "/tun", Target: "@target"}
+	for _, test := range []struct {
+		addr  string
+		valid bool
+	}{
+		{":0", true}, {"localhost:http", true}, {"127.0.0.1:", true},
+		{"[::1]:0", true}, {"[fe80::1%eth0]:8080", true},
+		{"/tmp/http tunnel.sock", true}, {"unix:///tmp/socket", true}, {"unix://tmp/socket", true},
+		{"@local", true}, {"@local:123", true},
+		{"", false}, {"localhost", false}, {"::1:80", false}, {"@", false},
+		{"@two words", false}, {"/", false}, {"unix://", false}, {"unix:///", false}, {" @local", false},
+	} {
+		t.Run(test.addr, func(t *testing.T) {
+			server.Listen, client.Listen = test.addr, test.addr
+			configs := []struct {
+				cfg   HttpTunConfig
+				field string
+			}{
+				{HttpTunConfig{Enabled: true, Server: server}, "httptun.server.listen"},
+				{HttpTunConfig{Enabled: true, Clients: []HttpTunClientEntry{client}}, "httptun.clients[0].listen"},
+			}
+			for _, tc := range configs {
+				err := tc.cfg.Validate()
+				if test.valid && err != nil {
+					t.Errorf("%s rejected %q: %v", tc.field, test.addr, err)
+				}
+				if !test.valid && (err == nil || !strings.Contains(err.Error(), tc.field)) {
+					t.Errorf("%s accepted %q or did not identify the field: %v", tc.field, test.addr, err)
+				}
+			}
+		})
+	}
+}
+
 func TestHttpTunConfigValidateServer(t *testing.T) {
 	cfg := HttpTunConfig{
 		Enabled: true,

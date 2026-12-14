@@ -11,6 +11,37 @@ import (
 	"time"
 )
 
+func TestVirtServerRepeatedClosePreservesReplacement(t *testing.T) {
+	mgr := NewVirtSrvMgr(t.Context())
+	t.Cleanup(func() { _ = mgr.Close() })
+	const addr = "@replacement:123"
+	old, err := mgr.Listen(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := mgr.Listen(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replacement.Close() })
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := mgr.Dial(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	accepted, err := replacement.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accepted.Close()
+}
+
 func TestVirtPipeWriteAppliesBackpressure(t *testing.T) {
 	pipe := NewVirtPipe(context.Background())
 	defer pipe.Close()

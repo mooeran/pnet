@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +21,217 @@ import (
 	"github.com/gorilla/websocket"
 	"golang.org/x/net/http2"
 )
+
+func startHTTPTunTestServer(t *testing.T, target string) config.HttpTunClientEntry {
+	t.Helper()
+	const tunnelPath = "/tun"
+	svc, err := startHttpTun(t.Context(), config.HttpTunConfig{
+		Enabled: true,
+		Server: config.HttpTunServerConfig{
+			Enabled: true, Listen: "127.0.0.1:0", TunnelPath: tunnelPath, AllowTargets: []string{target},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.close)
+	return config.HttpTunClientEntry{
+		ServerURL: "http://" + svc.serverListener.Addr().String(), TunnelPath: tunnelPath, Target: target,
+	}
+}
+
+func TestHTTPTunClientServiceListeners(t *testing.T) {
+	useSOCKS5VirtualManager(t)
+	for _, addr := range []string{"unix://" + filepath.Join(t.TempDir(), "tun.sock"), "@httptun:123"} {
+		t.Run(addr, func(t *testing.T) {
+			entry := startHTTPTunTestServer(t, listenTCPEcho(t, "ping", "pong"))
+			entry.Listen = addr
+			pm := newProxyManager(t.Context(), nil, "")
+			t.Cleanup(pm.Close)
+			if err := pm.Update(&config.Config{HttpTun: config.HttpTunConfig{
+				Enabled: true, Clients: []config.HttpTunClientEntry{entry},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			conn, err := netVirtDial(ctx, addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(conn, "ping"); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, 4)
+			if _, err := io.ReadFull(conn, got); err != nil || string(got) != "pong" {
+				t.Fatalf("tunneled reply = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestHTTPTunVirtualSOCKS5TCPAndUDP(t *testing.T) {
+	mgr := useSOCKS5VirtualManager(t)
+	const exitAddr, tunnelAddr = "@socks-exit", "@socks-tunnel"
+	exit, err := startSocksProxy(t.Context(), config.SocksProxyConfig{
+		Enabled: true, Listen: exitAddr,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(exit.close)
+	clientEntry := startHTTPTunTestServer(t, exitAddr)
+	clientEntry.Listen = tunnelAddr
+	pm := newProxyManager(t.Context(), nil, "")
+	t.Cleanup(pm.Close)
+	if err := pm.Update(&config.Config{
+		Socks5: config.SocksProxyConfig{Enabled: true, Listen: "127.0.0.1:0", Upstream: tunnelAddr},
+		HttpTun: config.HttpTunConfig{
+			Enabled: true, Clients: []config.HttpTunClientEntry{clientEntry},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	localAddr := pm.socks.ln.Addr().String()
+
+	t.Run("CONNECT half-close", func(t *testing.T) {
+		response := bytes.Repeat([]byte("after half-close\n"), mgr.bufferSize/17+1)
+		target, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer target.Close()
+		targetDone := make(chan error, 1)
+		go func() {
+			conn, err := target.AcceptTCP()
+			if err != nil {
+				targetDone <- err
+				return
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				targetDone <- err
+				return
+			}
+			req, err := io.ReadAll(conn)
+			if err != nil || string(req) != "request" {
+				targetDone <- fmt.Errorf("target read %q, %v", req, err)
+				return
+			}
+			_, err = conn.Write(response)
+			targetDone <- err
+		}()
+		conn := dialSOCKS5NoAuth(t, localAddr).(*net.TCPConn)
+		if err := writeSOCKS5Connect(conn, target.Addr().String()); err != nil {
+			t.Fatal(err)
+		}
+		if _, rep, err := readSOCKS5Reply(conn); err != nil || rep != socks5ReplyOK {
+			t.Fatalf("CONNECT reply=%d err=%v", rep, err)
+		}
+		if _, err := io.WriteString(conn, "request"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(conn)
+		if err != nil || !bytes.Equal(got, response) {
+			t.Fatalf("response after half-close got %d bytes, want %d: %v", len(got), len(response), err)
+		}
+		if err := <-targetDone; err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("UDP ASSOCIATE", func(t *testing.T) {
+		control := dialSOCKS5NoAuth(t, localAddr)
+		if _, err := control.Write([]byte{socks5Version, socks5CmdUDP, 0, socks5AtypIPv4, 0, 0, 0, 0, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+		var reply [10]byte
+		if _, err := io.ReadFull(control, reply[:]); err != nil || reply[1] != socks5ReplyOK || reply[3] != socks5AtypIPv4 {
+			t.Fatalf("UDP ASSOCIATE reply=%v err=%v", reply, err)
+		}
+		relay := &net.UDPAddr{IP: net.IP(reply[4:8]), Port: int(binary.BigEndian.Uint16(reply[8:]))}
+		conn, err := net.DialUDP("udp4", nil, relay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		target := listenUDPEcho(t, "udp4", net.IPv4(127, 0, 0, 1))
+		packet, err := encodeSOCKS5UDPResponse(target, []byte("udp-over-httptun"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(packet); err != nil {
+			t.Fatal(err)
+		}
+		var got [128]byte
+		n, err := conn.Read(got[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got[:n], packet) {
+			t.Fatalf("UDP reply=%x, want %x", got[:n], packet)
+		}
+	})
+}
+
+func TestHTTPTunVirtualProxyReloadAndRollback(t *testing.T) {
+	mgr := useSOCKS5VirtualManager(t)
+	const stable, partial, occupied = "@stable", "@partial", "@occupied"
+	blocker, err := mgr.Listen(occupied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+	cfg := func(addrs ...string) *config.Config {
+		tun := config.HttpTunConfig{Enabled: true}
+		for _, addr := range addrs {
+			tun.Clients = append(tun.Clients, config.HttpTunClientEntry{
+				Listen: addr, ServerURL: "http://localhost", TunnelPath: "/tun", Target: "@target",
+			})
+		}
+		return &config.Config{HttpTun: tun}
+	}
+	pm := newProxyManager(t.Context(), nil, "")
+	t.Cleanup(pm.Close)
+
+	if err := pm.Update(cfg(partial, occupied)); err == nil || !strings.Contains(err.Error(), "client[1]") {
+		t.Fatalf("partial startup error = %v", err)
+	}
+	if mgr.serverByName(partial) != nil {
+		t.Fatal("partial startup left a virtual listener registered")
+	}
+	if err := pm.Update(cfg(stable)); err != nil {
+		t.Fatal(err)
+	}
+	before := mgr.serverByName(stable)
+	if err := pm.Update(cfg(stable)); err != nil {
+		t.Fatalf("same-name reload: %v", err)
+	}
+	reloaded := mgr.serverByName(stable)
+	if reloaded == nil || reloaded == before {
+		t.Fatal("same-name reload did not install a fresh listener")
+	}
+	if err := pm.Update(cfg(stable, partial, occupied)); err == nil ||
+		!strings.Contains(err.Error(), "client[2]") || strings.Contains(err.Error(), "rollback failed") {
+		t.Fatalf("failed reload error = %v, want bind error and successful rollback", err)
+	}
+	if restored := mgr.serverByName(stable); restored == nil || restored == reloaded {
+		t.Fatal("rollback did not restore a fresh listener")
+	}
+	if mgr.serverByName(partial) != nil || mgr.serverByName(occupied) != blocker {
+		t.Fatal("rollback left a partial listener or removed the occupied listener")
+	}
+}
 
 func TestStartHttpTunServerSupportsH2C(t *testing.T) {
 	targetAddr := startEchoTarget(t)

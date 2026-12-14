@@ -18,8 +18,10 @@ import (
 )
 
 type ClientConfig struct {
-	Name              string
-	Listen            string
+	Name   string
+	Listen string
+	// ListenFunc defaults to net.Listen with network "tcp".
+	ListenFunc        func(addr string) (net.Listener, error)
 	ServerURL         string
 	TunnelPath        string
 	Target            string
@@ -66,6 +68,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if strings.TrimSpace(cfg.Listen) == "" {
 		return nil, fmt.Errorf("listen is required")
 	}
+	if cfg.ListenFunc == nil {
+		cfg.ListenFunc = func(addr string) (net.Listener, error) {
+			return net.Listen("tcp", addr)
+		}
+	}
 	if err := validateServerURL(cfg.ServerURL); err != nil {
 		return nil, fmt.Errorf("server url: %w", err)
 	}
@@ -101,7 +108,7 @@ func (c *Client) Start(parent context.Context) error {
 	if c.closed || c.listener != nil {
 		return fmt.Errorf("httptun client has already been started or closed")
 	}
-	ln, err := net.Listen("tcp", c.cfg.Listen)
+	ln, err := c.cfg.ListenFunc(c.cfg.Listen)
 	if err != nil {
 		return err
 	}
@@ -110,9 +117,17 @@ func (c *Client) Start(parent context.Context) error {
 	if transport, ok := c.httpClient.Transport.(*adaptiveHTTPTransport); ok {
 		transport.startEdge(ctx)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	closeListener := func() { _ = ln.Close() }
+	stop := watch(ctx, closeListener)
 	c.wg.Go(func() {
-		defer stop()
+		defer func() {
+			// An Accept error also ends the listener's lifetime. Join the
+			// close before leaving the wait group so Close can safely rebind.
+			cancel()
+			if stop() {
+				closeListener()
+			}
+		}()
 		for {
 			local, err := ln.Accept()
 			if err != nil {

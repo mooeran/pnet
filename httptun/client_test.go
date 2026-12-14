@@ -11,8 +11,131 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+type blockingCloseListener struct {
+	acceptError  <-chan struct{}
+	closeStarted chan struct{}
+	finishClose  <-chan struct{}
+	closeCalls   atomic.Int32
+}
+
+func (l *blockingCloseListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.acceptError:
+		return nil, io.ErrUnexpectedEOF
+	case <-l.closeStarted:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *blockingCloseListener) Close() error {
+	if l.closeCalls.Add(1) == 1 {
+		close(l.closeStarted)
+	}
+	<-l.finishClose
+	return nil
+}
+
+func (l *blockingCloseListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func TestClientWaitsForListenerClose(t *testing.T) {
+	for _, reason := range []string{"close", "parent canceled", "accept failed"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				acceptError, finishClose := make(chan struct{}), make(chan struct{})
+				ln := &blockingCloseListener{
+					acceptError: acceptError, closeStarted: make(chan struct{}), finishClose: finishClose,
+				}
+				c, err := NewClient(ClientConfig{
+					Listen: "@test", ServerURL: "http://localhost", TunnelPath: "/tun", Target: "target",
+					ListenFunc: func(addr string) (net.Listener, error) {
+						if addr != "@test" {
+							t.Fatalf("listener factory received %q", addr)
+						}
+						return ln, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(c.Close)
+				defer func() {
+					if finishClose != nil {
+						close(finishClose)
+					}
+				}()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if err := c.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				switch reason {
+				case "parent canceled":
+					cancel()
+				case "accept failed":
+					close(acceptError)
+				}
+				if reason != "close" {
+					synctest.Wait()
+					if ln.closeCalls.Load() != 1 {
+						t.Fatal("listener cleanup did not begin independently of Client.Close")
+					}
+				}
+				closed := make(chan struct{})
+				go func() {
+					c.Close()
+					close(closed)
+				}()
+				synctest.Wait()
+				select {
+				case <-closed:
+					t.Fatal("Client.Close returned before listener cleanup finished")
+				default:
+				}
+				close(finishClose)
+				finishClose = nil
+				<-closed
+				if got := ln.closeCalls.Load(); got != 1 {
+					t.Fatalf("listener Close called %d times, want 1", got)
+				}
+			})
+		})
+	}
+}
+
+func TestClientDefaultTCPListener(t *testing.T) {
+	for _, address := range []string{":0", "127.0.0.1:", "[::1]:0"} {
+		t.Run(address, func(t *testing.T) {
+			if address == "[::1]:0" {
+				probe, err := net.Listen("tcp", address)
+				if err != nil {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				_ = probe.Close()
+			}
+			c, err := NewClient(ClientConfig{
+				Listen: address, ServerURL: "http://localhost", TunnelPath: "/tun", Target: "target",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(c.Close)
+			if err := c.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			host, port, err := net.SplitHostPort(c.ListenAddr())
+			if err != nil || port == "" || port == "0" {
+				t.Fatalf("ListenAddr() = %q, want a bound TCP address", c.ListenAddr())
+			}
+			if address == "[::1]:0" && host != "::1" {
+				t.Fatalf("ListenAddr() = %q, want IPv6 loopback", c.ListenAddr())
+			}
+		})
+	}
+}
 
 func targetListener(t *testing.T) *net.TCPListener {
 	t.Helper()

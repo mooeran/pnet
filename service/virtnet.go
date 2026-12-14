@@ -173,11 +173,13 @@ func (m *VirtSrvMgr) dial(ctx context.Context, addr string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	hostPart, _, _ := net.SplitHostPort(addr)
-	if hostPart == "" {
-		hostPart = addr
+	srv := m.serverByName(addr)
+	if srv == nil {
+		// Preserve the host:port alias when no listener has that exact name.
+		if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+			srv = m.serverByName(host)
+		}
 	}
-	srv := m.serverByName(hostPart)
 	if srv == nil {
 		return nil, fmt.Errorf("virtnet: no listener registered for %v", addr)
 	}
@@ -225,10 +227,12 @@ func (m *VirtSrvMgr) Listen(addr string) (net.Listener, error) {
 	return srv, nil
 }
 
-func (m *VirtSrvMgr) removeServer(name string) {
+func (m *VirtSrvMgr) removeServer(srv *VirtServer) {
 	m.locker.Lock()
 	defer m.locker.Unlock()
-	delete(m.listners, name)
+	if m.listners[srv.name] == srv {
+		delete(m.listners, srv.name)
+	}
 }
 
 // Close shuts down the manager and all virtual listeners.
@@ -635,7 +639,7 @@ func (s *VirtServer) Accept() (net.Conn, error) {
 // Close closes the listener, unblocking any waiting Accept calls.
 func (s *VirtServer) Close() error {
 	s.cancel()
-	s.mgr.removeServer(s.name)
+	s.mgr.removeServer(s)
 	return nil
 }
 

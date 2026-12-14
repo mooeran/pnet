@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"regexp"
 	"strings"
 	"time"
@@ -59,7 +58,7 @@ func (c WebUIConfig) Validate() error {
 	if c.Listen != "" && strings.TrimSpace(c.Listen) != c.Listen {
 		return fmt.Errorf("web_ui.listen must not have leading or trailing whitespace")
 	}
-	if err := validateWebUIListen(c.ListenValue()); err != nil {
+	if err := validateListenAddress("web_ui.listen", c.ListenValue(), true); err != nil {
 		return err
 	}
 	hasPassword := strings.TrimSpace(c.PasswordHash) != ""
@@ -94,34 +93,6 @@ func (c WebUIConfig) Validate() error {
 		return fmt.Errorf("web_ui.state_file must not have leading or trailing whitespace")
 	}
 	return nil
-}
-
-func validateWebUIListen(addr string) error {
-	switch {
-	case strings.HasPrefix(addr, "@"):
-		name := addr[1:]
-		if name == "" || strings.IndexFunc(name, unicode.IsSpace) != -1 {
-			return fmt.Errorf("web_ui.listen virtual address %q must have a non-empty name without whitespace", addr)
-		}
-		return nil
-	case strings.HasPrefix(addr, "unix://"):
-		path := strings.TrimPrefix(addr, "unix://")
-		if strings.TrimSpace(path) == "" || path == "/" {
-			return fmt.Errorf("web_ui.listen unix socket %q must have a non-empty path", addr)
-		}
-		return nil
-	case strings.HasPrefix(addr, "/"):
-		if len(addr) <= 1 || strings.TrimSpace(addr) == "/" {
-			return fmt.Errorf("web_ui.listen unix socket %q must have a non-empty path", addr)
-		}
-		return nil
-	default:
-		_, port, err := net.SplitHostPort(addr)
-		if err != nil || strings.TrimSpace(port) == "" {
-			return fmt.Errorf("web_ui.listen must be host:port, unix socket path, or @name: %q", addr)
-		}
-		return nil
-	}
 }
 
 // ValidateSupplement strictly validates a per-node or group template YAML file

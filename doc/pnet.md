@@ -464,7 +464,7 @@ httptun:
   enabled: true
   clients:
     - name: remote-db
-      listen: 127.0.0.1:25432
+      listen: 127.0.0.1:25432  # 也支持 Unix socket（/path 或 unix:///path）和进程内 @name
       server_url: https://tunnel.example.com
       tunnel_path: /_tunnel/db
       target: 127.0.0.1:5432  # 也支持服务端 allow_targets 中允许的 @虚拟端口

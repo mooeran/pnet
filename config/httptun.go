@@ -24,7 +24,10 @@ func (c HttpTunConfig) Validate() error {
 		}
 	}
 	for i, client := range c.Clients {
-		if err := client.Validate(); err != nil {
+		if err := validateHTTPTunListen(fmt.Sprintf("httptun.clients[%d].listen", i), client.Listen); err != nil {
+			return err
+		}
+		if err := client.validateOptions(); err != nil {
 			return fmt.Errorf("httptun.clients[%d]: %w", i, err)
 		}
 	}
@@ -32,8 +35,8 @@ func (c HttpTunConfig) Validate() error {
 }
 
 func (c HttpTunServerConfig) Validate() error {
-	if strings.TrimSpace(c.Listen) == "" {
-		return fmt.Errorf("httptun.listen is required for server role")
+	if err := validateHTTPTunListen("httptun.server.listen", c.Listen); err != nil {
+		return err
 	}
 	if strings.TrimSpace(c.TunnelPath) == "" {
 		return fmt.Errorf("httptun.tunnel_path is required for server role")
@@ -77,13 +80,17 @@ func (c HttpTunServerConfig) ParseUploadTimeout() (time.Duration, error) {
 }
 
 func (c HttpTunClientEntry) Validate() error {
+	if err := validateHTTPTunListen("httptun.listen", c.Listen); err != nil {
+		return err
+	}
+	return c.validateOptions()
+}
+
+func (c HttpTunClientEntry) validateOptions() error {
 	switch c.EffectiveConnectionSharing() {
 	case "session", "shared":
 	default:
 		return fmt.Errorf("httptun.connection_sharing must be session or shared")
-	}
-	if strings.TrimSpace(c.Listen) == "" {
-		return fmt.Errorf("httptun.listen is required for client role")
 	}
 	if strings.TrimSpace(c.ServerURL) == "" {
 		return fmt.Errorf("httptun.server_url is required for client role")
@@ -116,6 +123,17 @@ func (c HttpTunClientEntry) Validate() error {
 		return fmt.Errorf("httptun.request_timeout: %w", err)
 	}
 	return nil
+}
+
+func validateHTTPTunListen(field, addr string) error {
+	if strings.TrimSpace(addr) == "" {
+		return fmt.Errorf("%s is required", field)
+	}
+	if strings.TrimSpace(addr) != addr {
+		return fmt.Errorf("%s must not have leading or trailing whitespace", field)
+	}
+	// An empty TCP port is equivalent to port 0 for net.Listen.
+	return validateListenAddress(field, addr, false)
 }
 
 // ValidateHTTPTunEdge checks the settings shared by YAML and direct clients.
