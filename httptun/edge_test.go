@@ -132,10 +132,11 @@ func TestEdgeProbesRequireValidTLSAndHead405(t *testing.T) {
 	okIP := netip.MustParseAddr("127.0.0.1")
 	badIP := netip.MustParseAddr("127.0.0.4")
 	candidates := []netip.Addr{okIP, netip.MustParseAddr("127.0.0.2"), netip.MustParseAddr("127.0.0.3"), badIP}
-	a.edge.update([]edgeResult{{badIP, time.Nanosecond}}, time.Now())
+	seedEdge(a.edge, edgeResult{badIP, time.Nanosecond})
 	selection := a.edge.selection()
-	results := a.edge.probe(t.Context(), a.base.TLSClientConfig, candidates, badIP)
-	if len(results) != 1 || results[0].ip != okIP || heads.Load() != 3 {
+	results := a.edge.probe(t.Context(), a.base.TLSClientConfig, candidates)
+	accepted := slices.DeleteFunc(slices.Clone(results), func(r edgeProbeResult) bool { return !r.admitted() })
+	if len(accepted) != 1 || accepted[0].ip != okIP || heads.Load() != 3 {
 		t.Fatalf("HEAD count %d, probe results %+v", heads.Load(), results)
 	}
 	server.mu.Lock()
@@ -144,9 +145,9 @@ func TestEdgeProbesRequireValidTLSAndHead405(t *testing.T) {
 	if sessions != 0 {
 		t.Fatalf("HEAD created %d sessions", sessions)
 	}
-	a.edge.update(results, time.Now())
+	a.edge.update(selection, testEdgeBatch(a.edge, results), results, time.Now(), edgeRecheck{})
 	if a.edge.selection() != selection {
-		t.Fatal("probe failure evicted the current edge")
+		t.Fatal("probe changed the current edge without a verified control and recheck")
 	}
 	_, err = c.open(t.Context())
 	var hostnameError x509.HostnameError
@@ -181,7 +182,7 @@ func TestEdgeSessionHTTP1KeepsDialAddressOnNextDownload(t *testing.T) {
 	c, a := edgeTestClient(t, serverURL, roots, false, "session")
 	old := netip.MustParseAddr("127.0.0.1")
 	next := netip.MustParseAddr("127.0.0.2")
-	a.edge.update([]edgeResult{{old, 100 * time.Millisecond}}, time.Now())
+	seedEdge(a.edge, edgeResult{old, 100 * time.Millisecond})
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	client, closeConn, err := a.newSessionClient(ctx, cancel, c.cfg)
@@ -210,7 +211,7 @@ func TestEdgeSessionHTTP1KeepsDialAddressOnNextDownload(t *testing.T) {
 		}
 	}
 	get(client, "token-1", "first")
-	a.edge.update([]edgeResult{{next, 50 * time.Millisecond}, {old, 100 * time.Millisecond}}, time.Now())
+	seedEdge(a.edge, edgeResult{next, 50 * time.Millisecond}, edgeResult{old, 100 * time.Millisecond})
 	get(client, "token-2", "first")
 	client, closeNext, err := a.newSessionClient(ctx, cancel, c.cfg)
 	if err != nil {
@@ -222,15 +223,18 @@ func TestEdgeSessionHTTP1KeepsDialAddressOnNextDownload(t *testing.T) {
 
 func TestEdgeGainCooldownAndIdle(t *testing.T) {
 	ip1, ip2 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	control := netip.MustParseAddr("198.51.100.1")
 	var changes int
 	e := &edgePreference{cooldown: make(map[netip.Addr]time.Time), wake: make(chan uint64, 1), onChange: func() { changes++ }}
 	now := time.Now()
-	e.update([]edgeResult{{ip1, 50 * time.Millisecond}}, now)
-	e.update([]edgeResult{{ip2, 31 * time.Millisecond}, {ip1, 50 * time.Millisecond}}, now)
+	seedEdge(e, edgeResult{ip1, 50 * time.Millisecond}, edgeResult{control, 70 * time.Millisecond})
+	if intent := testEdgeUpdate(e, now, edgeOK(ip2, 31), edgeOK(ip1, 50), edgeOK(control, 70)); intent.best.IsValid() {
+		t.Fatal("planned a switch with a gain under 20 ms")
+	}
 	if e.selection().ip != ip1 || changes != 1 {
 		t.Fatal("switched with a gain under 20 ms")
 	}
-	e.update([]edgeResult{{ip2, 29 * time.Millisecond}, {ip1, 50 * time.Millisecond}}, now)
+	confirmEdge(t, e, now, edgeOK(ip2, 29), edgeOK(ip1, 50), edgeOK(control, 70))
 	second := e.selection()
 	if second.ip != ip2 || changes != 2 {
 		t.Fatal("did not switch with a gain over 20 ms")
@@ -249,12 +253,14 @@ func TestEdgeGainCooldownAndIdle(t *testing.T) {
 	if e.selection().ip != ip1 || changes != 3 || len(e.cooldown) != 1 {
 		t.Fatal("concurrent reports removed more than the failed edge")
 	}
-	ranked := []edgeResult{{ip2, time.Millisecond}, {ip1, 50 * time.Millisecond}}
-	e.update(ranked, now.Add(2*time.Minute))
+	ranked := []edgeProbeResult{edgeOK(ip2, 1), edgeOK(ip1, 50), edgeOK(control, 70)}
+	if intent := testEdgeUpdate(e, now.Add(2*time.Minute), ranked...); intent.best.IsValid() {
+		t.Fatal("planned a switch during cooldown")
+	}
 	if e.selection().ip != ip1 {
 		t.Fatal("selected edge during cooldown")
 	}
-	e.update(ranked, now.Add(4*time.Minute))
+	confirmEdge(t, e, now.Add(4*time.Minute), ranked...)
 	if e.selection().ip != ip2 {
 		t.Fatal("edge still excluded after cooldown")
 	}
@@ -285,7 +291,7 @@ func TestEdgeQUICFailureFallsBackToSameTCPAddress(t *testing.T) {
 	a.probeTimeout = 150 * time.Millisecond
 	a.useH3 = true
 	ip := netip.MustParseAddr("127.0.0.1")
-	a.edge.update([]edgeResult{{ip, time.Millisecond}}, time.Now())
+	seedEdge(a.edge, edgeResult{ip, time.Millisecond})
 	selection := a.edge.selection()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -360,20 +366,17 @@ func TestEdgeRangeSource(t *testing.T) {
 			if requests.Load() != 1 {
 				t.Fatalf("list requests = %d", requests.Load())
 			}
-			ips := sampleEdgeIPs(src.get(t.Context()))
-			seen := make(map[netip.Addr]bool)
-			for _, ip := range ips {
-				seen[ip] = true
-				if !slices.ContainsFunc(want, func(p netip.Prefix) bool { return p.Contains(ip) }) {
-					t.Fatalf("sample %v outside %v", ip, want)
-				}
-			}
-			if len(seen) != 32 || len(ips) != 32 {
-				t.Fatalf("samples = %v", ips)
-			}
 			for _, prefix := range want {
-				if !slices.ContainsFunc(ips, prefix.Contains) {
-					t.Fatalf("no sample from %v", prefix)
+				seen := make(map[netip.Addr]bool)
+				for range 64 {
+					ip := sampleEdgeIP(prefix, false)
+					if !prefix.Contains(ip) {
+						t.Fatalf("sample %v outside %v", ip, prefix)
+					}
+					seen[ip] = true
+				}
+				if len(seen) <= 8 {
+					t.Fatalf("full-range sampler produced only %d addresses from %v", len(seen), prefix)
 				}
 			}
 		})
@@ -464,7 +467,7 @@ func TestFixedEdgeIPsSkipFetchAndCloseStopsHeadProbe(t *testing.T) {
 func TestEdgeTCPFailureDoesNotRetryWithinSession(t *testing.T) {
 	c, a := edgeTestClient(t, "https://"+edgeTestHost, nil, false, "session")
 	first, next := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
-	a.edge.update([]edgeResult{{first, time.Millisecond}, {next, 2 * time.Millisecond}}, time.Now())
+	seedEdge(a.edge, edgeResult{first, time.Millisecond}, edgeResult{next, 2 * time.Millisecond})
 	var addresses []string
 	a.base.DialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
 		addresses = append(addresses, addr)
@@ -556,7 +559,7 @@ func TestSharedHTTP3EdgeChangePreservesActiveDownload(t *testing.T) {
 	c, a := edgeTestClient(t, serverURL, roots, true, "shared")
 	a.useH3 = true
 	first, second := netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")
-	a.edge.update([]edgeResult{{first, 100 * time.Millisecond}}, time.Now())
+	seedEdge(a.edge, edgeResult{first, 100 * time.Millisecond})
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	get := func() *http.Response {
@@ -573,7 +576,7 @@ func TestSharedHTTP3EdgeChangePreservesActiveDownload(t *testing.T) {
 	}
 	resp := get()
 	defer resp.Body.Close()
-	a.edge.update([]edgeResult{{second, 50 * time.Millisecond}, {first, 100 * time.Millisecond}}, time.Now())
+	seedEdge(a.edge, edgeResult{second, 50 * time.Millisecond}, edgeResult{first, 100 * time.Millisecond})
 	finishOnce.Do(func() { close(finish) })
 	body, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
@@ -585,5 +588,102 @@ func TestSharedHTTP3EdgeChangePreservesActiveDownload(t *testing.T) {
 	body, err = io.ReadAll(resp.Body)
 	if err != nil || string(body) != "second" {
 		t.Fatalf("new response body = %q, error = %v", body, err)
+	}
+}
+
+func TestEdgeProbeStagesRunConcurrentlyOnSameTLSConnections(t *testing.T) {
+	const count = 4
+	var handshakes, heads atomic.Int32
+	tlsReady, headReady := make(chan struct{}), make(chan struct{})
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if heads.Add(1) == count {
+			close(headReady)
+		}
+		select {
+		case <-headReady:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case <-r.Context().Done():
+		}
+	}
+	first := edgeTestServer(t, "127.0.0.1", "0", nil, handler)
+	serverURL, port := edgeTestURL(first)
+	for i := 2; i <= count; i++ {
+		edgeTestServer(t, fmt.Sprintf("127.0.0.%d", i), port, nil, handler)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(first.Certificate())
+	_, a := edgeTestClient(t, serverURL, roots, false, "session")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	a.base.TLSClientConfig.VerifyConnection = func(tls.ConnectionState) error {
+		if handshakes.Add(1) == count {
+			close(tlsReady)
+		}
+		select {
+		case <-tlsReady:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var ips []netip.Addr
+	for i := 1; i <= count; i++ {
+		ips = append(ips, netip.AddrFrom4([4]byte{127, 0, 0, byte(i)}))
+	}
+	results := a.edge.probe(ctx, a.base.TLSClientConfig, ips)
+	for _, r := range results {
+		if !r.admitted() || r.tcp <= 0 || r.tls <= 0 || r.head <= 0 {
+			t.Fatalf("probe stage did not complete: %+v", r)
+		}
+	}
+	if handshakes.Load() != count || heads.Load() != count {
+		t.Fatalf("handshakes=%d HEADs=%d, want %d of each", handshakes.Load(), heads.Load(), count)
+	}
+}
+
+func TestActiveEdgeTunnelPreventsIdlePause(t *testing.T) {
+	for _, sharing := range []string{"session", "shared"} {
+		t.Run(sharing, func(t *testing.T) {
+			targetListener := targetListener(t)
+			targetAddr := targetListener.Addr().String()
+			s, err := NewServer(ServerConfig{TunnelPath: "/tun", AllowTargets: []string{targetAddr}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Close)
+			server := edgeTestServer(t, "127.0.0.1", "0", nil, s.ServeHTTP)
+			serverURL, _ := edgeTestURL(server)
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			c, a := edgeTestClient(t, serverURL, roots, false, sharing)
+			c.cfg.Target = targetAddr
+			ip := netip.MustParseAddr("127.0.0.1")
+			seedEdge(a.edge, edgeResult{ip, time.Millisecond})
+
+			local, peer := net.Pipe()
+			defer peer.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = c.tunnelConn(ctx, local)
+			}()
+			defer func() { cancel(); <-done }()
+			target := acceptTarget(t, targetListener)
+			defer target.Close()
+			a.edge.mu.Lock()
+			previous := a.edge.activity
+			a.edge.mu.Unlock()
+			for range 3 {
+				if a.edge.pause(&previous) || a.edge.selection().ip != ip {
+					t.Fatal("an established tunnel paused edge selection")
+				}
+			}
+			cancel()
+			<-done
+			if a.edge.pause(&previous) || !a.edge.pause(&previous) || a.edge.selection().ip.IsValid() {
+				t.Fatal("scan did not pause after the tunnel closed")
+			}
+		})
 	}
 }

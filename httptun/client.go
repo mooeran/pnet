@@ -182,15 +182,26 @@ func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
 
 	requests := c.clientRequests
 	openCtx := ctx
+	transport, _ := c.httpClient.Transport.(*adaptiveHTTPTransport)
+	if transport != nil && transport.edge != nil {
+		edge := transport.edge
+		edge.mu.Lock()
+		edge.active++
+		edge.mu.Unlock()
+		defer func() {
+			edge.mu.Lock()
+			edge.active--
+			edge.mu.Unlock()
+		}()
+	}
 	if c.cfg.ConnectionSharing == "session" {
-		transport := c.httpClient.Transport.(*adaptiveHTTPTransport)
 		client, closeConn, err := transport.newSessionClient(ctx, cancel, c.cfg)
 		if err != nil {
 			return fmt.Errorf("connect session: %w", err)
 		}
 		defer closeConn()
 		requests.httpClient = client
-	} else if transport, ok := c.httpClient.Transport.(*adaptiveHTTPTransport); ok && transport.edge != nil {
+	} else if transport != nil && transport.edge != nil {
 		if !transport.edge.newSession().ip.IsValid() {
 			// Starting the scan can produce a result before /open dials.
 			openCtx = context.WithValue(ctx, sharedDNSKey{}, true)

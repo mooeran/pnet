@@ -135,38 +135,23 @@ func fetchEdgeRanges(ctx context.Context, endpoint string) ([]netip.Prefix, erro
 	return ranges, nil
 }
 
-func sampleEdgeIPs(ranges []netip.Prefix) []netip.Addr {
-	const count = 32
-	out := make([]netip.Addr, 0, count)
-	seen := make(map[netip.Addr]bool, count)
-	// Take one per prefix per pass, starting at a random offset in each prefix.
-	for len(out) < count {
-		before := len(out)
-		for _, prefix := range ranges {
-			base := prefix.Addr().As4()
-			first := binary.BigEndian.Uint32(base[:])
-			mask := uint32((uint64(1) << (32 - prefix.Bits())) - 1)
-			start := rand.Uint32() & mask
-			for offset := start; ; {
-				binary.BigEndian.PutUint32(base[:], first+offset)
-				ip := netip.AddrFrom4(base)
-				if !seen[ip] {
-					seen[ip] = true
-					out = append(out, ip)
-					break
-				}
-				offset = (offset + 1) & mask
-				if offset == start {
-					break
-				}
-			}
-			if len(out) == count {
-				return out
-			}
+func sampleEdgeIP(prefix netip.Prefix, low bool) netip.Addr {
+	base := prefix.Masked().Addr().As4()
+	first := binary.BigEndian.Uint32(base[:])
+	mask := uint32((uint64(1) << (32 - prefix.Bits())) - 1)
+	if low {
+		if prefix.Bits() <= 24 {
+			first += rand.Uint32() & (mask &^ 255)
+			mask = 255
 		}
-		if len(out) == before {
-			break
+		start := max(1, int(first&255))
+		end := min(8, int((first+mask)&255))
+		if start > end {
+			return netip.Addr{}
 		}
+		binary.BigEndian.PutUint32(base[:], (first&^255)|uint32(start+rand.IntN(end-start+1)))
+	} else {
+		binary.BigEndian.PutUint32(base[:], first+(rand.Uint32()&mask))
 	}
-	return out
+	return netip.AddrFrom4(base)
 }

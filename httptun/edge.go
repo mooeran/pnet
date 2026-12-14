@@ -1,6 +1,7 @@
 package httptun
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -10,12 +11,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 const (
-	edgeScanInterval = 5 * time.Minute
-	edgeCooldown     = 3 * time.Minute
-	edgeMinGain      = 20 * time.Millisecond
+	edgeScanInterval     = 5 * time.Minute
+	edgeCooldown         = 3 * time.Minute
+	edgeMinGain          = 20 * time.Millisecond
+	edgeRecheckDelay     = 30 * time.Second
+	edgeFailureWindow    = 15 * time.Minute
+	edgeRepeatCooldown   = 10 * time.Minute
+	edgeAvailabilityDrop = 0.25
+	edgeDegradedRounds   = 2
 )
 
 type edgeSelection struct {
@@ -35,18 +43,27 @@ type edgePreference struct {
 	fixed                  []netip.Addr
 	ranges                 *edgeRangeSource
 
-	mu       sync.Mutex
-	current  edgeSelection
-	rtt      time.Duration
-	ranked   []edgeResult
-	cooldown map[netip.Addr]time.Time
-	activity uint64
-	quiet    int
-	paused   bool
-	wake     chan uint64
-	onChange func()
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	mu           sync.Mutex
+	current      edgeSelection
+	ranked       []edgeResult
+	cooldown     map[netip.Addr]time.Time
+	activity     uint64
+	active       int
+	lastFailure  map[netip.Addr]time.Time
+	livePool     []edgePoolEntry
+	dead         edgeDeadCache
+	round        uint64
+	fixedNext    int
+	hits         [3]edgeHits
+	availability float64
+	median       time.Duration
+	degraded     int
+	quiet        int
+	paused       bool
+	wake         chan uint64
+	onChange     func()
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
 }
 
 func (e *edgePreference) selection() edgeSelection {
@@ -79,35 +96,170 @@ func (e *edgePreference) newSession() edgeSelection {
 	return e.current
 }
 
-func (e *edgePreference) setLocked(result edgeResult) bool {
-	e.rtt = result.rtt
-	if e.current.ip == result.ip {
+func (e *edgePreference) setLocked(ip netip.Addr) bool {
+	if e.current.ip == ip {
 		return false
 	}
-	e.current = edgeSelection{ip: result.ip, generation: e.current.generation + 1}
+	e.current = edgeSelection{ip: ip, generation: e.current.generation + 1}
 	return true
 }
 
-func (e *edgePreference) update(results []edgeResult, now time.Time) {
+type edgeRecheck struct {
+	best, control netip.Addr
+}
+
+func (r edgeRecheck) candidates(current netip.Addr) []netip.Addr {
+	return []netip.Addr{current, r.best, r.control}
+}
+
+func edgeBatchQuality(batch edgeBatch, results []edgeProbeResult) (common bool, total int, scores []time.Duration) {
+	slow := 0
+	for _, r := range results {
+		if !batch.verified[r.ip] || r.admissionRejected() {
+			continue
+		}
+		total++
+		if r.tcpTimeout() || (r.tcpErr == nil && r.tcp >= edgeSlowTCP) {
+			slow++
+		}
+		if r.admitted() {
+			scores = append(scores, r.score())
+		}
+	}
+	return slow >= 3 && slow*2 >= total, total, scores
+}
+
+func (e *edgePreference) trackQualityLocked(common bool, total int, scores []time.Duration) {
+	if total == 0 {
+		e.degraded = 0
+		return
+	}
+	slices.Sort(scores)
+	var median time.Duration
+	if len(scores) != 0 {
+		mid := len(scores) / 2
+		median = scores[mid]
+		if len(scores)%2 == 0 {
+			median = scores[mid-1] + (median-scores[mid-1])/2
+		}
+	}
+	availability := float64(len(scores)) / float64(total)
+	if common || e.degraded < edgeDegradedRounds && (e.availability-availability >= edgeAvailabilityDrop ||
+		(e.median > 0 && median-e.median >= max(edgeMinGain, e.median/4))) {
+		e.degraded = min(e.degraded+1, edgeDegradedRounds)
+		return
+	}
+	e.degraded, e.availability, e.median = 0, availability, median
+}
+
+func (e *edgePreference) update(selection edgeSelection, batch edgeBatch, results []edgeProbeResult, now time.Time, recheck edgeRecheck) edgeRecheck {
+	common, total, scores := edgeBatchQuality(batch, results)
 	e.mu.Lock()
-	e.ranked = results
+	e.learnLocked(batch, results, common, now)
+	if !recheck.best.IsValid() {
+		e.trackQualityLocked(common, total, scores)
+	}
+	hits := e.hits
+	var next edgeRecheck
+	changed := false
+	if !common && e.current == selection {
+		next, changed = e.applyLocked(batch, results, now, recheck)
+	}
+	e.mu.Unlock()
+	if changed {
+		e.onChange()
+	}
+	if log.IsLevelEnabled(log.DebugLevel) {
+		for _, r := range results {
+			log.WithFields(log.Fields{
+				"host": e.host, "ip": r.ip, "tcp": r.tcp, "tls": r.tls, "head_wait": r.head,
+				"tcp_error": r.tcpErr, "tls_error": r.tlsErr, "head_error": r.headErr, "status": r.status,
+				"common": common, "recheck": recheck.best.IsValid(),
+			}).Debug("httptun edge probe")
+		}
+		log.WithFields(log.Fields{
+			"host": e.host, "low_attempts": hits[edgeLow].attempts, "low_tcp": hits[edgeLow].tcp, "low_405": hits[edgeLow].admitted,
+			"random_attempts": hits[edgeRandom].attempts, "random_tcp": hits[edgeRandom].tcp, "random_405": hits[edgeRandom].admitted,
+		}).Debug("httptun edge exploration totals")
+	}
+	return next
+}
+
+func (e *edgePreference) applyLocked(batch edgeBatch, results []edgeProbeResult, now time.Time, recheck edgeRecheck) (edgeRecheck, bool) {
 	for ip, until := range e.cooldown {
 		if !now.Before(until) {
 			delete(e.cooldown, ip)
 		}
 	}
-	for _, result := range results {
-		if result.ip == e.current.ip {
-			e.rtt = result.rtt
-			break
+	for ip, failed := range e.lastFailure {
+		if now.Sub(failed) >= edgeFailureWindow {
+			delete(e.lastFailure, ip)
 		}
 	}
-	best := e.bestLocked(now)
-	changed := best.ip.IsValid() && (!e.current.ip.IsValid() || best.rtt <= e.rtt-edgeMinGain) && e.setLocked(best)
-	e.mu.Unlock()
-	if changed {
-		e.onChange()
+	// Keep fresh first-batch fallbacks that were outside the recheck.
+	if recheck.best.IsValid() {
+		e.ranked = slices.DeleteFunc(e.ranked, func(r edgeResult) bool { return slices.Contains(batch.ips, r.ip) })
+	} else {
+		e.ranked = e.ranked[:0]
 	}
+	var current, best, control edgeProbeResult
+	for _, r := range results {
+		switch r.ip {
+		case e.current.ip:
+			current = r
+		case recheck.best:
+			best = r
+		case recheck.control:
+			control = r
+		}
+		if r.admitted() && !now.Before(e.cooldown[r.ip]) {
+			e.ranked = append(e.ranked, edgeResult{r.ip, r.score()})
+		}
+	}
+	slices.SortStableFunc(e.ranked, func(a, b edgeResult) int { return cmp.Compare(a.rtt, b.rtt) })
+	if recheck.best.IsValid() {
+		if best.tcpRecovered() && best.admitted() && control.tcpRecovered() && edgeWouldSwitch(current, best) && !now.Before(e.cooldown[best.ip]) {
+			return edgeRecheck{}, e.setLocked(best.ip)
+		}
+		return edgeRecheck{}, false
+	}
+	if !e.current.ip.IsValid() {
+		first := e.bestLocked(now)
+		return edgeRecheck{}, first.ip.IsValid() && e.setLocked(first.ip)
+	}
+	for _, r := range results {
+		if r.ip == e.current.ip || !r.tcpRecovered() || !r.admitted() || now.Before(e.cooldown[r.ip]) {
+			continue
+		}
+		if !best.ip.IsValid() || r.score() < best.score() {
+			best = r
+		}
+	}
+	if !best.ip.IsValid() || !edgeWouldSwitch(current, best) {
+		return edgeRecheck{}, false
+	}
+	// Prefer a verified control with a fresh successful probe.
+	for _, r := range e.ranked {
+		if r.ip != e.current.ip && r.ip != best.ip && batch.verified[r.ip] {
+			return edgeRecheck{best: best.ip, control: r.ip}, false
+		}
+	}
+	for _, ip := range batch.ips {
+		if ip != e.current.ip && ip != best.ip && batch.verified[ip] {
+			return edgeRecheck{best: best.ip, control: ip}, false
+		}
+	}
+	return edgeRecheck{}, false
+}
+
+func (r edgeProbeResult) tcpRecovered() bool {
+	return r.ip.IsValid() && r.tcpErr == nil && r.tcp < edgeSlowTCP
+}
+
+func edgeWouldSwitch(current, best edgeProbeResult) bool {
+	return !current.ip.IsValid() || !current.admitted() ||
+		(current.tcp >= edgeSlowTCP && best.tcp <= current.tcp-edgeMinGain) ||
+		best.score() <= current.score()-edgeMinGain
 }
 
 func (e *edgePreference) bestLocked(now time.Time) edgeResult {
@@ -129,8 +281,23 @@ func (e *edgePreference) failed(selection edgeSelection, err error, owner contex
 		e.mu.Unlock()
 		return
 	}
-	e.cooldown[selection.ip] = now.Add(edgeCooldown)
-	e.setLocked(e.bestLocked(now))
+	if e.lastFailure == nil {
+		e.lastFailure = make(map[netip.Addr]time.Time)
+	}
+	cooldown := edgeCooldown
+	if previous, ok := e.lastFailure[selection.ip]; ok && now.Sub(previous) < edgeFailureWindow {
+		cooldown = edgeRepeatCooldown
+	}
+	e.lastFailure[selection.ip] = now
+	e.cooldown[selection.ip] = now.Add(cooldown)
+	for i := range e.livePool {
+		if e.livePool[i].ip == selection.ip {
+			e.livePool[i].healthy = false
+			break
+		}
+	}
+	e.ranked = slices.DeleteFunc(e.ranked, func(result edgeResult) bool { return result.ip == selection.ip })
+	e.setLocked(e.bestLocked(now).ip)
 	e.mu.Unlock()
 	e.onChange()
 }
@@ -147,7 +314,7 @@ func (e *edgePreference) dialAddress(addr string, selection edgeSelection) (stri
 
 func (e *edgePreference) pause(previous *uint64) bool {
 	e.mu.Lock()
-	if *previous != e.activity {
+	if e.active > 0 || *previous != e.activity {
 		e.quiet = 0
 		*previous = e.activity
 	} else {
@@ -160,7 +327,7 @@ func (e *edgePreference) pause(previous *uint64) bool {
 	e.quiet = 0
 	e.paused = true
 	e.ranked = nil
-	changed := e.setLocked(edgeResult{})
+	changed := e.setLocked(netip.Addr{})
 	e.mu.Unlock()
 	if changed {
 		e.onChange()
@@ -177,13 +344,13 @@ func (e *edgePreference) run(ctx context.Context, tlsConfig *tls.Config) {
 	}
 	var previous uint64
 	for ctx.Err() == nil {
-		selection := e.selection()
-		candidates := e.candidates(ctx, ranges, selection.ip)
-		results := e.probe(ctx, tlsConfig, candidates, selection.ip)
-		if ctx.Err() != nil {
-			return
-		}
-		e.update(results, time.Now())
+		dnsCtx, cancel := context.WithTimeout(ctx, edgeProbeTimeout)
+		ips, _ := net.DefaultResolver.LookupNetIP(dnsCtx, "ip4", e.host)
+		cancel()
+		selection, batch := e.plan(ranges, ips, time.Now())
+		e.scan(ctx, selection, batch, func(ips []netip.Addr) []edgeProbeResult {
+			return e.probe(ctx, tlsConfig, ips)
+		})
 		select {
 		case <-ctx.Done():
 			return
@@ -201,24 +368,36 @@ func (e *edgePreference) run(ctx context.Context, tlsConfig *tls.Config) {
 	}
 }
 
-func (e *edgePreference) candidates(ctx context.Context, ranges []netip.Prefix, current netip.Addr) []netip.Addr {
-	candidates := slices.Clone(e.fixed)
-	if len(candidates) == 0 {
-		candidates = sampleEdgeIPs(ranges)
+func (e *edgePreference) scan(ctx context.Context, selection edgeSelection, batch edgeBatch, probe func([]netip.Addr) []edgeProbeResult) {
+	results := probe(batch.ips)
+	if ctx.Err() != nil {
+		return
 	}
-	dnsCtx, cancel := context.WithTimeout(ctx, edgeProbeTimeout)
-	defer cancel()
-	ips, _ := net.DefaultResolver.LookupNetIP(dnsCtx, "ip4", e.host)
-	candidates = append(candidates, ips...)
-	if current.IsValid() {
-		candidates = append(candidates, current)
+	intent := e.update(selection, batch, results, time.Now(), edgeRecheck{})
+	if !intent.best.IsValid() {
+		return
 	}
-	seen := make(map[netip.Addr]bool, len(candidates))
-	return slices.DeleteFunc(candidates, func(ip netip.Addr) bool {
-		if !ip.Is4() || seen[ip] {
-			return true
-		}
-		seen[ip] = true
-		return false
-	})
+	timer := time.NewTimer(edgeRecheckDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+	e.mu.Lock()
+	if e.current != selection {
+		e.mu.Unlock()
+		return
+	}
+	recheck := edgeBatch{
+		ips: intent.candidates(selection.ip), samples: make([]edgeSample, 3),
+		verified: e.verifiedLocked(),
+	}
+	// The first HEAD success is evidence even if the candidate missed the pool cutoff.
+	recheck.verified[intent.best] = true
+	e.mu.Unlock()
+	results = probe(recheck.ips)
+	if ctx.Err() == nil {
+		e.update(selection, recheck, results, time.Now(), intent)
+	}
 }
