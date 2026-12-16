@@ -197,7 +197,7 @@ func TestProxyManagerSocksStartStop(t *testing.T) {
 	if socksSvc == nil {
 		t.Fatal("socks5 service not started after Update")
 	}
-	socksAddr := socksSvc.ln.Addr().String()
+	socksAddr := socksSvc[0].ln.Addr().String()
 
 	// TCP-level connectivity: we just check the port is accepting.
 	c, err := net.DialTimeout("tcp", socksAddr, 2*time.Second)
@@ -396,8 +396,8 @@ func TestCenterPushSocks5ThenReload(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		pm.mu.Lock()
-		if pm.socks != nil {
-			socksAddr = pm.socks.ln.Addr().String()
+		if len(pm.socks) > 0 {
+			socksAddr = pm.socks[0].ln.Addr().String()
 		}
 		pm.mu.Unlock()
 		if socksAddr != "" {

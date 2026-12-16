@@ -160,14 +160,16 @@ func TestHTTPTunVirtualSOCKS5TCPAndUDP(t *testing.T) {
 	pm := newProxyManager(t.Context(), nil, "")
 	t.Cleanup(pm.Close)
 	if err := pm.Update(&config.Config{
-		Socks5: config.SocksProxyConfig{Enabled: true, Listen: "127.0.0.1:0", Upstream: tunnelAddr},
+		Socks5: config.SocksProxyConfig{Enabled: true, Listeners: []config.SocksListenerConfig{
+			{Listen: "@other-ingress", Upstream: "@other-tunnel"}, {Listen: "127.0.0.1:0", Upstream: tunnelAddr},
+		}},
 		HttpTun: config.HttpTunConfig{
 			Enabled: true, Clients: []config.HttpTunClientEntry{clientEntry},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	localAddr := pm.socks.ln.Addr().String()
+	localAddr := pm.socks[1].ln.Addr().String()
 
 	t.Run("CONNECT half-close", func(t *testing.T) {
 		response := bytes.Repeat([]byte("after half-close\n"), mgr.bufferSize/17+1)

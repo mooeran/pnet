@@ -86,6 +86,40 @@ func (a socks5Address) hostPort() string {
 	return net.JoinHostPort(a.host, strconv.Itoa(int(a.port)))
 }
 
+type socksListeners []*socksProxyService
+
+func (s socksListeners) close() {
+	for _, listener := range s {
+		listener.close()
+	}
+}
+
+func startSocksListeners(ctx context.Context, cfg config.SocksProxyConfig, runtime *nodeRuntime) (socksListeners, error) {
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	if cfg.Listeners == nil {
+		svc, err := startSocksProxy(ctx, cfg, runtime)
+		if err != nil {
+			return nil, err
+		}
+		return socksListeners{svc}, nil
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	var result socksListeners
+	for i, listener := range cfg.Listeners {
+		svc, err := startSocksProxy(ctx, listener.ProxyConfig(), runtime)
+		if err != nil {
+			result.close()
+			return nil, fmt.Errorf("socks5.listeners[%d]: %w", i, err)
+		}
+		result = append(result, svc)
+	}
+	return result, nil
+}
+
 // socksProxyService manages a running SOCKS5 listener.
 type socksProxyService struct {
 	ln     net.Listener

@@ -187,3 +187,39 @@ func assertFtunEcho(t *testing.T, listenAddr, payload string) {
 		t.Fatalf("echo payload = %q, want %q", got, payload)
 	}
 }
+
+func TestSOCKS5MultipleListenersRollback(t *testing.T) {
+	mgr := useSOCKS5VirtualManager(t)
+	pm := newProxyManager(t.Context(), nil, "")
+	defer pm.Close()
+	cfg := &config.Config{Socks5: config.SocksProxyConfig{Enabled: true, Listeners: []config.SocksListenerConfig{
+		{Listen: "@one", Upstream: "@one-tun"}, {Listen: "@two", Upstream: "@two-tun"}, {Listen: "@three", Upstream: "@three-tun"},
+	}}}
+	if err := pm.Update(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Socks5.Listeners[0].Listen = "@partial"
+	cfg.Socks5.Listeners[1].Listen = "@occupied"
+	blocker, err := mgr.Listen("@occupied")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	if err := pm.Update(cfg); err == nil {
+		t.Fatal("expected bind failure")
+	}
+	if mgr.serverByName("@partial") != nil {
+		t.Fatal("partial listener leaked")
+	}
+	for _, addr := range []string{"@one", "@two", "@three"} {
+		if mgr.serverByName(addr) == nil {
+			t.Fatalf("%s not restored", addr)
+		}
+	}
+	pm.Close()
+	for _, addr := range []string{"@one", "@two", "@three"} {
+		if mgr.serverByName(addr) != nil {
+			t.Fatalf("%s not closed", addr)
+		}
+	}
+}

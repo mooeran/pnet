@@ -633,7 +633,7 @@ func TestSOCKS5UpstreamSetupCanceledOnShutdownOrReload(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(manager.Close)
-				client := dialSOCKS5NoAuth(t, manager.socks.ln.Addr().String())
+				client := dialSOCKS5NoAuth(t, manager.socks[0].ln.Addr().String())
 				port := byte(0)
 				if cmd.code == socks5CmdTCP {
 					port = 80

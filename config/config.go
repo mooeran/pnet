@@ -352,18 +352,53 @@ type FtunConfig struct {
 // no-authentication method. UpstreamUsername and UpstreamPassword are the
 // credential for the upstream server.
 type SocksProxyConfig struct {
-	Enabled          bool   `yaml:"enabled"`
-	Listen           string `yaml:"listen,omitempty"` // default "127.0.0.1:1080"
+	Enabled          bool                  `yaml:"enabled"`
+	Listeners        []SocksListenerConfig `yaml:"listeners,omitempty"`
+	Listen           string                `yaml:"listen,omitempty"` // default "127.0.0.1:1080"
+	Username         string                `yaml:"username,omitempty"`
+	Password         string                `yaml:"password,omitempty"`
+	Upstream         string                `yaml:"upstream,omitempty"` // host:port, @name, unix path, or $peer/resource
+	UpstreamUsername string                `yaml:"upstream_username,omitempty"`
+	UpstreamPassword string                `yaml:"upstream_password,omitempty"`
+}
+
+// SocksListenerConfig is one independent ingress in multi-listener mode.
+type SocksListenerConfig struct {
+	Listen           string `yaml:"listen"`
 	Username         string `yaml:"username,omitempty"`
 	Password         string `yaml:"password,omitempty"`
-	Upstream         string `yaml:"upstream,omitempty"` // host:port, @name, unix path, or $peer/resource
+	Upstream         string `yaml:"upstream,omitempty"`
 	UpstreamUsername string `yaml:"upstream_username,omitempty"`
 	UpstreamPassword string `yaml:"upstream_password,omitempty"`
+}
+
+func (l SocksListenerConfig) ProxyConfig() SocksProxyConfig {
+	return SocksProxyConfig{Enabled: true, Listen: l.Listen, Username: l.Username, Password: l.Password,
+		Upstream: l.Upstream, UpstreamUsername: l.UpstreamUsername, UpstreamPassword: l.UpstreamPassword}
 }
 
 // Validate checks the SOCKS5 listener credential, upstream address, and
 // upstream credential.
 func (c SocksProxyConfig) Validate() error {
+	if c.Listeners != nil {
+		if len(c.Listeners) == 0 {
+			return fmt.Errorf("socks5.listeners must not be empty")
+		}
+		if c.Listen != "" || c.Username != "" || c.Password != "" || c.Upstream != "" || c.UpstreamUsername != "" || c.UpstreamPassword != "" {
+			return fmt.Errorf("socks5.listeners cannot be combined with top-level listener settings")
+		}
+		seen := make(map[string]bool)
+		for i, l := range c.Listeners {
+			if l.Listen == "" || strings.TrimSpace(l.Listen) != l.Listen || seen[l.Listen] {
+				return fmt.Errorf("socks5.listeners[%d].listen must be non-empty, trimmed and unique", i)
+			}
+			seen[l.Listen] = true
+			if err := l.ProxyConfig().Validate(); err != nil {
+				return fmt.Errorf("socks5.listeners[%d]: %w", i, err)
+			}
+		}
+		return nil
+	}
 	if err := validateSOCKS5UserPass("socks5.username", "socks5.password", c.Username, c.Password); err != nil {
 		return err
 	}

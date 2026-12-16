@@ -195,3 +195,21 @@ func TestValidateSupplementRejectsIncompleteSocksProxyCredentials(t *testing.T) 
 		}
 	}
 }
+
+func TestSOCKS5Listeners(t *testing.T) {
+	for _, body := range []string{
+		"listeners: []",
+		"listen: '127.0.0.1:1080'\n  listeners: [{listen: '@a'}]",
+		"listeners: [{listen: '@a'}, {listen: '@a'}]",
+		"listeners: [{upstream: '@x'}]",
+		"listeners: [{listen: '@a', username: alice}]",
+		"listeners: [{listen: '@a', upstream: '@'}]",
+	} {
+		if err := ValidateSupplement([]byte("socks5:\n  enabled: true\n  " + body + "\n")); err == nil {
+			t.Errorf("accepted %s", body)
+		}
+	}
+	if err := ValidateSupplement([]byte("socks5:\n  enabled: true\n  listeners: [{listen: '@a', upstream: '@x'}, {listen: '@b', upstream: '@y'}]\n")); err != nil {
+		t.Fatal(err)
+	}
+}

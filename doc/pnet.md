@@ -710,6 +710,22 @@ socks5:
 
 ### SOCKS5
 
+单节点可以用 `socks5.listeners` 为多个 httptun 客户端分别提供本地 TCP 和 UDP 入口。每项的 `upstream` 对应一个 `httptun.clients[].listen`，例如：
+
+```yaml
+socks5:
+  enabled: true
+  listeners:
+    - listen: 127.0.0.1:1081
+      upstream: "@exit-a"
+    - listen: 127.0.0.1:1082
+      upstream: "@exit-b"
+    - listen: 127.0.0.1:1083
+      upstream: "@exit-c"
+```
+
+列表非空，每项必须填写唯一的 `listen`，可分别设置下述认证和上游参数。使用列表时，`socks5` 下只保留 `enabled` 和 `listeners`。原单入口配置继续可用。本地已启用的 SOCKS5 配置整体优先于远程配置。热重载时任一入口启动失败会关闭本轮新建的入口并尝试恢复原配置。
+
 - 监听：`127.0.0.1:1080`（默认）
 - 认证：`username` 与 `password` 都留空时只接受无认证。两者都填写后只接受 RFC 1929 用户名密码。只填其中一项会导致配置校验失败。两项各 1–255 字节，用户名首尾不能有空白，密码按客户端发送的原始字节比较
 - 路由规则：TCP CONNECT 目标主机以 `.pnet` 结尾 → p2p 隧道；配置了 `upstream` 时，其余 TCP 和 UDP 经该上游 SOCKS5 转发；否则直接拨号。UDP `.pnet` 目标不支持

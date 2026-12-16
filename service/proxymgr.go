@@ -25,7 +25,7 @@ type proxyManager struct {
 	currentCfg  *config.Config
 
 	ftun    *ftunService
-	socks   *socksProxyService
+	socks   socksListeners
 	http    *httpProxyService
 	reverse *reverseProxyService
 	sni     *sniProxyService
@@ -132,7 +132,7 @@ func (m *proxyManager) startLocked(cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("proxy reload ftun: %w", err)
 	}
-	socksSvc, err := startSocksProxy(m.ctx, cfg.Socks5, m.runtime)
+	socksSvc, err := startSocksListeners(m.ctx, cfg.Socks5, m.runtime)
 	if err != nil {
 		ftunSvc.close()
 		return fmt.Errorf("proxy reload socks5: %w", err)
@@ -205,6 +205,7 @@ func cloneProxyConfig(cfg *config.Config) *config.Config {
 		return nil
 	}
 	cloned := *cfg
+	cloned.Socks5.Listeners = append([]config.SocksListenerConfig(nil), cfg.Socks5.Listeners...)
 	cloned.P2P = cfg.P2P
 	cloned.P2P.BootAddrs = append([]string(nil), cfg.P2P.BootAddrs...)
 	cloned.P2P.CAFiles = append([]string(nil), cfg.P2P.CAFiles...)
