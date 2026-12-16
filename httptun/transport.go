@@ -49,6 +49,8 @@ type adaptiveHTTPTransport struct {
 	sessionMode  bool
 	sessionQUIC  *quic.Transport
 	edge         *edgePreference
+	feedback     *edgeFeedback
+	socks5       bool
 
 	h3IdleMu    sync.Mutex
 	h3Active    int
@@ -63,6 +65,9 @@ type adaptiveHTTPTransport struct {
 
 func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
 	if err := config.ValidateHTTPTunEdge(cfg.ServerURL, cfg.Socks5Proxy, cfg.EdgePrefer, cfg.EdgeIPs); err != nil {
+		return nil, err
+	}
+	if err := config.ValidateHTTPTunEdgeFeedback(cfg.EdgeFeedback); err != nil {
 		return nil, err
 	}
 	transport := &http.Transport{
@@ -104,6 +109,7 @@ func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
 
 	adaptive := &adaptiveHTTPTransport{
 		base: transport, down: down, h2: h2, sessionMode: cfg.ConnectionSharing == "session",
+		socks5: strings.TrimSpace(cfg.Socks5Proxy) != "",
 	}
 	if cfg.EdgePrefer {
 		server, err := url.Parse(cfg.ServerURL)
@@ -128,7 +134,8 @@ func newHTTPClient(cfg ClientConfig) (*http.Client, error) {
 				if tlsCfg.ServerName == "" {
 					tlsCfg.ServerName, _, _ = net.SplitHostPort(addr)
 				}
-				return adaptive.dialTCP(ctx, network, addr, true, tlsCfg, adaptive.edge.sharedSelection(ctx))
+				conn, _, _, _, err := adaptive.dialTCP(ctx, network, addr, true, tlsCfg, adaptive.edge.sharedSelection(ctx), true)
+				return conn, err
 			}
 		}
 	}

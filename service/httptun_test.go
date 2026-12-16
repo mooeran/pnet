@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,8 +20,78 @@ import (
 	"pnet/httptun"
 
 	"github.com/gorilla/websocket"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"golang.org/x/net/http2"
 )
+
+func TestHTTPTunServiceStatsAndRedactedRouterLogs(t *testing.T) {
+	logger := log.StandardLogger()
+	hooks, level := logger.ReplaceHooks(make(log.LevelHooks)), logger.GetLevel()
+	hook := logtest.NewGlobal()
+	logger.SetLevel(log.DebugLevel)
+	defer func() {
+		logger.SetLevel(level)
+		logger.ReplaceHooks(hooks)
+	}()
+
+	svc, err := startHttpTun(t.Context(), config.HttpTunConfig{
+		Enabled: true,
+		Server: config.HttpTunServerConfig{
+			Enabled: true, Listen: "127.0.0.1:0", TunnelPath: "/tun", AllowTargets: []string{"target"},
+			SessionStats: config.HttpTunSessionStats{Enabled: true, Interval: "15ms"},
+		},
+		Clients: []config.HttpTunClientEntry{{
+			Listen: "127.0.0.1:0", ServerURL: "http://127.0.0.1:1", TunnelPath: "/tun", Target: "target",
+			EdgeFeedback: "observe", SessionStats: config.HttpTunSessionStats{Enabled: true, Interval: "15ms"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.close()
+	router, err := newHTTPTunServerRouter("/tun", "http://private-origin.test", svc.serverHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.proxyHandler.Transport = noHTTPTransport{err: errors.New("private-go-error")}
+	request := httptest.NewRequest(http.MethodGet, "/private-sid/private-token?secret=secret", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("proxy status = %d", response.Code)
+	}
+
+	serverID, clientID := svc.serverHandler.LogInstance(), svc.clients[0].LogInstance()
+	formatter := &log.JSONFormatter{}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		var server, client, proxyError bool
+		for _, e := range hook.AllEntries() {
+			p, err := formatter.Format(e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(p, []byte("private-")) || bytes.Contains(p, []byte("secret=secret")) {
+				t.Fatalf("private request data appeared in log %q", e.Message)
+			}
+			if e.Message == "httptun session stats" {
+				server = server || e.Data["instance"] == serverID && e.Data["side"] == "server"
+				client = client || e.Data["instance"] == clientID && e.Data["side"] == "client"
+			}
+			proxyError = proxyError || e.Message == "httptun HTTP library reported an error"
+		}
+		if server && client && proxyError {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("did not observe both periodic summaries and the proxy error category")
+}
+
+type noHTTPTransport struct{ err error }
+
+func (rt noHTTPTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, rt.err }
 
 func startHTTPTunTestServer(t *testing.T, target string) config.HttpTunClientEntry {
 	t.Helper()

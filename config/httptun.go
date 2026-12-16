@@ -9,6 +9,25 @@ import (
 	"time"
 )
 
+const DefaultHTTPTunStatsInterval = 5 * time.Minute
+
+func (c HttpTunSessionStats) ParseInterval() (time.Duration, error) {
+	interval, err := ParseHTTPTunDuration(c.Interval, DefaultHTTPTunStatsInterval)
+	if err != nil {
+		return 0, fmt.Errorf("session_stats.interval must be a positive duration")
+	}
+	return interval, nil
+}
+
+func ValidateHTTPTunEdgeFeedback(mode string) error {
+	switch mode {
+	case "", "off", "observe", "enforce":
+		return nil
+	default:
+		return fmt.Errorf("edge_feedback must be off, observe or enforce")
+	}
+}
+
 func (c HttpTunConfig) Validate() error {
 	if !c.Enabled {
 		return nil
@@ -68,6 +87,9 @@ func (c HttpTunServerConfig) Validate() error {
 	if _, err := ParseHTTPTunDuration(c.RotateInterval, 75*time.Second); err != nil {
 		return fmt.Errorf("httptun.rotate_interval: %w", err)
 	}
+	if _, err := c.SessionStats.ParseInterval(); err != nil {
+		return fmt.Errorf("httptun.%w", err)
+	}
 	return nil
 }
 
@@ -99,6 +121,12 @@ func (c HttpTunClientEntry) validateOptions() error {
 		return fmt.Errorf("httptun.server_url: %w", err)
 	}
 	if err := ValidateHTTPTunEdge(c.ServerURL, c.Socks5Proxy, c.EdgePrefer, c.EdgeIPs); err != nil {
+		return fmt.Errorf("httptun.%w", err)
+	}
+	if err := ValidateHTTPTunEdgeFeedback(c.EdgeFeedback); err != nil {
+		return fmt.Errorf("httptun.%w", err)
+	}
+	if _, err := c.SessionStats.ParseInterval(); err != nil {
 		return fmt.Errorf("httptun.%w", err)
 	}
 	if strings.TrimSpace(c.TunnelPath) == "" {

@@ -20,6 +20,8 @@ func (s *Server) handleDown(w http.ResponseWriter, r *http.Request, x *session, 
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
+	observation := x.observation
+	observation.serverHTTP(r, opDown, 0)
 
 	rc := http.NewResponseController(w)
 	var terminal atomic.Bool
@@ -29,7 +31,7 @@ func (s *Server) handleDown(w http.ResponseWriter, r *http.Request, x *session, 
 			_ = rc.SetWriteDeadline(time.Now())
 			return
 		}
-		x.close()
+		x.close(sessionCause{stage: "down_request", kind: endCanceled})
 	})
 	stopWrite := watch(x.ctx, func() { _ = rc.SetWriteDeadline(time.Now()) })
 	defer stopRequest()
@@ -37,24 +39,47 @@ func (s *Server) handleDown(w http.ResponseWriter, r *http.Request, x *session, 
 	completed := false
 	defer func() {
 		if !completed {
-			x.close()
+			x.close(sessionCause{stage: "down_request", kind: endTransport, reason: "request_aborted"})
 		}
 	}()
 
 	rotateAt := started.Add(s.cfg.RotateInterval)
 	rotateWriteBy := rotateAt.Add(rotationWriteTimeout)
-	setWriteDeadline := func() bool {
-		return rc.SetWriteDeadline(earlier(time.Now().Add(frameWriteTimeout), rotateWriteBy)) == nil && x.ctx.Err() == nil
+	setWriteDeadline := func(stage string) bool {
+		if err := rc.SetWriteDeadline(earlier(time.Now().Add(frameWriteTimeout), rotateWriteBy)); err != nil {
+			observation.httpFailure(x.ctx, stage, err, observedRoute{})
+			return false
+		}
+		return x.ctx.Err() == nil
 	}
-	send := func(typ FrameType, payload []byte) bool {
-		return setWriteDeadline() && writeFrame(w, typ, payload) == nil && rc.Flush() == nil
+	send := func(stage string, typ FrameType, payload []byte) bool {
+		if !setWriteDeadline(stage) {
+			return false
+		}
+		err := writeFrame(w, typ, payload)
+		if err == nil {
+			err = rc.Flush()
+		}
+		if err != nil {
+			observation.httpFailure(x.ctx, stage, err, observedRoute{})
+			return false
+		}
+		observation.frame(typ)
+		if typ == FrameData {
+			observation.data(opDown, len(payload))
+		}
+		if typ == FrameRotate {
+			observation.rotation(rotateFrame)
+		}
+		return true
 	}
-	finish := func(typ FrameType, payload []byte) {
+	finish := func(stage string, typ FrameType, payload []byte) {
 		if r.Context().Err() != nil {
+			observation.failure(x.ctx, stage, endCanceled, "")
 			panic(http.ErrAbortHandler)
 		}
 		terminal.Store(true)
-		if !send(typ, payload) {
+		if !send(stage, typ, payload) {
 			panic(http.ErrAbortHandler)
 		}
 		stopRequest()
@@ -66,13 +91,20 @@ func (s *Server) handleDown(w http.ResponseWriter, r *http.Request, x *session, 
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Accel-Buffering", "no")
-	if !setWriteDeadline() {
+	if !setWriteDeadline("down_headers") {
 		panic(http.ErrAbortHandler)
 	}
+	observation.status(opDown, http.StatusOK)
 	w.WriteHeader(http.StatusOK)
-	if rc.Flush() != nil || !send(FramePing, nil) {
+	if err := rc.Flush(); err != nil {
+		observation.httpFailure(x.ctx, "down_headers", err, observedRoute{})
 		panic(http.ErrAbortHandler)
 	}
+	observation.rotation(rotateHeaders)
+	if !send("down_first_ping", FramePing, nil) {
+		panic(http.ErrAbortHandler)
+	}
+	observation.rotation(rotatePing)
 
 	buf := make([]byte, s.cfg.MaxFrameSize)
 	pingAt := time.Now().Add(s.cfg.pingInterval)
@@ -81,35 +113,41 @@ func (s *Server) handleDown(w http.ResponseWriter, r *http.Request, x *session, 
 		if !now.Before(rotateAt) {
 			var next [downTokenSize]byte
 			rand.Read(next[:])
-			finish(FrameRotate, next[:])
+			observation.rotation(rotateStart)
+			finish("down_rotate_flush", FrameRotate, next[:])
 			x.rotate(next)
 			return
 		}
 		if !now.Before(pingAt) {
-			if !send(FramePing, nil) {
+			if !send("down_ping", FramePing, nil) {
 				panic(http.ErrAbortHandler)
 			}
 			pingAt = time.Now().Add(s.cfg.pingInterval)
 			continue
 		}
 		deadline := earlier(rotateAt, pingAt)
-		if x.conn.SetReadDeadline(deadline) != nil {
+		if err := x.conn.SetReadDeadline(deadline); err != nil {
+			observation.failure(x.ctx, "down_target_read", endTarget, ioReason(err))
 			panic(http.ErrAbortHandler)
 		}
 		n, err := x.conn.Read(buf)
+		unexpected := err != nil && err != io.EOF && !errors.Is(err, os.ErrDeadlineExceeded)
+		if unexpected {
+			observation.failure(x.ctx, "down_target_read", endTarget, ioReason(err))
+		}
 		if n != 0 {
 			x.touch()
-			if !send(FrameData, buf[:n]) {
+			if !send("down_frame", FrameData, buf[:n]) {
 				panic(http.ErrAbortHandler)
 			}
 			pingAt = time.Now().Add(s.cfg.pingInterval)
 		}
 		switch {
 		case err == io.EOF:
-			finish(FrameFIN, nil)
+			finish("down_fin_flush", FrameFIN, nil)
 			x.finishDown()
 			return
-		case err == nil, errors.Is(err, os.ErrDeadlineExceeded):
+		case !unexpected:
 		default:
 			panic(http.ErrAbortHandler)
 		}

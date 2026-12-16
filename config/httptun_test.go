@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestHTTPTunListenValidation(t *testing.T) {
@@ -39,6 +41,62 @@ func TestHTTPTunListenValidation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHTTPTunStatsAndFeedbackConfig(t *testing.T) {
+	var cfg HttpTunConfig
+	err := yaml.Unmarshal([]byte(`
+enabled: true
+server:
+  enabled: true
+  listen: '127.0.0.1:18080'
+  tunnel_path: /tun
+  allow_targets: [target]
+  session_stats:
+    enabled: true
+    interval: 90s
+clients:
+  - listen: '127.0.0.1:25432'
+    server_url: https://example.com
+    tunnel_path: /tun
+    target: target
+    edge_feedback: observe
+    session_stats:
+      enabled: true
+`), &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	server, client := cfg.Server, cfg.Clients[0]
+	if interval, err := server.SessionStats.ParseInterval(); err != nil || !server.SessionStats.Enabled || interval != 90*time.Second {
+		t.Fatalf("server summary: %+v, interval %v, error %v", server.SessionStats, interval, err)
+	}
+	if interval, err := client.SessionStats.ParseInterval(); err != nil || !client.SessionStats.Enabled || interval != 5*time.Minute {
+		t.Fatalf("client summary: %+v, interval %v, error %v", client.SessionStats, interval, err)
+	}
+	if (HttpTunSessionStats{}).Enabled {
+		t.Fatal("summary enabled by default")
+	}
+	for _, mode := range []string{"", "off", "observe", "enforce", "unknown", "OBSERVE"} {
+		client.EdgeFeedback = mode
+		err := client.Validate()
+		valid := mode == "" || mode == "off" || mode == "observe" || mode == "enforce"
+		if valid && err != nil || !valid && (err == nil || !strings.Contains(err.Error(), "edge_feedback")) {
+			t.Fatalf("edge_feedback %q validation = %v", mode, err)
+		}
+	}
+	client.EdgeFeedback = "off"
+	for _, interval := range []string{"0s", "-1m", "invalid"} {
+		server.SessionStats.Interval, client.SessionStats.Interval = interval, interval
+		for _, err := range []error{server.Validate(), client.Validate()} {
+			if err == nil || !strings.Contains(err.Error(), "session_stats.interval") {
+				t.Fatalf("interval %q validation = %v", interval, err)
+			}
+		}
 	}
 }
 

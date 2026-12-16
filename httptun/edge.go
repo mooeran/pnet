@@ -62,6 +62,7 @@ type edgePreference struct {
 	paused       bool
 	wake         chan uint64
 	onChange     func()
+	feedback     *edgeFeedback
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
 }
@@ -161,24 +162,31 @@ func (e *edgePreference) update(selection edgeSelection, batch edgeBatch, result
 	}
 	hits := e.hits
 	var next edgeRecheck
+	var action feedbackAction
 	changed := false
 	if !common && e.current == selection {
 		next, changed = e.applyLocked(batch, results, now, recheck)
+	}
+	if common || (!recheck.best.IsValid() && e.current == selection) {
+		action = e.feedback.review(e.current, e.ranked, results, now, common || e.degraded != 0)
 	}
 	e.mu.Unlock()
 	if changed {
 		e.onChange()
 	}
+	if action.alternate.IsValid() {
+		e.feedback.logAction(action)
+	}
 	if log.IsLevelEnabled(log.DebugLevel) {
 		for _, r := range results {
 			log.WithFields(log.Fields{
-				"host": e.host, "ip": r.ip, "tcp": r.tcp, "tls": r.tls, "head_wait": r.head,
-				"tcp_error": r.tcpErr, "tls_error": r.tlsErr, "head_error": r.headErr, "status": r.status,
+				"ip": r.ip, "tcp": r.tcp, "tls": r.tls, "head_wait": r.head,
+				"tcp_error": ioReason(r.tcpErr), "tls_error": ioReason(r.tlsErr), "head_error": ioReason(r.headErr), "status": r.status,
 				"common": common, "recheck": recheck.best.IsValid(),
 			}).Debug("httptun edge probe")
 		}
 		log.WithFields(log.Fields{
-			"host": e.host, "low_attempts": hits[edgeLow].attempts, "low_tcp": hits[edgeLow].tcp, "low_405": hits[edgeLow].admitted,
+			"low_attempts": hits[edgeLow].attempts, "low_tcp": hits[edgeLow].tcp, "low_405": hits[edgeLow].admitted,
 			"random_attempts": hits[edgeRandom].attempts, "random_tcp": hits[edgeRandom].tcp, "random_405": hits[edgeRandom].admitted,
 		}).Debug("httptun edge exploration totals")
 	}

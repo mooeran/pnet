@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -33,6 +35,21 @@ type httpTunServerRouter struct {
 	tunnelHandler  http.Handler
 	proxyTarget    *url.URL
 	proxyHandler   *httputil.ReverseProxy
+}
+
+// net/http and ReverseProxy may include request details in their diagnostics.
+type httpTunErrorLog struct{}
+
+func (httpTunErrorLog) Write(p []byte) (int, error) {
+	log.Debug("httptun HTTP library reported an error")
+	return len(p), nil
+}
+
+func logHTTPTunStarted(message string, fields log.Fields, listen string) {
+	if addr, err := netip.ParseAddrPort(listen); err == nil {
+		fields["listen"] = netip.AddrPortFrom(addr.Addr().WithZone(""), addr.Port()).String()
+	}
+	log.WithFields(fields).Info(message)
 }
 
 func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunService, error) {
@@ -64,6 +81,11 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			cancel()
 			return nil, err
 		}
+		statsInterval, err := cfg.Server.SessionStats.ParseInterval()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
 
 		h, err := httptun.NewServer(httptun.ServerConfig{
 			TunnelPath:         cfg.Server.TunnelPath,
@@ -77,6 +99,7 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			DialTimeout:        dialTimeout,
 			UploadTimeout:      uploadTimeout,
 			Dialer:             NetDialerWithTimeout(dialTimeout),
+			SessionStats:       httptun.SessionStatsConfig{Enabled: cfg.Server.SessionStats.Enabled, Interval: statsInterval},
 		})
 		if err != nil {
 			cancel()
@@ -103,6 +126,7 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 		protocols.SetUnencryptedHTTP2(true)
 		httpSrv := &http.Server{
 			Handler:           router,
+			ErrorLog:          stdlog.New(httpTunErrorLog{}, "", 0),
 			Protocols:         protocols,
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
@@ -113,15 +137,11 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 
 		go func() {
 			if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
-				log.WithError(err).Warn("pnet httptun server stopped with error")
+				log.Warn("pnet httptun server stopped with error")
 			}
 		}()
-		log.WithField("listen", cfg.Server.Listen).Info("pnet httptun server started")
-		logFields := log.Fields{"tunnel_path": cfg.Server.TunnelPath}
-		if cfg.Server.ProxyPass != "" {
-			logFields["proxypass"] = cfg.Server.ProxyPass
-		}
-		log.WithFields(logFields).Debug("pnet httptun server route configured")
+		logHTTPTunStarted("pnet httptun server started", log.Fields{"instance": h.LogInstance()}, ln.Addr().String())
+		log.WithField("proxypass_enabled", cfg.Server.ProxyPass != "").Debug("pnet httptun server route configured")
 	}
 
 	for i, entry := range cfg.Clients {
@@ -132,6 +152,12 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			return nil, err
 		}
 		requestTimeout, err := config.ParseHTTPTunDuration(entry.RequestTimeout, 20*time.Second)
+		if err != nil {
+			svc.close()
+			cancel()
+			return nil, err
+		}
+		statsInterval, err := entry.SessionStats.ParseInterval()
 		if err != nil {
 			svc.close()
 			cancel()
@@ -151,6 +177,8 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			Socks5Proxy:       entry.Socks5Proxy,
 			EdgePrefer:        entry.EdgePrefer,
 			EdgeIPs:           entry.EdgeIPs,
+			EdgeFeedback:      entry.EdgeFeedback,
+			SessionStats:      httptun.SessionStatsConfig{Enabled: entry.SessionStats.Enabled, Interval: statsInterval},
 			DialTimeout:       dialTimeout,
 			MaxFrameSize:      entry.MaxFrameSize,
 			MaxUploadSize:     entry.MaxUploadSize,
@@ -168,11 +196,7 @@ func startHttpTun(ctx context.Context, cfg config.HttpTunConfig) (*httpTunServic
 			return nil, fmt.Errorf("start httptun client[%d]: %w", i, err)
 		}
 		svc.clients = append(svc.clients, client)
-		name := entry.Name
-		if name == "" {
-			name = fmt.Sprintf("client-%d", i)
-		}
-		log.WithFields(log.Fields{"name": name, "listen": client.ListenAddr()}).Info("pnet httptun client started")
+		logHTTPTunStarted("pnet httptun client started", log.Fields{"instance": client.LogInstance(), "client_index": i}, client.ListenAddr())
 	}
 
 	go func() {
@@ -199,6 +223,7 @@ func newHTTPTunServerRouter(tunnelPath, proxyPass string, tunnelHandler http.Han
 		return nil, fmt.Errorf("parse httptun proxypass: %w", err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ErrorLog = stdlog.New(httpTunErrorLog{}, "", 0)
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		origDirector(req)
@@ -211,21 +236,21 @@ func newHTTPTunServerRouter(tunnelPath, proxyPass string, tunnelHandler http.Han
 
 func (h *httpTunServerRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.isTunnelPath(r.URL.Path) {
-		log.WithFields(log.Fields{"route": "tunnel", "method": r.Method, "remote": r.RemoteAddr}).Debug("httptun router dispatch")
+		log.WithField("route", "tunnel").Debug("httptun router dispatch")
 		h.tunnelHandler.ServeHTTP(w, r)
 		return
 	}
 	if h.proxyHandler == nil {
-		log.WithFields(log.Fields{"route": "not_found", "method": r.Method, "path": r.URL.Path, "remote": r.RemoteAddr}).Debug("httptun router dispatch")
+		log.WithField("route", "not_found").Debug("httptun router dispatch")
 		http.NotFound(w, r)
 		return
 	}
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		log.WithFields(log.Fields{"route": "proxypass_websocket", "method": r.Method, "path": r.URL.Path, "remote": r.RemoteAddr}).Debug("httptun router dispatch")
+		log.WithField("route", "proxypass_websocket").Debug("httptun router dispatch")
 		h.proxyWebSocket(w, r)
 		return
 	}
-	log.WithFields(log.Fields{"route": "proxypass_http", "method": r.Method, "path": r.URL.Path, "remote": r.RemoteAddr}).Debug("httptun router dispatch")
+	log.WithField("route", "proxypass_http").Debug("httptun router dispatch")
 	h.proxyHandler.ServeHTTP(w, r)
 }
 
@@ -241,14 +266,14 @@ func (h *httpTunServerRouter) proxyWebSocket(w http.ResponseWriter, r *http.Requ
 	}
 	clientConn, _, err := hj.Hijack()
 	if err != nil {
-		log.WithError(err).Warn("httptun proxypass websocket hijack failed")
+		log.Warn("httptun proxypass websocket hijack failed")
 		return
 	}
 
 	targetURL := h.proxyTarget.ResolveReference(&url.URL{Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: r.URL.RawQuery})
 	backendConn, err := dialHTTPProxyBackend(r.Context(), targetURL)
 	if err != nil {
-		log.WithFields(log.Fields{"target": targetURL.String(), "remote": r.RemoteAddr}).WithError(err).Warn("httptun proxypass websocket dial backend failed")
+		log.Warn("httptun proxypass websocket dial backend failed")
 		_ = clientConn.Close()
 		return
 	}
@@ -263,7 +288,7 @@ func (h *httpTunServerRouter) proxyWebSocket(w http.ResponseWriter, r *http.Requ
 	}
 
 	if err := outReq.Write(backendConn); err != nil {
-		log.WithFields(log.Fields{"target": targetURL.String(), "remote": r.RemoteAddr}).WithError(err).Warn("httptun proxypass websocket write request failed")
+		log.Warn("httptun proxypass websocket write request failed")
 		_ = clientConn.Close()
 		_ = backendConn.Close()
 		return

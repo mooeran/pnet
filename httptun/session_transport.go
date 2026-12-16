@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -46,8 +47,10 @@ func (t *adaptiveHTTPTransport) newSessionClient(ctx context.Context, cancel con
 				return nil, nil, ctx.Err()
 			}
 			if errors.Is(err, context.Canceled) {
+				observationFrom(ctx).httpFailure(ctx, "quic_dial", err, observedRoute{protocol: protocolHTTP3})
 				return nil, nil, err
 			}
+			observationFrom(ctx).h3Fallback(err)
 			t.mu.Lock()
 			t.fallbackToTCP()
 			t.mu.Unlock()
@@ -83,16 +86,26 @@ func (t *adaptiveHTTPTransport) dialSessionTCP(ctx context.Context, cancel conte
 	host, addr := sessionAddress(server)
 	dialCtx, cancelDial := context.WithTimeout(ctx, timeout)
 	defer cancelDial()
+	dialCtx = context.WithValue(dialCtx, dialOwnerKey{}, ctx)
 	cfg := t.base.TLSClientConfig.Clone()
 	if cfg.ServerName == "" {
 		cfg.ServerName = host
 	}
 	cfg.NextProtos = []string{http2.NextProtoTLS, "http/1.1"}
-	conn, err := t.dialTCP(context.WithValue(dialCtx, dialOwnerKey{}, ctx), "tcp", addr, server.Scheme == "https", cfg, selection)
-	if err != nil {
-		return nil, nil, err
-	}
-	if tlsConn, ok := conn.(*tls.Conn); ok && tlsConn.ConnectionState().NegotiatedProtocol == http2.NextProtoTLS {
+	connect := func(selection edgeSelection, want tunnelProtocol) (net.Conn, *http2.ClientConn, observedRoute, string, error) {
+		conn, ip, used, stage, err := t.dialTCP(dialCtx, "tcp", addr, server.Scheme == "https", cfg, selection, want == protocolUnknown)
+		route := observedRoute{ip: ip, source: routeSource(ip, used, host)}
+		if err != nil {
+			return nil, nil, route, stage, err
+		}
+		route.protocol = tcpProtocol(conn)
+		if want != protocolUnknown && (route.protocol != want || route.ip != selection.ip) {
+			_ = conn.Close()
+			return nil, nil, route, "", errSessionConnUnavailable
+		}
+		if route.protocol != protocolHTTP2 {
+			return conn, nil, route, "", nil
+		}
 		// NewClientConn writes the preface before returning.
 		deadline, _ := dialCtx.Deadline()
 		_ = conn.SetWriteDeadline(deadline)
@@ -102,9 +115,38 @@ func (t *adaptiveHTTPTransport) dialSessionTCP(ctx context.Context, cancel conte
 		_ = conn.SetWriteDeadline(time.Time{})
 		if err != nil {
 			_ = conn.Close()
-			return nil, nil, err
+			return nil, nil, route, "h2_preface", err
 		}
-		return cc, watchSessionHTTP2(ctx, cancel, cc), nil
+		return conn, cc, route, "", nil
+	}
+	conn, h2, route, stage, err := connect(selection, protocolUnknown)
+	observation := observationFrom(ctx)
+	if err != nil {
+		observation.socket(route, selection.ip)
+		observation.httpFailure(ctx, stage, err, route)
+		return nil, nil, err
+	}
+	// ALPN is only known after the original handshake. Keep this working
+	// connection until a preferred alternative has negotiated the same protocol.
+	if dial := t.edge.beginFeedbackDial(dialCtx, selection, route.protocol); dial != nil {
+		next, nextH2, nextRoute, _, err := connect(dial.selection, route.protocol)
+		if err == nil {
+			err = dialCtx.Err()
+		}
+		if t.edge.finishFeedbackDial(dial, ctx, err) {
+			if h2 != nil {
+				_ = h2.Close()
+			} else {
+				_ = conn.Close()
+			}
+			conn, h2, route, selection = next, nextH2, nextRoute, dial.selection
+		} else if next != nil {
+			_ = next.Close()
+		}
+	}
+	observation.socket(route, selection.ip)
+	if h2 != nil {
+		return h2, watchSessionHTTP2(ctx, cancel, h2), nil
 	}
 	cfg = cfg.Clone()
 	cfg.NextProtos = []string{"http/1.1"}
@@ -121,10 +163,16 @@ func withDialOwner(req *http.Request) *http.Request {
 	return req.WithContext(context.WithValue(ctx, dialOwnerKey{}, ctx))
 }
 
-func (t *adaptiveHTTPTransport) dialTCP(ctx context.Context, network, addr string, useTLS bool, cfg *tls.Config, selection edgeSelection) (net.Conn, error) {
+func (t *adaptiveHTTPTransport) dialTCP(ctx context.Context, network, addr string, useTLS bool, cfg *tls.Config, selection edgeSelection, reportFailure bool) (net.Conn, netip.Addr, edgeSelection, string, error) {
 	addr, selection = t.edge.dialAddress(addr, selection)
+	stage := "tcp_dial"
+	var ip netip.Addr
 	conn, err := t.base.DialContext(ctx, network, addr)
+	if err == nil && !t.socks5 {
+		ip = peerIP(conn.RemoteAddr())
+	}
 	if err == nil && useTLS {
+		stage = "tls_handshake"
 		tlsConn := tls.Client(conn, cfg)
 		tlsCtx, cancel := context.WithTimeout(ctx, t.base.TLSHandshakeTimeout)
 		err = tlsConn.HandshakeContext(tlsCtx)
@@ -136,14 +184,14 @@ func (t *adaptiveHTTPTransport) dialTCP(ctx context.Context, network, addr strin
 			conn = tlsConn
 		}
 	}
-	if selection.ip.IsValid() && err != nil {
+	if reportFailure && selection.ip.IsValid() && err != nil {
 		owner, ok := ctx.Value(dialOwnerKey{}).(context.Context)
 		if !ok {
 			owner = ctx
 		}
 		t.edge.failed(selection, err, owner)
 	}
-	return conn, err
+	return conn, ip, selection, stage, err
 }
 
 // HTTP/2 can leave existing streams running after GOAWAY. Watch the connection
@@ -158,6 +206,16 @@ func watchSessionHTTP2(ctx context.Context, cancel context.CancelFunc, cc *http2
 		for {
 			state := cc.State()
 			if state.Closed || state.Closing {
+				// Closing can also mean doNotReuse, single-use or a local
+				// shutdown. The state alone does not identify a GOAWAY.
+				kind := endConnClosing
+				if state.Closed {
+					kind = endConnClosed
+				}
+				observation := observationFrom(ctx)
+				observation.closing(ctx, sessionCause{
+					stage: "h2_connection", kind: kind, route: observation.socketRoute(),
+				}, state.Closing, state.Closed)
 				cancel()
 				return
 			}
@@ -170,6 +228,8 @@ func watchSessionHTTP2(ctx context.Context, cancel context.CancelFunc, cc *http2
 	}()
 	return func() {
 		stop()
+		state := cc.State()
+		observationFrom(ctx).connectionState(state.Closing, state.Closed)
 		_ = cc.Close()
 		<-done
 	}
@@ -195,7 +255,8 @@ func (t *adaptiveHTTPTransport) newSessionHTTP1(ctx context.Context, conn net.Co
 			stop := context.AfterFunc(lifetime, cancelDial)
 			defer stop()
 			defer cancelDial()
-			return t.dialTCP(dialCtx, network, addr, useTLS, cfg, selection)
+			conn, _, _, _, err := t.dialTCP(dialCtx, network, addr, useTLS, cfg, selection, true)
+			return conn, err
 		}
 		return &http.Transport{
 			DisableCompression: true,
@@ -240,19 +301,11 @@ func (t *adaptiveHTTPTransport) sessionQUICTransport() (*quic.Transport, error) 
 	return t.sessionQUIC, nil
 }
 
-func (t *adaptiveHTTPTransport) dialSessionHTTP3(ctx context.Context, cancel context.CancelFunc, server *url.URL, h3 *http3.Transport, selection edgeSelection) (http.RoundTripper, func(), error) {
-	ctx, cancelDial := context.WithTimeout(ctx, t.probeTimeout)
+func (t *adaptiveHTTPTransport) dialSessionHTTP3(owner context.Context, cancel context.CancelFunc, server *url.URL, h3 *http3.Transport, selection edgeSelection) (http.RoundTripper, func(), error) {
+	observation := observationFrom(owner)
+	dialCtx, cancelDial := context.WithTimeout(owner, t.probeTimeout)
 	defer cancelDial()
 	host, address := sessionAddress(server)
-	address, _ = t.edge.dialAddress(address, selection)
-	addr, err := resolveQUICAddress(ctx, address)
-	if err != nil {
-		return nil, nil, err
-	}
-	transport, err := t.sessionQUICTransport()
-	if err != nil {
-		return nil, nil, err
-	}
 	tlsConfig := &tls.Config{}
 	if h3.TLSClientConfig != nil {
 		tlsConfig = h3.TLSClientConfig.Clone()
@@ -263,21 +316,68 @@ func (t *adaptiveHTTPTransport) dialSessionHTTP3(ctx context.Context, cancel con
 	tlsConfig.NextProtos = []string{http3.NextProtoH3}
 
 	dead, markDead := context.WithCancel(context.Background())
-	onFailure := func() {
+	onFailure := func(cause sessionCause, closed bool) {
+		cause.route = observation.socketRoute()
+		observation.closing(owner, cause, !closed, closed)
 		markDead()
 		cancel()
 	}
 	cfg := h3.QUICConfig.Clone()
 	cfg.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
-		return http3GoAwayTrace{onFailure}
+		return http3GoAwayTrace{func() {
+			onFailure(sessionCause{stage: "h3_connection", kind: endGoAway, reason: "h3_goaway"}, false)
+		}}
 	}
-	conn, err := transport.Dial(ctx, addr, tlsConfig, cfg)
+	connect := func(selection edgeSelection) (*quic.Conn, observedRoute, error) {
+		address, used := t.edge.dialAddress(address, selection)
+		addr, err := resolveQUICAddress(dialCtx, address)
+		if err != nil {
+			return nil, observedRoute{}, err
+		}
+		transport, err := t.sessionQUICTransport()
+		if err != nil {
+			return nil, observedRoute{}, err
+		}
+		conn, err := transport.Dial(dialCtx, addr, tlsConfig, cfg)
+		if err != nil {
+			return nil, observedRoute{}, err
+		}
+		ip := peerIP(conn.RemoteAddr())
+		return conn, observedRoute{ip: ip, protocol: protocolHTTP3, source: routeSource(ip, used, host)}, nil
+	}
+	const noError = quic.ApplicationErrorCode(http3.ErrCodeNoError)
+	conn, route, err := connect(selection)
 	if err != nil {
 		markDead()
 		return nil, nil, err
 	}
+	// Keep a working QUIC connection when the feedback alternative fails.
+	// Only the ordinary dial can trigger the existing TCP fallback.
+	if dial := t.edge.beginFeedbackDial(dialCtx, selection, protocolHTTP3); dial != nil {
+		next, nextRoute, err := connect(dial.selection)
+		if err == nil {
+			switch {
+			case nextRoute.ip != dial.selection.ip:
+				err = errSessionConnUnavailable
+			case next.Context().Err() != nil:
+				err = context.Cause(next.Context())
+			default:
+				err = dialCtx.Err()
+			}
+		}
+		if t.edge.finishFeedbackDial(dial, owner, err) {
+			_ = conn.CloseWithError(noError, "")
+			conn, route, selection = next, nextRoute, dial.selection
+		} else if next != nil {
+			_ = next.CloseWithError(noError, "")
+		}
+	}
+	observation.socket(route, selection.ip)
 	cc := h3.NewClientConn(conn)
-	stop := watch(cc.Context(), onFailure)
+	stop := watch(cc.Context(), func() {
+		kind, reason := classifyHTTPError(context.Cause(cc.Context()))
+		onFailure(sessionCause{stage: "h3_connection", kind: kind, reason: reason}, true)
+	})
 	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if dead.Err() != nil {
 				if req.Body != nil {
@@ -288,7 +388,8 @@ func (t *adaptiveHTTPTransport) dialSessionHTTP3(ctx context.Context, cancel con
 			return cc.RoundTrip(req)
 		}), func() {
 			stop()
-			_ = cc.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+			observation.connectionState(false, cc.Context().Err() != nil)
+			_ = cc.CloseWithError(noError, "")
 			markDead()
 		}, nil
 }

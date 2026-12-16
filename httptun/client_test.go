@@ -428,6 +428,7 @@ func TestClientUsesSmallerUploadLimit(t *testing.T) {
 func TestClientDownloadWatchdogClosesSilentSession(t *testing.T) {
 	for _, stall := range []string{"before-headers", "partial-frame", "after-rotate"} {
 		t.Run(stall, func(t *testing.T) {
+			hook := captureHTTPTunLogs(t)
 			abandoned := make(chan struct{})
 			closed := make(chan int, 1)
 			var gets atomic.Int32
@@ -485,6 +486,10 @@ func TestClientDownloadWatchdogClosesSilentSession(t *testing.T) {
 			}
 			if got := gets.Load(); got != want {
 				t.Fatalf("got %d GETs, want %d", got, want)
+			}
+			e := sessionLog(t, hook, "client", nil)
+			if e.Data["first_stage"] != "down_watchdog" || e.Data["end_type"] != endTimeout || e.Data["close_status"] != http.StatusOK {
+				t.Fatalf("watchdog cause = %v", e.Data)
 			}
 		})
 	}

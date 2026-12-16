@@ -16,6 +16,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/net/http2"
 )
 
 type sessionConnKey struct{}
@@ -322,8 +323,9 @@ func TestSessionContinuesDownloadAfterHTTPIdleTimeout(t *testing.T) {
 func TestSessionConnectionStopsOnGoAway(t *testing.T) {
 	for _, protocol := range []string{"h2", "h3"} {
 		t.Run(protocol, func(t *testing.T) {
+			hook := captureHTTPTunLogs(t)
 			f := newSessionTransportFixture(t, protocol, 0)
-			local, target, open, _ := f.open(t)
+			local, target, open, id := f.open(t)
 			transfer(t, target, local, []byte("download"))
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
@@ -338,7 +340,41 @@ func TestSessionConnectionStopsOnGoAway(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.awaitClosed(t, open.conn)
+			e := sessionLog(t, hook, "client", func(fields map[string]any) bool {
+				return fields["sid_hash"] == sidDigest(id)
+			})
+			if e.Data["protocol"] != protocol || e.Data["conn_closing"] != true {
+				t.Fatalf("connection state = %v", e.Data)
+			}
+			if e.Data["end_type"] == endGoAway && protocol == "h2" && e.Data["end_detail"] != "h2_no_error" ||
+				protocol == "h3" && e.Data["end_type"] != endGoAway {
+				t.Fatalf("connection cause = %v", e.Data)
+			}
 		})
+	}
+}
+
+func TestHTTP2DoNotReuseRecordsClosingBeforeCancel(t *testing.T) {
+	f := newSessionTransportFixture(t, "h2", 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	observation := f.client.reporter.begin()
+	ctx = context.WithValue(ctx, observationKey{}, observation)
+	c, closeConn, err := f.transport.newSessionClient(ctx, cancel, f.client.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeConn()
+	c.Transport.(*http2.ClientConn).SetDoNotReuse()
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection watcher did not cancel the session")
+	}
+	observation.seal(sessionCause{stage: "session", kind: endNormal})
+	v, _ := observation.report()
+	if v.cause.kind != endConnClosing || v.cause.stage != "h2_connection" || !v.connClosing {
+		t.Fatalf("cause=%+v, closing=%v", v.cause, v.connClosing)
 	}
 }
 

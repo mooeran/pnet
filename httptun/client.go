@@ -13,8 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	log "github.com/sirupsen/logrus"
 )
 
 type ClientConfig struct {
@@ -31,6 +29,8 @@ type ClientConfig struct {
 	Socks5Proxy       string
 	EdgePrefer        bool
 	EdgeIPs           []string
+	EdgeFeedback      string
+	SessionStats      SessionStatsConfig
 	DialTimeout       time.Duration
 	RequestTimeout    time.Duration
 	MaxFrameSize      int
@@ -38,12 +38,14 @@ type ClientConfig struct {
 }
 
 type clientRequests struct {
-	cfg        ClientConfig
-	httpClient *http.Client
+	cfg         ClientConfig
+	httpClient  *http.Client
+	observation *sessionObservation
 }
 
 type Client struct {
 	clientRequests
+	reporter *sessionReporter
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -82,6 +84,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if err := setSizeDefaults(&cfg.MaxFrameSize, &cfg.MaxUploadSize); err != nil {
 		return nil, err
 	}
+	if err := cfg.SessionStats.setDefaults(); err != nil {
+		return nil, err
+	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 20 * time.Second
 	}
@@ -99,7 +104,17 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{clientRequests: clientRequests{cfg: cfg, httpClient: h}}, nil
+	reporter := newSessionReporter("client", cfg.SessionStats)
+	if transport, ok := h.Transport.(*adaptiveHTTPTransport); ok {
+		transport.feedback = newEdgeFeedback(cfg.EdgeFeedback, transport.edge != nil && transport.sessionMode, reporter.instance)
+		if transport.edge != nil {
+			transport.edge.feedback = transport.feedback
+		}
+	}
+	return &Client{
+		clientRequests: clientRequests{cfg: cfg, httpClient: h},
+		reporter:       reporter,
+	}, nil
 }
 
 func (c *Client) Start(parent context.Context) error {
@@ -116,6 +131,12 @@ func (c *Client) Start(parent context.Context) error {
 	c.listener, c.cancel = ln, cancel
 	if transport, ok := c.httpClient.Transport.(*adaptiveHTTPTransport); ok {
 		transport.startEdge(ctx)
+		if transport.feedback != nil {
+			c.wg.Go(func() { transport.feedback.run(ctx) })
+		}
+	}
+	if c.cfg.SessionStats.Enabled {
+		c.wg.Go(func() { c.reporter.run(ctx) })
 	}
 	closeListener := func() { _ = ln.Close() }
 	stop := watch(ctx, closeListener)
@@ -135,9 +156,7 @@ func (c *Client) Start(parent context.Context) error {
 			}
 			c.wg.Go(func() {
 				defer local.Close()
-				if err := c.tunnelConn(ctx, local); err != nil && ctx.Err() == nil {
-					log.WithField("name", c.cfg.Name).WithError(err).Debug("httptun client session ended")
-				}
+				_ = c.tunnelConn(ctx, local)
 			})
 		}
 	})
@@ -152,6 +171,9 @@ func (c *Client) ListenAddr() string {
 	}
 	return c.listener.Addr().String()
 }
+
+// LogInstance identifies this client in session and edge logs.
+func (c *Client) LogInstance() uint64 { return c.reporter.instance }
 
 func (c *Client) Close() {
 	c.mu.Lock()
@@ -173,7 +195,21 @@ func (c *Client) Close() {
 	}
 }
 
-func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
+func (c *Client) tunnelConn(parent context.Context, local net.Conn) (result error) {
+	observation := c.reporter.begin()
+	transport, _ := c.httpClient.Transport.(*adaptiveHTTPTransport)
+	defer func() {
+		cause := sessionCause{stage: "session", kind: endNormal}
+		if parent.Err() != nil {
+			cause.kind = endStopped
+		} else if result != nil {
+			cause.kind, cause.reason = classifyHTTPError(result)
+		}
+		observation.seal(cause)
+		if snap, ok := observation.report(); ok && transport != nil {
+			transport.feedback.record(snap)
+		}
+	}()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	defer local.Close()
@@ -181,8 +217,9 @@ func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
 	defer stop()
 
 	requests := c.clientRequests
+	requests.observation = observation
+	ctx = context.WithValue(ctx, observationKey{}, observation)
 	openCtx := ctx
-	transport, _ := c.httpClient.Transport.(*adaptiveHTTPTransport)
 	if transport != nil && transport.edge != nil {
 		edge := transport.edge
 		edge.mu.Lock()
@@ -230,6 +267,8 @@ func (c *Client) tunnelConn(parent context.Context, local net.Conn) error {
 	}
 	if failure != nil && !missing {
 		requests.closeSession(x)
+	} else if failure == nil {
+		observation.failure(ctx, "session", endNormal, "")
 	}
 	return failure
 }
@@ -260,23 +299,37 @@ func (c *clientRequests) open(parent context.Context) (clientSession, error) {
 	if err != nil {
 		return clientSession{}, err
 	}
+	ctx, trace := c.traceRequest(ctx)
 	resp, err := c.post(ctx, "/open", "application/json", body)
+	route := c.response(trace, opOpen, resp)
 	if err != nil {
+		c.observation.httpFailure(parent, "open_headers", err, route)
 		return clientSession{}, fmt.Errorf("open request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		c.observation.failure(parent, "open_status", endHTTPStatus, "")
 		return clientSession{}, fmt.Errorf("open status %d", resp.StatusCode)
 	}
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, controlBodyLimit+1))
 	var opened OpenResponse
 	if err != nil || len(payload) > controlBodyLimit || json.Unmarshal(payload, &opened) != nil {
+		if err != nil {
+			c.observation.httpFailure(parent, "open_body", err, route)
+		} else {
+			c.observation.failure(parent, "open_body", endProtocol, "invalid_open_response")
+		}
 		return clientSession{}, fmt.Errorf("invalid open response")
 	}
 	id, idErr := tokenEncoding.DecodeString(opened.SessionID)
 	secret, secretErr := tokenEncoding.DecodeString(opened.SessionSecret)
 	token, tokenErr := tokenEncoding.DecodeString(opened.DownToken)
-	if idErr != nil || len(id) != 16 || tokenEncoding.EncodeToString(id) != opened.SessionID || secretErr != nil || len(secret) != secretSize {
+	validID := idErr == nil && len(id) == 16 && tokenEncoding.EncodeToString(id) == opened.SessionID
+	if validID {
+		c.observation.setID(opened.SessionID)
+	}
+	if !validID || secretErr != nil || len(secret) != secretSize {
+		c.observation.failure(parent, "open_body", endProtocol, "invalid_open_credentials")
 		return clientSession{}, fmt.Errorf("invalid open credentials")
 	}
 	x := clientSession{id: opened.SessionID, secret: secret, token: opened.DownToken}
@@ -287,6 +340,7 @@ func (c *clientRequests) open(parent context.Context) (clientSession, error) {
 		opened.CoalesceMS < 1 || opened.CoalesceMS > 1000 ||
 		opened.PingIntervalMS < 1 || opened.PingIntervalMS > maxTimingMS ||
 		opened.RotateGraceMS < 1 || opened.RotateGraceMS > maxTimingMS {
+		c.observation.failure(parent, "open_body", endProtocol, "invalid_open_parameters")
 		c.closeSession(x)
 		return clientSession{}, fmt.Errorf("invalid open parameters")
 	}
@@ -317,6 +371,7 @@ func (c *clientRequests) closeSession(x clientSession) {
 	body = appendFrame(body, FrameRST, nil)
 	resp, err := c.post(ctx, "/close/"+x.id, "application/octet-stream", body)
 	if err == nil {
+		c.observation.status(opClose, resp.StatusCode)
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, controlBodyLimit))
 		_ = resp.Body.Close()
 	}
@@ -328,6 +383,7 @@ func (c *clientRequests) download(parent context.Context, local net.Conn, x clie
 	timedOut := make(chan struct{})
 	timer := time.AfterFunc(x.downSilence, func() {
 		defer close(timedOut)
+		c.observation.failure(parent, "down_watchdog", endTimeout, "no_complete_frame")
 		cancel()
 		_ = local.Close()
 	})
@@ -349,60 +405,97 @@ func (c *clientRequests) download(parent context.Context, local net.Conn, x clie
 		if timer.Stop() {
 			timer.Reset(wait)
 		}
+		c.observation.frame(typ)
+		if typ == FrameRotate {
+			c.observation.rotation(rotateStart)
+			c.observation.rotation(rotateFrame)
+		}
 	}
 
 	token := x.token
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/down/"+x.id+"/"+token), nil)
+		c.observation.rotation(rotateNext)
+		reqCtx, trace := c.traceRequest(ctx)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.endpoint("/down/"+x.id+"/"+token), nil)
 		if err != nil {
+			c.observation.failure(ctx, "down_request", endProtocol, "invalid_endpoint")
 			return fmt.Errorf("invalid download endpoint")
 		}
 		resp, err := c.httpClient.Do(req)
+		route := c.response(trace, opDown, resp)
 		if err != nil {
 			// url.Error embeds the one-time token in the request URL.
+			c.observation.httpFailure(ctx, "down_headers", err, route)
 			return fmt.Errorf("download request failed")
 		}
-		next, err := receiveDownload(resp, local, x.downFrameSize, onFrame)
+		c.observation.rotation(rotateHeaders)
+		next, err := c.receiveDownload(ctx, resp, route, local, x.downFrameSize, onFrame)
+		c.observation.endDown()
 		_ = resp.Body.Close()
 		if err != nil {
 			return err
 		}
 		if next == "" {
-			return closeWrite(local)
+			c.observation.finishDownload()
+			err := closeWrite(local)
+			if err != nil {
+				c.observation.failure(ctx, "down_local_fin", endLocal, ioReason(err))
+			}
+			return err
 		}
 		token = next
 	}
 }
 
-func receiveDownload(resp *http.Response, local net.Conn, maxFrame int, onFrame func(FrameType)) (string, error) {
+func (c *clientRequests) receiveDownload(ctx context.Context, resp *http.Response, route observedRoute, local net.Conn, maxFrame int, onFrame func(FrameType)) (string, error) {
+	observation := c.observation
 	if resp.StatusCode != http.StatusOK {
+		observation.failure(ctx, "down_status", endHTTPStatus, "")
 		return "", &sessionStatusError{"download", resp.StatusCode}
 	}
 	_, err := readFrame(resp.Body, maxFrame, FramePing)
 	if err != nil {
+		observation.httpFailure(ctx, "down_first_ping", err, route)
 		return "", fmt.Errorf("missing initial download PING: %w", err)
 	}
 	onFrame(FramePing)
+	observation.downPing()
+	observation.rotation(rotatePing)
 	for {
 		frame, err := readFrame(resp.Body, maxFrame, FrameData, FramePing, FrameFIN, FrameRotate, FrameRST)
 		if err != nil {
+			observation.httpFailure(ctx, "down_frame", err, route)
 			return "", fmt.Errorf("download frame failed: %w", err)
 		}
 		onFrame(frame.Type)
 		switch frame.Type {
 		case FrameData:
+			observation.localWriting(true)
 			if err := local.SetWriteDeadline(time.Now().Add(frameWriteTimeout)); err != nil {
+				observation.failure(ctx, "down_local_write", endLocal, ioReason(err))
 				return "", err
 			}
 			if err := writeAll(local, frame.Payload); err != nil {
+				observation.failure(ctx, "down_local_write", endLocal, ioReason(err))
 				return "", fmt.Errorf("write local download: %w", err)
 			}
+			observation.localWriting(false)
+			observation.data(opDown, len(frame.Payload))
 		case FramePing:
 		case FrameRST:
+			observation.failure(ctx, "down_frame", endPeerReset, "reset_frame")
 			return "", fmt.Errorf("download reset")
 		case FrameFIN, FrameRotate:
-			if !bodyEnded(resp.Body) {
+			if err := bodyEndError(resp.Body); err != nil {
+				stage := "down_fin_eof"
+				if frame.Type == FrameRotate {
+					stage = "down_rotate_eof"
+				}
+				observation.httpFailure(ctx, stage, err, route)
 				return "", fmt.Errorf("download did not end cleanly after terminal frame")
+			}
+			if frame.Type == FrameRotate {
+				observation.rotation(rotateEOF)
 			}
 			return tokenEncoding.EncodeToString(frame.Payload), nil
 		}

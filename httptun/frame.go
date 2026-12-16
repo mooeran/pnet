@@ -2,10 +2,14 @@ package httptun
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 )
+
+var errInvalidFrame = errors.New("invalid frame type or length")
+var errExtraBody = errors.New("extra bytes after terminal frame")
 
 const (
 	HeaderSize = 5
@@ -70,7 +74,7 @@ func readFrame(r io.Reader, maxData int, allowed ...FrameType) (Frame, error) {
 			return f, err
 		}
 	}
-	return Frame{}, fmt.Errorf("invalid frame type or length")
+	return Frame{}, errInvalidFrame
 }
 
 func appendFrameHeader(dst []byte, typ FrameType, size int) []byte {

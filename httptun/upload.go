@@ -17,9 +17,10 @@ import (
 // uploadBuffer grows in chunks so allocating more space never duplicates an
 // existing batch. Its total chunk capacity is bounded by the wire body limit.
 type uploadBuffer struct {
-	chunks [][]byte
-	pos    uploadPosition
-	size   int
+	chunks  [][]byte
+	pos     uploadPosition
+	size    int
+	payload int
 }
 
 type uploadPosition struct {
@@ -29,6 +30,7 @@ type uploadPosition struct {
 func (b *uploadBuffer) reset() {
 	b.pos = uploadPosition{}
 	b.size = 0
+	b.payload = 0
 }
 
 func (b *uploadBuffer) next(limit int) []byte {
@@ -168,6 +170,7 @@ func (s *uploadSlot) read(local net.Conn, x clientSession) (err error) {
 		}
 		if n > 0 {
 			payload += n
+			s.body.payload += n
 			s.body.advance(n)
 			if payload == x.upFrameSize {
 				s.body.patch(frameStart, appendFrameHeader(header[:0], FrameData, payload))
@@ -208,6 +211,7 @@ func (c *clientRequests) upload(parent context.Context, local net.Conn, x client
 		defer close(readerDone)
 		for slot := range tasks {
 			if err := slot.read(local, x); err != nil {
+				c.observation.failure(ctx, "up_local_read", endLocal, ioReason(err))
 				cancel(err)
 			}
 			close(slot.done)
@@ -267,6 +271,7 @@ func (c *clientRequests) upload(parent context.Context, local net.Conn, x client
 			return c.sendUpload(ctx, x, seq+1, &current.body)
 		}
 		if err := spare.ack(local); err != nil {
+			c.observation.failure(ctx, "up_local_read", endLocal, ioReason(err))
 			return err
 		}
 		current, spare = spare, current
@@ -276,18 +281,33 @@ func (c *clientRequests) upload(parent context.Context, local net.Conn, x client
 func (c *clientRequests) sendUpload(parent context.Context, x clientSession, seq uint64, body *uploadBuffer) error {
 	ctx, cancel := context.WithTimeout(parent, c.cfg.RequestTimeout)
 	defer cancel()
+	ctx, trace := c.traceRequest(ctx)
 	reader := &uploadBufferReader{chunks: body.chunks, remaining: body.size}
+	started := time.Now()
+	c.observation.upload()
 	resp, err := c.postBody(ctx, "/up/"+x.id+"/"+strconv.FormatUint(seq, 10), "application/octet-stream", reader, body.size)
+	route := c.response(trace, opUp, resp)
 	if err != nil {
+		c.observation.httpFailure(parent, "up_headers", err, route)
 		return fmt.Errorf("upload request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		c.observation.failure(parent, "up_status", endHTTPStatus, "")
 		return &sessionStatusError{"upload", resp.StatusCode}
 	}
 	ack, err := readFrame(resp.Body, 0, FrameACK)
-	if err != nil || binary.BigEndian.Uint64(ack.Payload) != seq || !bodyEnded(resp.Body) {
+	if err == nil {
+		if binary.BigEndian.Uint64(ack.Payload) != seq {
+			err = errInvalidFrame
+		} else {
+			err = bodyEndError(resp.Body)
+		}
+	}
+	if err != nil {
+		c.observation.httpFailure(parent, "up_ack", err, route)
 		return fmt.Errorf("invalid upload ACK for sequence %d", seq)
 	}
+	c.observation.ack(body.payload, started)
 	return nil
 }
