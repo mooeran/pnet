@@ -365,6 +365,8 @@ For command-specific flags, run `./bin/pnet --help` or `./bin/pnet cert <command
 
 ## Build, Test, and Release
 
+See the [development guide](doc/development.md) for the package map, testing workflow, and implementation conventions.
+
 ```bash
 # Build the local binary at ./bin/pnet
 make pnet

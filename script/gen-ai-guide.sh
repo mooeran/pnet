@@ -7,9 +7,9 @@ GUIDE="$ROOT/AGENTS.md"
 MARK_BEGIN='<!-- AUTO-GENERATED:BEGIN -->'
 MARK_END='<!-- AUTO-GENERATED:END -->'
 
-if [[ ! -f "$GUIDE" ]]; then
-  echo "ERROR: $GUIDE not found" >&2
-  exit 1
+if [[ ! -f "$GUIDE" ]] || ! grep -Fqx "$MARK_BEGIN" "$GUIDE" || ! grep -Fqx "$MARK_END" "$GUIDE"; then
+  echo "Skipping optional local guide snapshot."
+  exit 0
 fi
 
 gen_snapshot() {
