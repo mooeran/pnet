@@ -9,7 +9,7 @@ Every node can register and resolve peers, serve resources, or act as a relay. A
 - mTLS authentication with a certificate-bound libp2p peer ID.
 - Peer-name discovery with TTL-based registration and resolution.
 - Named resources for TCP, Unix sockets, and virtual in-process ports.
-- Local `ftun` forwarding from a TCP port to a remote resource.
+- Local `ftun` forwarding from a TCP port to a remote resource, and UDP forwarding to a fixed `host:port` target.
 - Built-in SOCKS5, HTTP CONNECT, SNI, and HTTP tunnel services.
 - Per-resource ACLs by peer name or certificate group.
 - Circuit Relay v2 support for nodes behind NAT.
@@ -252,7 +252,7 @@ The full configuration reference is in [doc/pnet.md](doc/pnet.md). The fields mo
 | `p2p.listen_addrs` | TCP, QUIC, WebSocket, or WSS listen multiaddrs. |
 | `p2p.config_sync_peer` | Optional trusted peer that distributes configuration. |
 | `resources` | Services this node exposes to other authenticated peers. |
-| `ftun` | Local listeners forwarding to direct TCP targets or `$peer/resource` targets. |
+| `ftun` | Local listeners forwarding to direct TCP targets or `$peer/resource` targets. UDP listeners use `udp://host:port` and a fixed `host:port` target, optionally through `socks5_proxy`. |
 | `policy` | Node-wide denied peer names, groups, and CRL files. |
 | `relay_service` | Enables Circuit Relay v2 service on this node. |
 | `relay_peernames` | Relay nodes this node should reserve and use. |

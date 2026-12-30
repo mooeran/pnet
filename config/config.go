@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	ma "github.com/multiformats/go-multiaddr"
@@ -331,12 +332,15 @@ type ResourceConfig struct {
 
 // FtunConfig describes a local port-forward tunnel entry.
 // Target syntax: "$peer_name/resource_name" for p2p tunnel,
-// or a plain "host:port" for direct TCP forward.
+// or a plain "host:port" for direct TCP or UDP forward.
+// UDP listeners use the "udp://host:port" listen form and require a host:port
+// target. Reach a remote UDP service by setting socks5_proxy to a pnet SOCKS5
+// resource; the stream tunnel itself does not carry UDP resources.
 type FtunConfig struct {
-	Listen string `yaml:"listen"` // e.g. "127.0.0.1:15432"
+	Listen string `yaml:"listen"` // e.g. "127.0.0.1:15432" or "udp://127.0.0.1:5353"
 	Target string `yaml:"target"` // e.g. "$corp-db/mysql-prod" or "10.0.0.1:5432"
 	// Socks5Proxy is an optional upstream SOCKS5 proxy used when Target is a
-	// plain TCP address.  Three address formats are supported:
+	// plain host:port address.  Three address formats are supported:
 	//   "host:port"               — plain TCP SOCKS5 proxy
 	//   "@name"                   — virtual in-process SOCKS5 proxy
 	//   "$peer_name/resource_name"— P2P tunnel used as SOCKS5 proxy
@@ -701,7 +705,8 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func validateFtun(entries []FtunConfig) error {
+// ValidateFtun validates local port-forward tunnel entries.
+func ValidateFtun(entries []FtunConfig) error {
 	seenFtun := make(map[string]int, len(entries))
 	for idx, entry := range entries {
 		listen := strings.TrimSpace(entry.Listen)
@@ -727,12 +732,52 @@ func validateFtun(entries []FtunConfig) error {
 				return fmt.Errorf("ftun entry %d: invalid p2p target %q: expected $peer_name/resource_name", idx+1, target)
 			}
 		}
+		if err := validateFtunUDP(idx, listen, target); err != nil {
+			return err
+		}
 		if prev, ok := seenFtun[listen]; ok {
 			return fmt.Errorf("duplicate ftun listen address %q at entries %d and %d", listen, prev+1, idx+1)
 		}
 		seenFtun[listen] = idx
 	}
 	return nil
+}
+
+func validateFtun(entries []FtunConfig) error {
+	return ValidateFtun(entries)
+}
+
+func validateFtunUDP(idx int, listen, target string) error {
+	if !strings.HasPrefix(listen, "udp://") {
+		return nil
+	}
+	addr := strings.TrimPrefix(listen, "udp://")
+	if _, portText, err := net.SplitHostPort(addr); err != nil || !isValidUDPPort(portText, true) {
+		return fmt.Errorf("ftun entry %d: invalid UDP listen address %q: expected udp://host:port", idx+1, listen)
+	}
+	if strings.HasPrefix(target, "$") || strings.HasPrefix(target, "@") || strings.HasPrefix(target, "/") || strings.HasPrefix(target, "unix://") {
+		return fmt.Errorf("ftun entry %d: UDP target must be host:port", idx+1)
+	}
+	host, portText, err := net.SplitHostPort(target)
+	if err != nil || host == "" || !isValidUDPPort(portText, false) {
+		return fmt.Errorf("ftun entry %d: invalid UDP target %q: expected host:port", idx+1, target)
+	}
+	normalizedHost := strings.TrimSuffix(strings.ToLower(host), ".")
+	if strings.HasSuffix(normalizedHost, ".pnet") && normalizedHost != "host.pnet" {
+		return fmt.Errorf("ftun entry %d: UDP target %q cannot use .pnet tunnel address", idx+1, target)
+	}
+	return nil
+}
+
+func isValidUDPPort(portText string, allowZero bool) bool {
+	port, err := strconv.Atoi(portText)
+	if err != nil || port > 65535 {
+		return false
+	}
+	if allowZero {
+		return port >= 0
+	}
+	return port >= 1
 }
 
 func containsUnsupportedConnectCertAddr(raw string) bool {

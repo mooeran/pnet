@@ -6,11 +6,15 @@ package service
 // proxy accepted connections either through the p2p tunnel protocol
 // (target prefix "$"), a virtual in-process dial (target prefix "@"),
 // directly via TCP/Unix socket, or optionally through an upstream SOCKS5
-// proxy (socks5_proxy field).
+// proxy (socks5_proxy field). UDP listeners use the "udp://host:port" form
+// and forward datagrams to a fixed host:port target, optionally through
+// SOCKS5. Remote UDP is reached by pointing socks5_proxy at a pnet SOCKS5
+// resource; the stream tunnel does not carry UDP resources.
 //
 // Listen address formats:
 //
 //	"127.0.0.1:15432"      — TCP listener
+//	"udp://127.0.0.1:5353" — UDP listener
 //	"/run/myapp.sock"      — Unix socket listener (socket file is removed and recreated)
 //	"unix:///run/app.sock" — Unix socket listener (explicit scheme)
 //	"@name"                — Virtual listener (in-process, requires InitVSMgr)
@@ -20,13 +24,13 @@ package service
 //	"$peer_name/resource_name" — resolve peer_name via the naming service,
 //	                             then dial resource_name via the tunnel protocol.
 //	                             Both components may contain dots; the first "/"
-//	                             is the delimiter.
-//	"host:port"                — plain TCP dial; routed via socks5_proxy when set.
+//	                             is the delimiter. TCP listeners only.
+//	"host:port"                — plain TCP or UDP dial; routed via socks5_proxy when set.
 //	"/path/to.sock"            — Unix socket dial (socks5_proxy ignored).
 //	"unix:///path/to.sock"     — Unix socket dial (socks5_proxy ignored).
 //	"@name"                    — Virtual dial to an in-process listener (socks5_proxy ignored).
 //
-// socks5_proxy syntax (only applied when target is a plain TCP address):
+// socks5_proxy syntax (only applied when target is a plain host:port address):
 //
 //	"host:port"               — upstream SOCKS5 proxy reachable over plain TCP.
 //	"@name"                   — virtual in-process SOCKS5 proxy.
@@ -53,6 +57,7 @@ import (
 // ftunService holds the state for all running port-forward listeners.
 type ftunService struct {
 	listeners []net.Listener
+	udpConns  []*net.UDPConn
 	cancel    context.CancelFunc
 }
 
@@ -63,12 +68,24 @@ func startFtun(ctx context.Context, cfg []config.FtunConfig, runtime *nodeRuntim
 	if len(cfg) == 0 {
 		return nil, nil
 	}
-	if err := validateFtunConfig(cfg); err != nil {
+	if err := config.ValidateFtun(cfg); err != nil {
 		return nil, err
 	}
 	svcCtx, cancel := context.WithCancel(ctx)
 	svc := &ftunService{cancel: cancel}
 	for _, entry := range cfg {
+		if isFtunUDPListen(entry.Listen) {
+			pc, err := listenFtunUDP(entry.Listen)
+			if err != nil {
+				svc.close()
+				return nil, fmt.Errorf("ftun listen %s: %w", entry.Listen, err)
+			}
+			svc.udpConns = append(svc.udpConns, pc)
+			log.WithField("listen", entry.Listen).Info("pnet ftun UDP listener started")
+			log.WithFields(log.Fields{"listen": entry.Listen, "target": entry.Target, "socks5_proxy": entry.Socks5Proxy}).Debug("pnet ftun route configured")
+			go runFtunUDPListener(svcCtx, pc, entry.Target, entry.Socks5Proxy, runtime)
+			continue
+		}
 		ln, err := NetListen(entry.Listen)
 		if err != nil {
 			svc.close()
@@ -82,40 +99,6 @@ func startFtun(ctx context.Context, cfg []config.FtunConfig, runtime *nodeRuntim
 	return svc, nil
 }
 
-func validateFtunConfig(cfg []config.FtunConfig) error {
-	seen := make(map[string]int, len(cfg))
-	for idx, entry := range cfg {
-		listen := strings.TrimSpace(entry.Listen)
-		if listen == "" {
-			return fmt.Errorf("ftun entry %d: listen is required", idx+1)
-		}
-		if listen != entry.Listen {
-			return fmt.Errorf("ftun entry %d: listen must not have leading or trailing whitespace", idx+1)
-		}
-		target := strings.TrimSpace(entry.Target)
-		if target == "" {
-			return fmt.Errorf("ftun entry %d: target is required", idx+1)
-		}
-		if target != entry.Target {
-			return fmt.Errorf("ftun entry %d: target must not have leading or trailing whitespace", idx+1)
-		}
-		if entry.Socks5Proxy != strings.TrimSpace(entry.Socks5Proxy) {
-			return fmt.Errorf("ftun entry %d: socks5_proxy must not have leading or trailing whitespace", idx+1)
-		}
-		if strings.HasPrefix(target, "$") {
-			peerName, resourceName, err := parseP2PAddr(target[1:])
-			if err != nil || peerName == "" || resourceName == "" {
-				return fmt.Errorf("ftun entry %d: invalid p2p target %q: expected $peer_name/resource_name", idx+1, target)
-			}
-		}
-		if prevIdx, ok := seen[listen]; ok {
-			return fmt.Errorf("duplicate ftun listen address %q at entries %d and %d", listen, prevIdx+1, idx+1)
-		}
-		seen[listen] = idx
-	}
-	return nil
-}
-
 func (s *ftunService) close() {
 	if s == nil {
 		return
@@ -123,6 +106,9 @@ func (s *ftunService) close() {
 	s.cancel()
 	for _, ln := range s.listeners {
 		ln.Close()
+	}
+	for _, pc := range s.udpConns {
+		pc.Close()
 	}
 }
 

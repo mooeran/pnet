@@ -87,6 +87,15 @@ func TestValidateRejectsInvalidFtun(t *testing.T) {
 		{name: "listen whitespace", ftun: []FtunConfig{{Listen: " 127.0.0.1:1", Target: "localhost:1"}}},
 		{name: "target whitespace", ftun: []FtunConfig{{Listen: "127.0.0.1:1", Target: " $peer/resource"}}},
 		{name: "socks5 whitespace", ftun: []FtunConfig{{Listen: "127.0.0.1:1", Target: "localhost:1", Socks5Proxy: " proxy:1080"}}},
+		{name: "udp listen missing port", ftun: []FtunConfig{{Listen: "udp://127.0.0.1", Target: "127.0.0.1:53"}}},
+		{name: "udp p2p target", ftun: []FtunConfig{{Listen: "udp://127.0.0.1:5353", Target: "$peer/dns"}}},
+		{name: "udp virt target", ftun: []FtunConfig{{Listen: "udp://127.0.0.1:5353", Target: "@dns"}}},
+		{name: "udp target missing port", ftun: []FtunConfig{{Listen: "udp://127.0.0.1:5353", Target: "127.0.0.1"}}},
+		{name: "udp listen empty port", ftun: []FtunConfig{{Listen: "udp://127.0.0.1:", Target: "127.0.0.1:53"}}},
+		{name: "udp listen invalid port", ftun: []FtunConfig{{Listen: "udp://127.0.0.1:70000", Target: "127.0.0.1:53"}}},
+		{name: "udp target empty host", ftun: []FtunConfig{{Listen: "udp://127.0.0.1:5353", Target: ":53"}}},
+		{name: "udp target zero port", ftun: []FtunConfig{{Listen: "udp://127.0.0.1:5353", Target: "127.0.0.1:0"}}},
+		{name: "udp target pnet domain", ftun: []FtunConfig{{Listen: "udp://127.0.0.1:5353", Target: "peer.dns.pnet:53"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -96,6 +105,19 @@ func TestValidateRejectsInvalidFtun(t *testing.T) {
 				t.Fatal("Validate() returned nil, want ftun error")
 			}
 		})
+	}
+}
+
+func TestValidateAcceptsFtunUDP(t *testing.T) {
+	cfg := baseValidateConfig()
+	cfg.Ftun = []FtunConfig{
+		{Listen: "udp://127.0.0.1:5353", Target: "1.1.1.1:53"},
+		{Listen: "udp://127.0.0.1:5354", Target: "127.0.0.1:53", Socks5Proxy: "$exit/socks"},
+		{Listen: "udp://:5355", Target: "[::1]:53"},
+		{Listen: "udp://127.0.0.1:5356", Target: "host.pnet:53"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() = %v, want nil for UDP ftun", err)
 	}
 }
 

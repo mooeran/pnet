@@ -31,7 +31,7 @@ pnet 是一个基于 **libp2p** 的点对点隧道运行时。节点通过 mTLS 
 - **命名服务**：节点维护 peerName → (peerID, addrs) 的动态注册表，节点定期心跳刷新（TTL 90s，30s 刷新）。空 `boot_addrs` = 根节点（不向上游注册，只接受其他节点注册）。
 - **配置同步**：配置 `config_sync_peer` 后，节点定期从指定节点拉取配置（`local-wins` 合并语义）。
 - **隧道资源**：节点通过 `resources` 暴露 TCP / Unix socket / 虚拟端口，其他节点通过 `tunnel.Dial` 访问，支持 allow/deny 粒度的 ACL。
-- **本地端口转发（ftun）**：监听本地端口并将流量透明转发至远端 resource。
+- **本地端口转发（ftun）**：监听本地 TCP 端口并将流量透明转发至远端 resource；也可用 `udp://host:port` 做固定目标的 UDP 转发，并可经 SOCKS5 出口。
 - **代理网关**：内置 SOCKS5、HTTP CONNECT、SNI 三种代理模式；其中 SOCKS5 支持 TCP CONNECT 与 UDP ASSOCIATE，TCP CONNECT 可按 `*.pnet` 自动走 p2p，非 `*.pnet` UDP 目标直连，HTTP CONNECT 支持直连或转发到上游 SOCKS5，SNI 代理按显式路由转发。
 - **虚拟端口 (virtnet)**：进程内虚拟监听端口，以 `@name` 寻址，不占用真实 TCP 端口。SSH 服务、ftun 目标等均可使用虚拟端口，实现 "无端口暴露" 访问。
 - **内置 SSH 服务**：节点内建 SSH 服务器，支持公钥与密码认证、PTY 交互、命令执行、scp/rsync、端口转发（`-L`/`-R`/`-D`）。配合虚拟端口可做到 SSH 访问完全不暴露任何本机端口。
@@ -403,6 +403,10 @@ ftun:
   # 也支持直接 TCP 转发（无 p2p，单纯端口转发）
   - listen: 127.0.0.1:18080
     target: 10.0.0.2:8080
+
+  # UDP 转发：listen 使用 udp:// 前缀，target 必须是 host:port
+  - listen: udp://127.0.0.1:5353
+    target: 1.1.1.1:53
 
 # SOCKS5 代理（*.pnet 走 p2p，其余直连）
 socks5:
@@ -785,6 +789,25 @@ ftun:
 ```
 
 或经 SOCKS5：`curl --proxy socks5://127.0.0.1:1080 http://host.pnet:3000`。须走 pnet 代理或 ftun；无额外配置，始终启用。
+
+UDP 转发把 `listen` 写成 `udp://host:port`，`target` 必须是固定的 `host:port`。每个客户端地址对应一条会话，空闲 60 秒后回收。`socks5_proxy` 的地址格式与 TCP 相同：`host:port` 走标准 SOCKS5 UDP ASSOCIATE；`@name` 或 `$peer/resource` 走 pnet 的 UDP-over-TCP。隧道 resource 仍只承载 TCP / Unix / 虚拟端口，因此访问对端可达的 UDP 服务时，在对端把 SOCKS5 暴露成 resource，本端把 `socks5_proxy` 指到该 resource。出口 SOCKS5 须省略 `upstream`，否则会拒绝 UDP-over-TCP。UDP 目标不能写 `$peer/resource` 或 `*.pnet`（宿主机别名 `host.pnet` 除外）。
+
+```yaml
+# 对端
+socks5:
+  enabled: true
+  listen: "@socks"
+resources:
+  - name: socks
+    type: virt
+    target: "@socks"
+
+# 本端：把本地 UDP 转到对端看到的 127.0.0.1:53
+ftun:
+  - listen: udp://127.0.0.1:5353
+    target: 127.0.0.1:53
+    socks5_proxy: $exit-node/socks
+```
 
 ---
 
