@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,6 +121,18 @@ func TestRelayCircuit(t *testing.T) {
 		t.Fatalf("connect via relay: %v", err)
 	}
 	t.Log("relay circuit connection established")
+
+	snapshot := node2.runtime.connectionSnapshot()
+	foundRelay := false
+	for _, c := range snapshot.Connections {
+		if c.PeerID == node1.libp2pHost.ID().String() && c.Direction == "Outbound" &&
+			strings.Contains(c.RemoteAddr, "/p2p/"+centerPeerID.String()+"/p2p-circuit") {
+			foundRelay = true
+		}
+	}
+	if !foundRelay {
+		t.Fatalf("missing outbound path through relay: %+v", snapshot)
+	}
 
 	// Use the tunnel protocol over the relay connection to verify data flow.
 	tunnelConn, err := tunnel.Dial(connectCtx, node2.runtime.host, node1RelayAddrInfo, "node1", "echo")

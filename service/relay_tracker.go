@@ -55,10 +55,6 @@ func (r *nodeRuntime) refreshRelayReservations(ctx context.Context) {
 	relayNames := append([]string(nil), r.mergedCfg.P2P.RelayPeerNames...)
 	r.policyMu.RUnlock()
 
-	if len(relayNames) == 0 {
-		return
-	}
-
 	var newAddrs []ma.Multiaddr
 	for _, name := range relayNames {
 		circuitAddrs, err := r.reserveOnRelay(ctx, name)
@@ -140,19 +136,65 @@ func (r *nodeRuntime) reserveOnRelay(ctx context.Context, relayName string) ([]m
 	// Use relay-reported vouched addresses when available (they may differ
 	// from the registry addresses for NAT scenarios); fall back to the
 	// addresses we resolved from the registry.
-	baseAddrs := addrInfo.Addrs
+	var out []ma.Multiaddr
 	if len(reservation.Addrs) > 0 {
-		baseAddrs = reservation.Addrs
+		out, err = buildRelayCircuitAddrs(peerID, reservation.Addrs)
+		if err != nil {
+			return nil, err
+		}
 	}
+	if len(out) == 0 {
+		out, err = buildRelayCircuitAddrs(peerID, addrInfo.Addrs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
 
-	circuitSuffix, err := ma.NewMultiaddr(fmt.Sprintf("/p2p/%s/p2p-circuit", peerID))
+// buildRelayCircuitAddrs converts relay base multiaddrs (with or without a
+// trailing /p2p/<relayID> component, such as circuit-v2 reservation.Addrs) into
+// deduplicated <relay-transport>/p2p/<relayID>/p2p-circuit addresses.
+func buildRelayCircuitAddrs(relayID libp2ppeer.ID, baseAddrs []ma.Multiaddr) ([]ma.Multiaddr, error) {
+	if relayID == "" {
+		return nil, fmt.Errorf("relay peerid is empty")
+	}
+	circuitSuffix, err := ma.NewMultiaddr(fmt.Sprintf("/p2p/%s/p2p-circuit", relayID))
 	if err != nil {
 		return nil, fmt.Errorf("build circuit suffix: %w", err)
 	}
-
+	seen := make(map[string]struct{}, len(baseAddrs))
 	out := make([]ma.Multiaddr, 0, len(baseAddrs))
 	for _, addr := range baseAddrs {
-		out = append(out, addr.Encapsulate(circuitSuffix))
+		if addr == nil {
+			continue
+		}
+		if _, err := addr.ValueForProtocol(ma.P_CIRCUIT); err == nil {
+			continue
+		}
+		transport := addr
+		mismatch := false
+		for transport != nil {
+			next, id := libp2ppeer.SplitAddr(transport)
+			if id == "" {
+				break
+			}
+			if id != relayID {
+				mismatch = true
+				break
+			}
+			transport = next
+		}
+		if mismatch || transport == nil {
+			continue
+		}
+		circuitAddr := transport.Encapsulate(circuitSuffix)
+		key := circuitAddr.String()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, circuitAddr)
 	}
 	return out, nil
 }

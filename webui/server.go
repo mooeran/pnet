@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"pnet/config"
 	"pnet/enroll"
@@ -232,6 +233,7 @@ func (s *Server) buildHandler() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/v1/nodes", s.handleNodes)
+	mux.HandleFunc("POST /api/v1/nodes/{peername}/connections", s.handleNodeConnections)
 	mux.HandleFunc("POST /api/v1/nodes/{peername}/ping", s.handlePingNode)
 	mux.HandleFunc("PUT /api/v1/nodes/{peername}/groups", s.handleUpdateNodeGroups)
 	mux.HandleFunc("PUT /api/v1/nodes/{peername}/peername", s.handleRenameNodePeer)
@@ -624,9 +626,42 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	writeAPIJSON(w, http.StatusOK, NodesResponse{Nodes: nodes})
 }
 
+func validateDiagnosticPeerName(raw string) (string, bool) {
+	if strings.TrimSpace(raw) == "" || strings.ContainsAny(raw, `/\`) {
+		return "", false
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return "", false
+		}
+	}
+	return raw, true
+}
+
+func (s *Server) handleNodeConnections(w http.ResponseWriter, r *http.Request) {
+	name, ok := validateDiagnosticPeerName(r.PathValue("peername"))
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "invalid peername")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	snapshot, err := s.backend.NodeConnections(ctx, name)
+	switch {
+	case err == nil:
+		writeAPIJSON(w, http.StatusOK, snapshot)
+	case errors.Is(err, ErrForbidden):
+		writeAPIError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, context.DeadlineExceeded), ctx.Err() == context.DeadlineExceeded:
+		writeAPIError(w, http.StatusGatewayTimeout, "查询连接超时，请检查节点是否可达")
+	default:
+		writeAPIError(w, http.StatusBadGateway, err.Error())
+	}
+}
+
 func (s *Server) handlePingNode(w http.ResponseWriter, r *http.Request) {
-	peerName := strings.TrimSpace(r.PathValue("peername"))
-	if peerName == "" || strings.ContainsAny(peerName, `/\`) {
+	peerName, ok := validateDiagnosticPeerName(r.PathValue("peername"))
+	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "invalid peername")
 		return
 	}

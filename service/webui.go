@@ -321,14 +321,7 @@ func (b *webuiBackend) enumerateNodeItems(now time.Time) ([]*webui.NodeItem, map
 		conns := make([]webui.NodeConn, 0, len(p.Conns))
 		addrs := make([]string, 0, len(p.Conns))
 		for _, c := range p.Conns {
-			conns = append(conns, webui.NodeConn{
-				RemoteAddr: c.RemoteAddr,
-				LocalAddr:  c.LocalAddr,
-				Direction:  c.Direction,
-				Transport:  c.Transport,
-				Security:   c.Security,
-				Muxer:      c.Muxer,
-			})
+			conns = append(conns, webui.NodeConn(c))
 			addrs = append(addrs, c.RemoteAddr)
 		}
 		transport, summary := summarizeNodeConns(p.Conns)

@@ -56,6 +56,8 @@ const (
 	registryCacheMaxFutureSkew = 24 * time.Hour
 	aclFileName                = "_acl.yml"
 	maxACLFileBytes            = 1 << 20
+	maxResolveRequestBytes     = 64 << 10
+	maxResolveResponseBytes    = 1 << 20
 )
 
 var errPeerCertificateUnavailable = errors.New("peer certificate unavailable from connection security")
@@ -497,6 +499,7 @@ func (r *nodeRuntime) start(ctx context.Context) error {
 	// by memberSyncManager.
 	r.registerSelf()
 	r.host.SetStreamHandler(resolveProtocolID, r.handleResolveStream)
+	r.host.SetStreamHandler(connectionsProtocolID, r.handleConnectionsStream)
 	// Sweep any peer connection established during early host initialization
 	// before Notify/gater callbacks were wired.
 	r.enforcePolicy(ctx)
@@ -1099,6 +1102,18 @@ func (r *nodeRuntime) queryResolve(ctx context.Context, target string, hopsLeft 
 	return nil, fmt.Errorf("resolve %s: not found", target)
 }
 
+func decodeResolveResponse(r io.Reader) (*resolveResponse, error) {
+	reader := &io.LimitedReader{R: r, N: maxResolveResponseBytes}
+	var response resolveResponse
+	if err := json.NewDecoder(reader).Decode(&response); err != nil {
+		if reader.N == 0 {
+			return nil, fmt.Errorf("resolve response exceeded %d bytes", maxResolveResponseBytes)
+		}
+		return nil, fmt.Errorf("decode resolve response: %w", err)
+	}
+	return &response, nil
+}
+
 func (r *nodeRuntime) sendResolveRequest(ctx context.Context, peerID libp2ppeer.ID, addrs []ma.Multiaddr, target string, hopsLeft int) (*resolveResponse, error) {
 	r.host.Peerstore().AddAddrs(peerID, addrs, peerstore.TempAddrTTL)
 	if err := r.host.Connect(ctx, libp2ppeer.AddrInfo{ID: peerID, Addrs: addrs}); err != nil {
@@ -1117,14 +1132,14 @@ func (r *nodeRuntime) sendResolveRequest(ctx context.Context, peerID libp2ppeer.
 	if err := json.NewEncoder(stream).Encode(&resolveRequest{PeerName: target, HopsLeft: hopsLeft}); err != nil {
 		return nil, fmt.Errorf("encode resolve request: %w", err)
 	}
-	var response resolveResponse
-	if err := json.NewDecoder(stream).Decode(&response); err != nil {
-		return nil, fmt.Errorf("decode resolve response: %w", err)
+	response, err := decodeResolveResponse(stream)
+	if err != nil {
+		return nil, err
 	}
 	if !stopCancel() {
 		return nil, ctx.Err()
 	}
-	return &response, nil
+	return response, nil
 }
 
 func (r *nodeRuntime) pingPeer(ctx context.Context, target string) (time.Duration, error) {
@@ -1141,6 +1156,7 @@ func (r *nodeRuntime) pingPeer(ctx context.Context, target string) (time.Duratio
 		return 0, err
 	}
 	r.host.Peerstore().AddAddrs(addrInfo.ID, addrInfo.Addrs, peerstore.TempAddrTTL)
+	ctx = network.WithAllowLimitedConn(ctx, "ping")
 	if err := r.host.Connect(ctx, *addrInfo); err != nil {
 		return 0, fmt.Errorf("connect target %s: %w", target, err)
 	}
@@ -1475,7 +1491,7 @@ func (r *nodeRuntime) handleResolveStream(stream network.Stream) {
 		return
 	}
 	var request resolveRequest
-	if err := json.NewDecoder(stream).Decode(&request); err != nil {
+	if err := json.NewDecoder(io.LimitReader(stream, maxResolveRequestBytes)).Decode(&request); err != nil {
 		writeJSON(stream, resolveResponse{Found: false, Error: fmt.Sprintf("decode request: %v", err)})
 		return
 	}

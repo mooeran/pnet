@@ -665,7 +665,10 @@ acls: []
           <td style="font-size:12.5px;color:var(--ink-2)" title="${escapeHtml(n.status_since ? formatDateTime(n.status_since) : "")}">${escapeHtml(formatPresence(n))}</td>
           <td>${verHtml}</td>
           <td>${groupsHtml}</td>
-          <td class="mono" style="font-size:12.5px;color:var(--ink-2)">${escapeHtml(n.conn_summary || "-")}</td>
+          <td class="node-path">
+            <div class="mono">${escapeHtml(n.conn_summary || "-")}</div>
+            ${connectionButton(n)}
+          </td>
           <td style="font-size:12.5px;color:${n.status === "revoked" ? "var(--red)" : "var(--ink-2)"}">${escapeHtml(formatCertExpiry(n))}</td>
           <td>${cfgTag}</td>
           <td>
@@ -705,6 +708,136 @@ acls: []
     }
   }
 
+  function connectionButton(n) {
+    if (n.status === "revoked") return "";
+    const localOnly = !n.is_local && !state.overview.capabilities.has_config_admin;
+    const label = localOnly ? "查看本机连接" : "查看连接";
+    return `<button type="button" class="path-link" data-action="connections" data-peer="${escapeHtml(n.peername)}" aria-label="${label} · ${escapeHtml(n.peername)}">${label} ›</button>`;
+  }
+
+  function connectionTime(iso) {
+    if (!iso || !Number.isFinite(Date.parse(iso))) return "未知";
+    return formatDateTime(iso) + ":" + String(new Date(iso).getSeconds()).padStart(2, "0");
+  }
+
+  function describePath(conn, names) {
+    const addr = conn.remote_addr || "";
+    const relay = addr.split("/").includes("p2p-circuit") || conn.transport === "p2p-circuit";
+    const relayID = addr.match(/\/p2p\/([^/]+)\/p2p-circuit(?:\/|$)/)?.[1];
+    const via = relayID ? names.get(relayID) || shortPeerId(relayID) : "中继节点";
+    const transport = conn.transport || (addr.includes("/quic") ? "quic" : addr.includes("/tcp/") ? "tcp" : "");
+    const inbound = conn.direction === "Inbound";
+    const outbound = conn.direction === "Outbound";
+    const arrow = inbound ? "←" : outbound ? "→" : "—";
+    const direction = inbound ? "入站" : outbound ? "出站" : "方向未知";
+    const peer = conn.peername || names.get(conn.peerid) || shortPeerId(conn.peerid);
+    return { conn, peer, relay, via, arrow, direction, transport };
+  }
+
+  function connectionRow(source, path) {
+    const { conn, peer, relay, via, arrow, direction, transport } = path;
+    const fields = [
+      ["对端 PeerID", conn.peerid], ["本端地址", conn.local_addr], ["远端地址", conn.remote_addr],
+      ["传输协议", transport], ["安全协议", conn.security], ["多路复用", conn.muxer],
+      ["建立时间", connectionTime(conn.opened_at)], ["当前流数", conn.streams]
+    ];
+    return `<details class="connection-row">
+      <summary>
+        <span class="path-route">
+          <strong>${escapeHtml(source)}</strong>
+          <span class="path-arrow">${arrow}</span>
+          ${relay ? `<span class="path-hop">${escapeHtml(via)}</span><span class="path-arrow">${arrow}</span>` : ""}
+          <strong>${escapeHtml(peer)}</strong>
+        </span>
+        <span class="path-meta">
+          <span class="tag ${relay ? "amber" : "accent"}">${relay ? "中继" : "直连"}</span>
+          ${direction} · ${escapeHtml(transport.toUpperCase() || "协议未知")} · ${escapeHtml(conn.streams)} 条流
+        </span>
+      </summary>
+      <dl>${fields.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v === "" || v == null ? "—" : v)}</dd>`).join("")}</dl>
+    </details>`;
+  }
+
+  function renderConnections(snapshot, query, target) {
+    const names = new Map(state.nodes.filter(n => n.peerid).map(n => [n.peerid, n.peername]));
+    for (const c of snapshot.connections) {
+      if (c.peername) names.set(c.peerid, c.peername);
+    }
+    const q = query.trim().toLowerCase();
+    const paths = snapshot.connections.map(c => describePath(c, names)).filter(p => {
+      if (target && query === target.peername) {
+        return target.peerid ? p.conn.peerid === target.peerid : p.peer === target.peername;
+      }
+      return !q || [p.peer, p.conn.peerid, p.conn.remote_addr, p.conn.local_addr, p.relay ? p.via : ""]
+        .some(value => value && value.toLowerCase().includes(q));
+    });
+    const relays = paths.filter(p => p.relay).length;
+    $("path-count").textContent = `${q ? "匹配 " : ""}${paths.length} 条连接 · 直连 ${paths.length - relays} · 中继 ${relays}`;
+    $("path-list").innerHTML = paths.map(p => connectionRow(snapshot.peername, p)).join("");
+    if (!paths.length) {
+      $("path-list").textContent = q ? "未找到匹配的活跃连接。请核对对端名称或清空搜索。" : "该节点当前没有活跃连接。";
+    }
+  }
+
+  function openConnections(peername, fromLocal = false) {
+    const n = state.nodes.find(x => x.peername === peername);
+    if (!n) return;
+    const seq = ++state.drawerReqSeq;
+    const body = $("drawer-node-body");
+    const localOnly = !n.is_local && !state.overview.capabilities.has_config_admin;
+    const target = localOnly || fromLocal ? n : null;
+    const source = target ? state.overview.peername : peername;
+    $("drawer-node-title").textContent = `连接 · ${source}`;
+    body.innerHTML = `
+      <div class="path-toolbar">
+        <input class="input" type="search" id="path-search" aria-label="筛选连接" placeholder="搜索对端、PeerID、中继或地址">
+        <button class="btn" type="button" id="path-refresh">刷新</button>
+      </div>
+      <p class="path-note">${localOnly ? "当前仅能查看本机连接。查询远程节点需要 config-admin 角色。" :
+        n.is_local || fromLocal ? "箭头从发起连接的一端指向接收端。展开查看两端地址。" :
+        "箭头表示建连方向。查询可能会建立本机到该节点的连接，流数包含本次查询。"}</p>
+      <div class="path-status" role="status"><strong id="path-count"></strong><span id="path-time"></span></div>
+      <div id="path-list"></div>
+      ${!n.is_local && !localOnly ? `<button type="button" class="path-link" id="path-local">${fromLocal ? "查看该节点的全部连接" : "从本机查看与该节点的连接"} ›</button>` : ""}
+    `;
+    body.scrollTop = 0;
+    $("drawer-node-foot").innerHTML = `
+      <button type="button" class="btn" data-drawer-action="details" data-peer="${escapeHtml(peername)}">节点详情</button>
+      <button type="button" class="btn" data-close="node-drawer-backdrop">关闭</button>`;
+    openBackdrop("node-drawer-backdrop");
+    const input = $("path-search");
+    const refresh = $("path-refresh");
+    if (target) input.value = target.peername;
+    input.focus();
+    let snapshot;
+    input.addEventListener("input", () => {
+      if (snapshot) renderConnections(snapshot, input.value, target);
+    });
+    async function load() {
+      snapshot = null;
+      refresh.disabled = true;
+      $("path-count").textContent = "正在读取连接…";
+      $("path-time").textContent = "";
+      $("path-list").textContent = "";
+      try {
+        const result = await api("POST", `/api/v1/nodes/${encodeURIComponent(source)}/connections`);
+        if (state.drawerReqSeq !== seq) return;
+        snapshot = result;
+        $("path-time").textContent = connectionTime(snapshot.collected_at);
+        renderConnections(snapshot, input.value, target);
+      } catch (err) {
+        if (state.drawerReqSeq !== seq) return;
+        $("path-count").textContent = "查询失败";
+        $("path-list").textContent = err.message;
+      } finally {
+        refresh.disabled = false;
+      }
+    }
+    refresh.addEventListener("click", load);
+    $("path-local")?.addEventListener("click", () => openConnections(peername, !fromLocal));
+    load();
+  }
+
   async function openNodeDrawer(peername) {
     const n = state.nodes.find(x => x.peername === peername);
     if (!n) return;
@@ -731,16 +864,18 @@ acls: []
       yamlPreview = "加载中…";
     }
 
+    $("drawer-node-body").scrollTop = 0;
     $("drawer-node-body").innerHTML = `
+      <div class="node-path-actions">${connectionButton(n)}</div>
       <div class="kv-list" style="padding:0 0 14px">
         <div class="kv-row"><span class="kv-key">显示名称</span><span class="kv-val">${escapeHtml(n.display_name || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">PeerName</span><span class="kv-val">${escapeHtml(n.peername || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">PeerID</span><span class="kv-val">${escapeHtml(n.peerid || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">客户端版本</span><span class="kv-val">${escapeHtml(n.version || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">主机 / 系统</span><span class="kv-val">${escapeHtml(hostOs)}</span></div>
-        <div class="kv-row"><span class="kv-key">连接状态</span><span class="kv-val">${escapeHtml(n.conn_summary || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">本机连接路径</span><span class="kv-val">${escapeHtml(n.conn_summary || "-")}</span></div>
         ${n.status === "online" || n.status === "offline" ? `<div class="kv-row"><span class="kv-key">${n.status === "online" ? "在线时长" : "离线时长"}</span><span class="kv-val" title="${escapeHtml(n.status_since ? formatDateTime(n.status_since) : "")}">${escapeHtml(formatPresence(n))}</span></div>` : ""}
-        <div class="kv-row"><span class="kv-key">远端 Multiaddr</span><span class="kv-val">${escapeHtml(remoteAddrText)}</span></div>
+        <div class="kv-row"><span class="kv-key">${n.is_local ? "本机地址" : n.conns?.length ? "连接地址" : "注册地址"}</span><span class="kv-val node-addrs">${escapeHtml(remoteAddrText)}</span></div>
         <div class="kv-row"><span class="kv-key">证书序列号</span><span class="kv-val">${escapeHtml(n.serial || "-")}</span></div>
         <div class="kv-row"><span class="kv-key">证书有效期</span><span class="kv-val">${escapeHtml(formatCertExpiry(n))}${n.not_after ? " (" + escapeHtml(formatDateTime(n.not_after)) + ")" : ""}</span></div>
       </div>
@@ -2113,16 +2248,23 @@ acls: []
       const peer = btn.dataset.peer;
       const action = btn.dataset.action;
       if (action === "drawer") openNodeDrawer(peer);
+      else if (action === "connections") openConnections(peer);
       else if (action === "edit-node") openEditNodeModal(peer);
       else if (action === "edit-yaml") openNodeYaml(peer);
       else if (action === "ping") pingNode(peer, btn);
       else if (action === "revoke") openRevokeModal(peer);
     });
 
+    $("drawer-node-body").addEventListener("click", (e) => {
+      const btn = e.target.closest('[data-action="connections"]');
+      if (btn) openConnections(btn.dataset.peer);
+    });
+
     $("drawer-node-foot").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-drawer-action]");
       if (!btn) return;
       const peer = btn.dataset.peer;
+      if (btn.dataset.drawerAction === "details") return openNodeDrawer(peer);
       closeBackdrop("node-drawer-backdrop");
       if (btn.dataset.drawerAction === "revoke") openRevokeModal(peer);
       else if (btn.dataset.drawerAction === "edit-node") openEditNodeModal(peer);

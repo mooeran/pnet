@@ -15,6 +15,7 @@ import (
 	"pnet/pki"
 
 	libp2phost "github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
 	"github.com/urfave/cli/v2"
 )
@@ -28,6 +29,18 @@ type connSnapshot struct {
 	Transport  string `json:"transport"`
 	Security   string `json:"security"`
 	Muxer      string `json:"muxer"`
+}
+
+func snapshotConn(conn network.Conn, stat network.ConnStats) connSnapshot {
+	state := conn.ConnState()
+	return connSnapshot{
+		RemoteAddr: conn.RemoteMultiaddr().String(),
+		LocalAddr:  conn.LocalMultiaddr().String(),
+		Direction:  stat.Direction.String(),
+		Transport:  state.Transport,
+		Security:   string(state.Security),
+		Muxer:      string(state.StreamMultiplexer),
+	}
 }
 
 type peerConnSnapshot struct {
@@ -144,15 +157,7 @@ func (r *nodeRuntime) collectPeerStatus() peerStatusSnapshot {
 			}
 			byPeer[peerID] = entry
 		}
-		state := conn.ConnState()
-		entry.Conns = append(entry.Conns, connSnapshot{
-			RemoteAddr: conn.RemoteMultiaddr().String(),
-			LocalAddr:  conn.LocalMultiaddr().String(),
-			Direction:  conn.Stat().Direction.String(),
-			Transport:  state.Transport,
-			Security:   string(state.Security),
-			Muxer:      string(state.StreamMultiplexer),
-		})
+		entry.Conns = append(entry.Conns, snapshotConn(conn, conn.Stat()))
 	}
 	snapshot.Connected = make([]peerConnSnapshot, 0, len(byPeer))
 	for _, entry := range byPeer {

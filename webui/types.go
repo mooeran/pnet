@@ -12,6 +12,7 @@ var (
 	ErrDisabled    = errors.New("feature disabled")
 	ErrInvalidName = errors.New("invalid config name")
 	ErrReadOnly    = errors.New("config is read-only")
+	ErrForbidden   = errors.New("permission denied")
 	ErrNotFound    = errors.New("not found")
 	ErrConflict    = errors.New("conflict")
 	ErrSymlink     = errors.New("symlinks are not allowed")
@@ -21,6 +22,7 @@ var (
 type Backend interface {
 	Overview() OverviewResponse
 	Nodes() []NodeItem
+	NodeConnections(ctx context.Context, peerName string) (NodeConnectionsResponse, error)
 	PingNode(ctx context.Context, peerName string) (time.Duration, error)
 	UpdateNodeGroups(peerName string, groups []string) (*enroll.NodeRecord, error)
 	RenameNodePeer(old, new string) (*enroll.NodeRecord, error)
@@ -102,6 +104,21 @@ type NodeConn struct {
 	Transport  string `json:"transport,omitempty"`
 	Security   string `json:"security,omitempty"`
 	Muxer      string `json:"muxer,omitempty"`
+}
+
+type PeerConnection struct {
+	NodeConn
+	PeerName string    `json:"peername,omitempty"`
+	PeerID   string    `json:"peerid"`
+	OpenedAt time.Time `json:"opened_at,omitzero"`
+	Streams  int       `json:"streams"`
+}
+
+type NodeConnectionsResponse struct {
+	PeerName    string           `json:"peername"`
+	PeerID      string           `json:"peerid"`
+	CollectedAt time.Time        `json:"collected_at"`
+	Connections []PeerConnection `json:"connections"`
 }
 
 type NodeItem struct {

@@ -70,7 +70,7 @@
       <div class="page-head">
         <div>
           <h1 class="page-title">节点</h1>
-          <p class="page-sub">查看在线状态、证书有效期与配置同步；点击节点名看连接详情，或直接进入 YAML 编辑。</p>
+          <p class="page-sub">点击节点名查看详情，点击「查看连接」排查该节点与其他节点之间的路径。</p>
         </div>
         <button type="button" class="btn btn-primary" id="btn-open-join">+ 接入新节点</button>
       </div>
@@ -102,7 +102,7 @@
                 <th>时长</th>
                 <th>版本</th>
                 <th>分组</th>
-                <th>连接路径</th>
+                <th>本机连接路径</th>
                 <th>证书到期</th>
                 <th>配置</th>
                 <th style="text-align:right">操作</th>
@@ -276,7 +276,7 @@
   <div class="drawer">
     <div class="dialog-head">
       <h3 class="dialog-title" id="drawer-node-title">-</h3>
-      <button type="button" class="btn btn-sm btn-ghost" data-close="node-drawer-backdrop">✕</button>
+      <button type="button" class="btn btn-sm btn-ghost" aria-label="关闭节点详情" data-close="node-drawer-backdrop">✕</button>
     </div>
     <div class="dialog-body" id="drawer-node-body"></div>
     <div class="dialog-foot" id="drawer-node-foot"></div>

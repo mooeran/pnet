@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -35,6 +36,7 @@ type mockBackend struct {
 	aclChanged      int
 	pingRTT         time.Duration
 	pingErr         error
+	connectionsErr  error
 	updateGroupsErr error
 }
 
@@ -139,6 +141,16 @@ func (b *mockBackend) Nodes() []NodeItem {
 	out := make([]NodeItem, len(b.nodes))
 	copy(out, b.nodes)
 	return out
+}
+
+func (b *mockBackend) NodeConnections(_ context.Context, name string) (NodeConnectionsResponse, error) {
+	return NodeConnectionsResponse{
+		PeerName: name, PeerID: "source-id", CollectedAt: time.Now(),
+		Connections: []PeerConnection{{
+			PeerName: "web-02", PeerID: "dest-id", Streams: 2,
+			NodeConn: NodeConn{RemoteAddr: "/ip4/192.0.2.1/tcp/4001", Direction: "Inbound"},
+		}},
+	}, b.connectionsErr
 }
 
 func (b *mockBackend) PingNode(_ context.Context, _ string) (time.Duration, error) {
@@ -423,6 +435,59 @@ func loginCookie(t *testing.T, srv *Server, cred string) []*http.Cookie {
 		t.Fatalf("login status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	return rr.Result().Cookies()
+}
+
+func TestConnectionView(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	if out, err := exec.Command("node", "testdata/connections_test.mjs").CombinedOutput(); err != nil {
+		t.Fatalf("connections_test.mjs: %v\n%s", err, out)
+	}
+}
+
+func TestNodeConnections(t *testing.T) {
+	srv, backend, password, _ := newTestServer(t)
+	const path = "/api/v1/nodes/web-01/connections"
+	cookies := loginCookie(t, srv, password)
+	headers := map[string]string{csrfHeaderName: csrfHeaderValue}
+	if rr := doReq(t, srv.Handler(), "POST", path, nil, headers, nil); rr.Code != 401 {
+		t.Fatalf("unauthenticated status = %d", rr.Code)
+	}
+	if rr := doReq(t, srv.Handler(), "POST", path, nil, nil, cookies); rr.Code != 403 {
+		t.Fatalf("missing CSRF header status = %d", rr.Code)
+	}
+	if rr := doReq(t, srv.Handler(), "POST", "/api/v1/nodes/bad%2Fname/connections", nil, headers, cookies); rr.Code != 400 {
+		t.Fatalf("invalid name status = %d", rr.Code)
+	}
+	if rr := doReq(t, srv.Handler(), "POST", "/api/v1/nodes/bad%0Aname/connections", nil, headers, cookies); rr.Code != 400 {
+		t.Fatalf("control char name status = %d", rr.Code)
+	}
+	edgeRR := doReq(t, srv.Handler(), "POST", "/api/v1/nodes/edge%20lab/connections", nil, headers, cookies)
+	var edgeSnap NodeConnectionsResponse
+	if edgeRR.Code != 200 || json.Unmarshal(edgeRR.Body.Bytes(), &edgeSnap) != nil || edgeSnap.PeerName != "edge lab" {
+		t.Fatalf("spaced peername: %d %s", edgeRR.Code, edgeRR.Body)
+	}
+	trailRR := doReq(t, srv.Handler(), "POST", "/api/v1/nodes/edge%20lab%20/connections", nil, headers, cookies)
+	var trailSnap NodeConnectionsResponse
+	if trailRR.Code != 200 || json.Unmarshal(trailRR.Body.Bytes(), &trailSnap) != nil || trailSnap.PeerName != "edge lab " {
+		t.Fatalf("trailing space peername: %d %s", trailRR.Code, trailRR.Body)
+	}
+	if rr := doReq(t, srv.Handler(), "POST", "/api/v1/nodes/%20/connections", nil, headers, cookies); rr.Code != 400 {
+		t.Fatalf("whitespace-only peername status = %d", rr.Code)
+	}
+	rr := doReq(t, srv.Handler(), "POST", path, nil, headers, cookies)
+	var snap NodeConnectionsResponse
+	if rr.Code != 200 || json.Unmarshal(rr.Body.Bytes(), &snap) != nil || snap.PeerName != "web-01" ||
+		len(snap.Connections) != 1 || snap.Connections[0].Direction != "Inbound" || snap.Connections[0].Streams != 2 {
+		t.Fatalf("snapshot: %d %s", rr.Code, rr.Body)
+	}
+	for err, status := range map[error]int{ErrForbidden: 403, context.DeadlineExceeded: 504, errors.New("unreachable"): 502} {
+		backend.connectionsErr = err
+		if rr := doReq(t, srv.Handler(), "POST", path, nil, headers, cookies); rr.Code != status || strings.Contains(rr.Body.String(), "dest-id") {
+			t.Fatalf("error %v: %d %s", err, rr.Code, rr.Body)
+		}
+	}
 }
 
 func TestStaticAssetsAndSecurityHeaders(t *testing.T) {
