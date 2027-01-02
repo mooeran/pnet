@@ -4,13 +4,14 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
-	"io"
-
 	"pnet/config"
+	"pnet/internal/p2pstream"
 
 	libp2phost "github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -30,32 +31,33 @@ type RegistryAddrsProvider interface {
 }
 
 type clientSession struct {
-	tun           *tunDevice
-	routes        *routeSetup
-	policy        *PolicyState
-	cancel        context.CancelFunc
-	cfg           config.VpnConfig
-	p2p           config.P2PConfig
-	hostAddrs     []string
-	gatewayAddrs  []string
-	registryAddrs RegistryAddrsProvider
+	routeMu          sync.Mutex
+	closed           bool
+	cancel           context.CancelFunc
+	teardownNetwork  func()
+	syncExcludeHosts func([]net.IP) error
+	cfg              config.VpnConfig
+	p2p              config.P2PConfig
+	hostAddrs        []string
+	gatewayAddrs     []string
+	registryAddrs    RegistryAddrsProvider
 }
 
 func (s *clientSession) Close() {
+	s.routeMu.Lock()
+	defer s.routeMu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
 	if s.cancel != nil {
 		s.cancel()
 	}
-	teardownTUNRouting(s.routes)
-	if s.policy != nil {
-		s.policy.Teardown()
-	}
-	if s.tun != nil {
-		s.tun.Close()
-	}
+	s.teardownNetwork()
 }
 
 func (s *clientSession) refreshP2PExcludes() {
-	if s == nil || s.routes == nil || !s.cfg.AutoExcludeP2PEnabled() {
+	if s == nil || !s.cfg.AutoExcludeP2PEnabled() {
 		return
 	}
 	var registry []string
@@ -70,7 +72,16 @@ func (s *clientSession) refreshP2PExcludes() {
 		append(append([]string{}, s.gatewayAddrs...), registry...),
 		s.cfg.ExcludeRoutes,
 	), effectiveClientRoutes(s.cfg))
-	if err := s.routes.syncExcludeHosts(hosts); err != nil {
+	// Registry collection can overlap closing. Only mutate routes while the
+	// session still owns them.
+	s.routeMu.Lock()
+	if s.closed {
+		s.routeMu.Unlock()
+		return
+	}
+	err := s.syncExcludeHosts(hosts)
+	s.routeMu.Unlock()
+	if err != nil {
 		log.WithError(err).Warn("vpn refresh p2p exclude routes failed")
 		return
 	}
@@ -155,49 +166,14 @@ func startClient(ctx context.Context, host libp2phost.Host, cfg config.VpnConfig
 		log.WithField("exclude_count", len(excludeHosts)).Info("vpn installed p2p exclude host routes")
 	}
 
-	dialCtx := network.WithAllowLimitedConn(ctx, "vpn")
-	if err := host.Connect(dialCtx, libp2ppeer.AddrInfo{ID: peerID, Addrs: maddrs}); err != nil {
-		dev.Close()
-		if policy != nil {
-			policy.Teardown()
-		}
-		return nil, fmt.Errorf("connect gateway: %w", err)
-	}
-	stream, err := host.NewStream(dialCtx, peerID, ProtocolID)
+	stream, streamReader, err := openClientStream(resolveCtx, host,
+		libp2ppeer.AddrInfo{ID: peerID, Addrs: maddrs}, cfg.GatewayPeerName, cfg.Address)
 	if err != nil {
 		dev.Close()
 		if policy != nil {
 			policy.Teardown()
 		}
-		return nil, fmt.Errorf("open vpn stream: %w", err)
-	}
-
-	streamReader := bufio.NewReader(stream)
-	req := ConnectRequest{ClientAddr: cfg.Address}
-	if err := writeJSONLine(stream, req); err != nil {
-		stream.Close()
-		dev.Close()
-		if policy != nil {
-			policy.Teardown()
-		}
 		return nil, err
-	}
-	var resp ConnectResponse
-	if err := readJSONLine(streamReader, &resp); err != nil {
-		stream.Close()
-		dev.Close()
-		if policy != nil {
-			policy.Teardown()
-		}
-		return nil, err
-	}
-	if !resp.OK {
-		stream.Close()
-		dev.Close()
-		if policy != nil {
-			policy.Teardown()
-		}
-		return nil, fmt.Errorf("vpn gateway refused: %s", resp.Error)
 	}
 
 	rs, err := setupTUNRouting(tunName, cfg.Address, effectiveClientRoutes(cfg), cfg.ExcludeRoutes, excludeHosts)
@@ -210,21 +186,22 @@ func startClient(ctx context.Context, host libp2phost.Host, cfg config.VpnConfig
 		return nil, err
 	}
 
-	sessCtx, sessCancel := context.WithCancel(ctx)
 	sess := &clientSession{
-		tun:           dev,
-		routes:        rs,
-		policy:        policy,
-		cancel:        sessCancel,
-		cfg:           cfg,
-		p2p:           p2p,
-		hostAddrs:     append([]string(nil), hostAddrs...),
-		gatewayAddrs:  gatewayAddrStrs,
-		registryAddrs: registry,
+		teardownNetwork: func() {
+			teardownTUNRouting(rs)
+			if policy != nil {
+				policy.Teardown()
+			}
+			_ = dev.Close()
+		},
+		syncExcludeHosts: rs.syncExcludeHosts,
+		cfg:              cfg,
+		p2p:              p2p,
+		hostAddrs:        append([]string(nil), hostAddrs...),
+		gatewayAddrs:     gatewayAddrStrs,
+		registryAddrs:    registry,
 	}
-
-	go runClientTUNLoop(sessCtx, dev, stream)
-	go runClientStreamLoop(sessCtx, dev, streamReader)
+	sess.startForwarding(ctx, dev, stream, streamReader, p2pstream.Established(host, stream))
 
 	log.WithField("interface", tunName).Info("vpn client started")
 	log.WithFields(log.Fields{
@@ -237,7 +214,67 @@ func startClient(ctx context.Context, host libp2phost.Host, cfg config.VpnConfig
 	return sess, nil
 }
 
-func runClientTUNLoop(ctx context.Context, dev *tunDevice, stream network.Stream) {
+type clientPacketDevice interface {
+	ReadPacket() ([]byte, error)
+	WritePacket([]byte) error
+}
+
+func (s *clientSession) startForwarding(parent context.Context, dev clientPacketDevice, stream io.ReadWriteCloser, reader io.Reader, done func()) {
+	ctx, cancel := context.WithCancel(parent)
+	s.cancel = cancel
+	// Keep the interface and routes in place after stream loss so a full
+	// tunnel continues to fail closed until explicit service shutdown.
+	context.AfterFunc(ctx, func() {
+		_ = stream.Close()
+		done()
+	})
+	go func() {
+		defer cancel()
+		runClientTUNLoop(ctx, dev, stream)
+	}()
+	go func() {
+		defer cancel()
+		runClientStreamLoop(ctx, dev, reader)
+	}()
+}
+
+// openClientStream completes exactly one VPN handshake on the selected stream.
+func openClientStream(ctx context.Context, host libp2phost.Host, target libp2ppeer.AddrInfo, gateway, address string) (network.Stream, *bufio.Reader, error) {
+	stream, err := p2pstream.Open(network.WithAllowLimitedConn(ctx, "vpn"), host, target, gateway, ProtocolID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open vpn stream: %w", err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetDeadline(deadline)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
+	ok := false
+	defer func() {
+		stop()
+		if !ok {
+			_ = stream.Reset()
+		}
+	}()
+	if err := writeJSONLine(stream, ConnectRequest{ClientAddr: address}); err != nil {
+		return nil, nil, err
+	}
+	reader := bufio.NewReader(stream)
+	var resp ConnectResponse
+	if err := readJSONLine(reader, &resp); err != nil {
+		return nil, nil, err
+	}
+	if !resp.OK {
+		return nil, nil, fmt.Errorf("vpn gateway refused: %s", resp.Error)
+	}
+	if !stop() {
+		return nil, nil, ctx.Err()
+	}
+	_ = stream.SetDeadline(time.Time{})
+	ok = true
+	return stream, reader, nil
+}
+
+func runClientTUNLoop(ctx context.Context, dev clientPacketDevice, stream io.Writer) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -254,7 +291,7 @@ func runClientTUNLoop(ctx context.Context, dev *tunDevice, stream network.Stream
 	}
 }
 
-func runClientStreamLoop(ctx context.Context, dev *tunDevice, r io.Reader) {
+func runClientStreamLoop(ctx context.Context, dev clientPacketDevice, r io.Reader) {
 	buf := make([]byte, maxFrameSize)
 	for {
 		select {

@@ -106,3 +106,18 @@ config.VpnConfig.Validate
 | VPN 全隧道 | `vpn/policy_linux.go`, `vpn/mark_linux.go`, `service/p2p_policy_linux.go`；仅 Linux 完整支持 |
 | VPN client/gateway | client 看 `vpn/client.go`；gateway 看 `vpn/gateway.go`；接入看 `service/vpn.go` |
 | 证书能力 | `pki/pki.go`, `cli/cert.go` |
+
+## 隔离 QUIC 本地联调
+
+默认构建继续使用 `go.mod` 中固定的公开 fork。使用相邻的本地 fork 修改复测阶段三、四时，从 pnet 仓库根目录执行以下命令。第二个参数可选，指定输出时将联调二进制保留在该路径。
+
+```bash
+./script/test-local-connection-fork.sh ../go-libp2p
+./script/test-local-connection-fork.sh ../go-libp2p ./bin/pnet-local-path
+```
+
+脚本创建并清理临时 `go.work`，在其中替换 `github.com/libp2p/go-libp2p`。它构建二进制，运行 fork 相关竞态套件、pnet 全包常规测试和本地 service 端到端竞态套件。默认构建使用仓库中的固定公开标签。检查固定标签兼容性可执行 `GOWORK=off go test ./...` 和 `GOWORK=off make e2e`。从 `v0.48.1-pnet.2` 起，固定标签支持隔离路径，相关端到端用例应全部执行。
+
+pnet 1.9.0 使用 `github.com/mooeran/go-libp2p v0.48.1-pnet.2`，包含隔离 ALPN、指定连接开流、接收限制、内层证书读取和逐地址拨号事件。后续升级 fork 时应同步更新公开 `replace` 和 `go.sum`。本地测试需分别覆盖新标签双方、旧标签一侧、普通 QUIC 和原生 DCUtR。运行时通过可选接口判断能力，任一端缺少能力就安全降级，升级后的首次使用仍由本地开关控制。需要切回旧构建时，先关闭主动与接收能力，观察受管连接排空后再更换进程。
+
+当前没有内置 `/metrics` HTTP 端点。进程内的 Prometheus 默认 registry 收集 `pnet_path_tasks_total`、`pnet_path_task_duration_seconds`、`pnet_path_queue_rejected_total`、`pnet_path_preference_hits_total`、`pnet_path_fallbacks_total`、`pnet_path_connections` 和 `pnet_path_drain_duration_seconds`。标签只使用固定的动作、来源、传输和结果类别。节点级决策、样本和回退原因在本机 Web UI 历史查看。

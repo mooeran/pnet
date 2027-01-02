@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"pnet/config"
@@ -206,9 +207,15 @@ func (r *centerRegistry) get(peerName string) (registryRecord, bool) {
 	}
 	if !record.ExpiresAt.IsZero() && time.Now().After(record.ExpiresAt) {
 		r.mu.Lock()
-		delete(r.records, peerName)
+		record, ok = r.records[peerName]
+		if ok && !record.ExpiresAt.IsZero() && time.Now().After(record.ExpiresAt) {
+			delete(r.records, peerName)
+			ok = false
+		}
 		r.mu.Unlock()
-		return registryRecord{}, false
+		if !ok {
+			return registryRecord{}, false
+		}
 	}
 	return record, true
 }
@@ -216,6 +223,9 @@ func (r *centerRegistry) get(peerName string) (registryRecord, bool) {
 type nodeRuntime struct {
 	cfg           *config.Config
 	host          libp2phost.Host
+	streamHost    libp2phost.Host
+	diagnostics   *connectionDiagnostics
+	paths         *pathManager
 	identityMu    sync.RWMutex
 	identity      pki.Identity
 	caFiles       []string
@@ -349,6 +359,14 @@ func newNodeRuntime(cfg *config.Config, host libp2phost.Host, identity pki.Ident
 	// only triggers service reloads when the supplement actually changes
 	// something.
 	r.lastAppliedConfigHash = configHash(cfg)
+	r.diagnostics = newConnectionDiagnostics()
+	if provider, ok := verifiedPeers.(multiVerifiedIdentityProvider); ok && provider.diagnostics != nil {
+		r.diagnostics = provider.diagnostics
+	}
+	if host != nil {
+		r.paths = newPathManager(r)
+		r.streamHost = newBusinessHost(r)
+	}
 	// Best-effort eager load so gater callbacks wired before start() see _acl.yml;
 	// start() re-checks and returns any error to fail closed on corrupt/invalid _acl.yml.
 	_ = r.loadInitialACLFromConfigDir()
@@ -379,6 +397,7 @@ func (r *nodeRuntime) updateLocalIdentity(id pki.Identity) {
 	r.identityMu.Lock()
 	r.identity = cloned
 	r.identityMu.Unlock()
+	r.paths.enforcePolicy(true)
 }
 
 func (r *nodeRuntime) triggerCertRenewCheck() {
@@ -500,6 +519,8 @@ func (r *nodeRuntime) start(ctx context.Context) error {
 	r.registerSelf()
 	r.host.SetStreamHandler(resolveProtocolID, r.handleResolveStream)
 	r.host.SetStreamHandler(connectionsProtocolID, r.handleConnectionsStream)
+	r.startConnectionDiagnostics(ctx)
+	r.paths.start(ctx)
 	// Sweep any peer connection established during early host initialization
 	// before Notify/gater callbacks were wired.
 	r.enforcePolicy(ctx)
@@ -538,7 +559,8 @@ func (r *nodeRuntime) start(ctx context.Context) error {
 	r.host.Network().Notify(&network.NotifyBundle{
 		DisconnectedF: func(_ network.Network, conn network.Conn) {
 			r.clearVerifiedPeerIdentityIfNoActiveConn(conn)
-			if _, ok := bootPeerIDs[conn.RemotePeer()]; ok {
+			if _, ok := bootPeerIDs[conn.RemotePeer()]; ok &&
+				r.host.Network().Connectedness(conn.RemotePeer()) != network.Connected {
 				r.triggerBootRefresh(bootRefreshReconnect)
 			}
 		},
@@ -938,6 +960,7 @@ func (r *nodeRuntime) isPeerDenied(identity pki.Identity) bool {
 // streams that are now denied by the current (possibly just-refreshed) policy
 // or receiver-side ACL. Safe to call from a goroutine.
 func (r *nodeRuntime) enforcePolicy(ctx context.Context) {
+	r.paths.enforcePolicy(true)
 	if r.host != nil && r.verifiedPeers != nil {
 		for _, conn := range r.host.Network().Conns() {
 			remotePeer := conn.RemotePeer()
@@ -984,14 +1007,22 @@ func (r *nodeRuntime) connectBootAddrs(ctx context.Context, forceSync bool) erro
 	if len(bootInfos) == 0 {
 		return nil
 	}
-	var lastErr error
+	var lastErr, significantErr error
 	var successCount int
 	var sawUnreachable, sawOther bool
 	for _, info := range bootInfos {
+		if ctx.Err() != nil {
+			if successCount == 0 {
+				return ctx.Err()
+			}
+			break
+		}
 		bootCtx, cancel := context.WithTimeout(ctx, bootAddrConnectTimeout)
+		started := time.Now()
+		r.host.Peerstore().AddAddrs(info.ID, info.Addrs, peerstore.TempAddrTTL)
 		newlyConnected := false
 		if r.host.Network().Connectedness(info.ID) != network.Connected {
-			if err := r.host.Connect(bootCtx, info); err != nil {
+			if err := r.connectWithEvidence(bootCtx, info); err != nil {
 				cancel()
 				log.WithError(err).WithField("boot_addr", info.ID).Warn("pnet connect boot_addr failed")
 				lastErr = err
@@ -999,17 +1030,24 @@ func (r *nodeRuntime) connectBootAddrs(ctx context.Context, forceSync bool) erro
 					sawUnreachable = true
 				} else {
 					sawOther = true
+					significantErr = err
 				}
 				continue
 			}
 			newlyConnected = true
+		} else if r.diagnostics != nil {
+			r.diagnostics.noteDial(info.ID, nil, "already_connected", nil)
 		}
 		if forceSync || newlyConnected {
+			deadline, _ := bootCtx.Deadline()
+			log.WithFields(log.Fields{"connect_duration": time.Since(started),
+				"sync_budget": max(0, time.Until(deadline))}).Debug("pnet boot group connection ready")
 			if err := r.bootstrapBootPeer(bootCtx, info.ID); err != nil {
 				cancel()
 				log.WithError(err).WithField("boot_addr", info.ID).Warn("pnet sync with boot_addr failed")
 				lastErr = err
 				sawOther = true
+				significantErr = err
 				continue
 			}
 		}
@@ -1023,6 +1061,9 @@ func (r *nodeRuntime) connectBootAddrs(ctx context.Context, forceSync bool) erro
 		if sawUnreachable && !sawOther {
 			return fmt.Errorf("%w: failed to sync with any boot_addr: %w", errNoBootAddrConnected, lastErr)
 		}
+		if significantErr != nil {
+			lastErr = significantErr
+		}
 		return fmt.Errorf("failed to sync with any boot_addr: %w", lastErr)
 	}
 	return nil
@@ -1032,7 +1073,28 @@ func isBootAddrUnreachable(err error) bool {
 	if err == nil {
 		return false
 	}
+	var aggregate *swarm.DialError
+	if errors.As(err, &aggregate) && len(aggregate.DialErrors) > 0 {
+		if aggregate.Skipped > 0 {
+			return false
+		}
+		for _, attempt := range aggregate.DialErrors {
+			if !isBootAddrUnreachable(attempt.Cause) {
+				return false
+			}
+		}
+		return true
+	}
 	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "certificate") || strings.Contains(s, "peerid mismatch") ||
+		strings.Contains(s, "negotiate security protocol") {
+		return false
+	}
+	if errors.Is(err, swarm.ErrDialBackoff) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) {
+		return true
+	}
 	return strings.Contains(s, "connection refused") ||
 		strings.Contains(s, "i/o timeout") ||
 		strings.Contains(s, "context deadline exceeded") ||
@@ -1116,7 +1178,7 @@ func decodeResolveResponse(r io.Reader) (*resolveResponse, error) {
 
 func (r *nodeRuntime) sendResolveRequest(ctx context.Context, peerID libp2ppeer.ID, addrs []ma.Multiaddr, target string, hopsLeft int) (*resolveResponse, error) {
 	r.host.Peerstore().AddAddrs(peerID, addrs, peerstore.TempAddrTTL)
-	if err := r.host.Connect(ctx, libp2ppeer.AddrInfo{ID: peerID, Addrs: addrs}); err != nil {
+	if err := r.connectWithEvidence(ctx, libp2ppeer.AddrInfo{ID: peerID, Addrs: addrs}); err != nil {
 		return nil, fmt.Errorf("connect %s: %w", peerID, err)
 	}
 	stream, err := r.host.NewStream(ctx, peerID, resolveProtocolID)
@@ -1157,7 +1219,7 @@ func (r *nodeRuntime) pingPeer(ctx context.Context, target string) (time.Duratio
 	}
 	r.host.Peerstore().AddAddrs(addrInfo.ID, addrInfo.Addrs, peerstore.TempAddrTTL)
 	ctx = network.WithAllowLimitedConn(ctx, "ping")
-	if err := r.host.Connect(ctx, *addrInfo); err != nil {
+	if err := r.connectWithEvidence(ctx, *addrInfo); err != nil {
 		return 0, fmt.Errorf("connect target %s: %w", target, err)
 	}
 	results := libp2pping.Ping(ctx, r.host, addrInfo.ID)
@@ -1171,6 +1233,10 @@ func (r *nodeRuntime) pingPeer(ctx context.Context, target string) (time.Duratio
 
 func (r *nodeRuntime) verifyConnectedPeerIdentity(conn network.Conn, remotePeer libp2ppeer.ID) (*pki.VerifyResult, string, error) {
 	if conn != nil {
+		if isManagedPath(conn) {
+			result, err := r.verifyPathIdentity(conn, remotePeer)
+			return result, "transport-cert", err
+		}
 		verifyResult, err := r.verifyPeerIdentityFromConn(conn, remotePeer)
 		if err == nil {
 			if err := r.authorizeConnIdentity(conn, verifyResult.Identity); err != nil {
@@ -1472,6 +1538,13 @@ func peerCertificatesFromConn(conn network.Conn) ([]*x509.Certificate, error) {
 	if unwrap == nil {
 		return nil, errPeerCertificateUnavailable
 	}
+	var secured interface{ PeerCertificates() []*x509.Certificate }
+	if unwrap.As(&secured) {
+		if certs := secured.PeerCertificates(); len(certs) > 0 {
+			return certs, nil
+		}
+		return nil, fmt.Errorf("secured connection has no peer certificate")
+	}
 	var qconn *quic.Conn
 	if !unwrap.As(&qconn) || qconn == nil {
 		return nil, errPeerCertificateUnavailable
@@ -1519,14 +1592,53 @@ func (r *nodeRuntime) handleResolveStream(stream network.Stream) {
 // Each entry must be a full libp2p multiaddr including the /p2p/<peerID> component.
 func parseBootAddrs(bootAddrs []string) ([]libp2ppeer.AddrInfo, error) {
 	out := make([]libp2ppeer.AddrInfo, 0, len(bootAddrs))
+	type group struct {
+		index int
+		addrs map[string]struct{}
+	}
+	groups := make(map[libp2ppeer.ID]group)
 	for _, raw := range bootAddrs {
 		info, err := libp2ppeer.AddrInfoFromString(strings.TrimSpace(raw))
 		if err != nil {
 			return nil, fmt.Errorf("parse boot_addr %q: %w", raw, err)
 		}
-		out = append(out, *info)
+		g, ok := groups[info.ID]
+		if !ok {
+			g = group{index: len(out), addrs: make(map[string]struct{})}
+			groups[info.ID] = g
+			out = append(out, libp2ppeer.AddrInfo{ID: info.ID})
+		}
+		for _, addr := range info.Addrs {
+			key := string(addr.Bytes())
+			if _, seen := g.addrs[key]; !seen {
+				g.addrs[key] = struct{}{}
+				out[g.index].Addrs = append(out[g.index].Addrs, addr)
+			}
+		}
 	}
 	return out, nil
+}
+
+func (r *nodeRuntime) connectWithEvidence(ctx context.Context, info libp2ppeer.AddrInfo) error {
+	if r.diagnostics != nil {
+		for _, addr := range info.Addrs {
+			r.diagnostics.noteDial(info.ID, addr, "input", nil)
+		}
+	}
+	err := r.host.Connect(ctx, info)
+	if r.diagnostics != nil {
+		reason := "connect_returned"
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			reason = "timeout"
+		case errors.Is(err, context.Canceled):
+			reason = "cancelled"
+		case err != nil:
+			reason = "connect_failed"
+		}
+		r.diagnostics.noteDial(info.ID, nil, reason, nil)
+	}
+	return err
 }
 
 func addrInfoStrings(peerID libp2ppeer.ID, addrs []ma.Multiaddr) ([]string, error) {

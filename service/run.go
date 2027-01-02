@@ -28,6 +28,7 @@ import (
 	"pnet/tunnel"
 	"pnet/vpn"
 
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -47,6 +48,10 @@ import (
 )
 
 func Run(ctx *cli.Context) error {
+	runCtx, stop := signal.NotifyContext(ctx.Context, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	reload, stopReload := newPathReloadSignal()
+	defer stopReload()
 	configPath := ctx.String("config")
 	if strings.TrimSpace(configPath) == "" {
 		return fmt.Errorf("config path is required")
@@ -113,24 +118,25 @@ func Run(ctx *cli.Context) error {
 	}).Debug("pnet host identity and topology")
 
 	runtime := newNodeRuntime(cfg, host, verifyResult.Identity, verifiedPeers)
+	defer runtime.paths.stop()
 	runtime.localCerts = sec.certs
 	runtime.revocations = sec.revocations
 	sec.setInboundChecker(runtime.allowUpgradedInboundConn)
 	// Attach proxyMgr before runtime.start() so an early member-sync config apply
 	// can immediately reload services instead of being dropped while proxyMgr is nil.
-	proxyMgr := newProxyManager(ctx.Context, runtime, keyFile)
+	proxyMgr := newProxyManager(runCtx, runtime, keyFile)
 	runtime.proxyMgr = proxyMgr
 	defer proxyMgr.Close()
 
 	// Initialise the virtual-network manager so that '@name' addresses can be
 	// used as listen/dial targets in socks5, http, sni, ftun and resources.
-	InitVSMgr(ctx.Context, cfg.VirtualNetwork.BufferSizeValue())
+	InitVSMgr(runCtx, cfg.VirtualNetwork.BufferSizeValue())
 
 	// Create the tunnel resource service now so it is available before
 	// runtime.start() begins background networking. UpdateResources is called
 	// after each successful remote config merge, so resources pushed by the
 	// center become active without restarting the process.
-	tunnelSvc := tunnel.New(host, cfg.Resources, func(id libp2ppeer.ID) (pki.Identity, bool) {
+	tunnelSvc := tunnel.New(runtime.streamHost, cfg.Resources, func(id libp2ppeer.ID) (pki.Identity, bool) {
 		return verifiedPeers.VerifiedIdentity(id)
 	})
 	tunnelSvc.SetAuthorizer(runtime.authorizeInboundResource)
@@ -144,7 +150,7 @@ func Run(ctx *cli.Context) error {
 
 	var webUIBackend *webuiBackend
 	if cfg.WebUI.Enabled {
-		webUIBackend, err = newWebUIBackend(ctx.Context, runtime, nil, configPath)
+		webUIBackend, err = newWebUIBackend(runCtx, runtime, nil, configPath)
 		if err != nil {
 			return fmt.Errorf("web_ui: %w", err)
 		}
@@ -154,13 +160,13 @@ func Run(ctx *cli.Context) error {
 	var enrollSrv *enroll.Server
 	if cfg.EnrollServer.Enabled {
 		var err error
-		enrollSrv, err = startEnrollServer(ctx.Context, runtime)
+		enrollSrv, err = startEnrollServer(runCtx, runtime)
 		if err != nil {
 			return err
 		}
 	}
 
-	if err := runtime.start(ctx.Context); err != nil {
+	if err := runtime.start(runCtx); err != nil {
 		return err
 	}
 
@@ -187,7 +193,7 @@ func Run(ctx *cli.Context) error {
 	}
 	if webUIBackend != nil {
 		webUIBackend.enrollSrv = enrollSrv
-		webUISrv, err := serveWebUIServer(ctx.Context, runtime, webUIBackend)
+		webUISrv, err := serveWebUIServer(runCtx, runtime, webUIBackend)
 		if err != nil {
 			return err
 		}
@@ -198,7 +204,7 @@ func Run(ctx *cli.Context) error {
 		}()
 	}
 	if cfg.Enroll.AutoRenewEnabled() {
-		go runtime.certRenewLoop(ctx.Context)
+		go runtime.certRenewLoop(runCtx)
 	}
 
 	// Start relay service if enabled, enforcing receiver-side control ACL.
@@ -212,7 +218,7 @@ func Run(ctx *cli.Context) error {
 		return err
 	}
 
-	return waitForSignal(ctx.Context, host, runtime)
+	return waitForSignal(runCtx, host, runtime, configPath, reload)
 }
 
 func RunPing(ctx *cli.Context) error {
@@ -377,7 +383,8 @@ func hostOptions(cfg *config.Config, privKey libp2pcrypto.PrivKey, clientOnly bo
 	if err != nil {
 		return nil, nil, err
 	}
-	quicGater := &quicIdentityGater{identity: quicIdentity}
+	quicGater := &quicIdentityGater{identity: quicIdentity, pathListener: cfg.P2P.PathOptimization.Accept && !clientOnly}
+	diagnostics := newConnectionDiagnostics()
 	if sec != nil {
 		sec.inboundGater = quicGater
 	}
@@ -418,10 +425,17 @@ func hostOptions(cfg *config.Config, privKey libp2pcrypto.PrivKey, clientOnly bo
 		options = append(options,
 			libp2p.NATPortMap(),
 			libp2p.EnableNATService(),
-			libp2p.EnableHolePunching(),
 		)
+		if cfg.P2P.ConnectionDiagnosticsEnabled() {
+			options = append(options, libp2p.EnableHolePunching(holepunch.WithMetricsAndEventTracer(holepunch.NewMetricsTracer(), diagnostics)))
+		} else {
+			options = append(options, libp2p.EnableHolePunching())
+		}
 	}
-	return options, multiVerifiedIdentityProvider{providers: []verifiedIdentityProvider{securityTransport, quicIdentity}}, nil
+	return options, multiVerifiedIdentityProvider{
+		providers:   []verifiedIdentityProvider{securityTransport, quicIdentity},
+		diagnostics: diagnostics,
+	}, nil
 }
 
 func quicReuseOptions(cfg *config.Config, rcmgr libp2pnetwork.ResourceManager) []quicreuse.Option {
@@ -580,11 +594,13 @@ func deriveObfsKeyFromCAFiles(caFiles []string) ([32]byte, error) {
 }
 
 type multiVerifiedIdentityProvider struct {
-	providers []verifiedIdentityProvider
+	providers   []verifiedIdentityProvider
+	diagnostics *connectionDiagnostics
 }
 
 type quicIdentityGater struct {
 	identity     *bizidentity.Identity
+	pathListener bool
 	mu           sync.RWMutex
 	inboundCheck func(libp2pnetwork.Conn) bool
 }
@@ -600,6 +616,10 @@ func (g *quicIdentityGater) SetInboundChecker(fn func(libp2pnetwork.Conn) bool) 
 
 func (g *quicIdentityGater) QUICPeerIdentityValue() any {
 	return g.identity
+}
+
+func (g *quicIdentityGater) QUICPathEnabled() bool {
+	return g.pathListener
 }
 
 func (*quicIdentityGater) InterceptPeerDial(libp2ppeer.ID) bool {
@@ -684,9 +704,7 @@ func websocketClientTLSConfig(transport *biztls.Transport) *tls.Config {
 	return transport.WebsocketClientTLSConfig()
 }
 
-func waitForSignal(parent context.Context, host libp2phost.Host, runtime *nodeRuntime) error {
-	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+func waitForSignal(ctx context.Context, host libp2phost.Host, runtime *nodeRuntime, configPath string, reload <-chan os.Signal) error {
 	usr1 := newDumpSignalCh()
 	for {
 		select {
@@ -695,6 +713,16 @@ func waitForSignal(parent context.Context, host libp2phost.Host, runtime *nodeRu
 			return nil
 		case <-usr1:
 			dumpPeerStatusToStderr(runtime)
+		case <-reload:
+			cfg, err := config.Load(configPath)
+			if err == nil {
+				err = runtime.paths.configure(cfg.P2P.PathOptimization)
+			}
+			if err != nil {
+				log.WithError(err).Warn("pnet path optimization reload rejected")
+			} else {
+				log.Info("pnet path optimization settings reloaded")
+			}
 		}
 	}
 }

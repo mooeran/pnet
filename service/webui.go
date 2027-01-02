@@ -245,6 +245,7 @@ func (b *webuiBackend) Overview() webui.OverviewResponse {
 				RelayEnabled:     r.cfg.P2P.RelayService.Enabled,
 				RelayMaxCircuits: relayMax,
 				ConfigDir:        r.cfg.P2P.ConfigDir,
+				PathOptimization: r.paths.settingsSnapshot(),
 			},
 			WebUI: webui.WebUISettings{
 				Listen:     r.cfg.WebUI.ListenValue(),

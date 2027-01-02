@@ -336,5 +336,5 @@ func dialP2PTarget(ctx context.Context, target string, runtime *nodeRuntime) (ne
 		return nil, fmt.Errorf("peer %s has no valid multiaddrs", peerName)
 	}
 	addrInfo := libp2ppeer.AddrInfo{ID: peerID, Addrs: maddrs}
-	return tunnel.Dial(ctx, runtime.host, addrInfo, peerName, resourceName)
+	return tunnel.Dial(ctx, runtime.streamHost, addrInfo, peerName, resourceName)
 }

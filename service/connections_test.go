@@ -15,6 +15,9 @@ import (
 	"pnet/webui"
 
 	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
+	ma "github.com/multiformats/go-multiaddr"
 )
 
 func TestEncodeConnectionsReplyWireCompat(t *testing.T) {
@@ -30,6 +33,12 @@ func TestEncodeConnectionsReplyWireCompat(t *testing.T) {
 				Direction:  "Outbound", Transport: "tcp", Security: "tls", Muxer: "yamux",
 			},
 			OpenedAt: now,
+			ConnRef:  "0123456789abcdef01234567",
+			PairKey:  strings.Repeat("1", 64),
+			Limited:  new(bool),
+			StreamClasses: &webui.ConnectionStreamClasses{
+				Tunnel: webui.DirectionCounts{Outbound: 1},
+			},
 		}},
 	}
 	payload, tooLarge := encodeConnectionsReply(snap, maxConnectionsBytes)
@@ -43,6 +52,167 @@ func TestEncodeConnectionsReplyWireCompat(t *testing.T) {
 	want = append(want, '\n')
 	if !bytes.Equal(payload, want) {
 		t.Fatalf("wire mismatch\n got %s\nwant %s", payload, want)
+	}
+
+	// The original client only knows the legacy fields, and extended fields
+	// round-trip on a new client while remaining absent on a legacy response.
+	type legacyRow struct {
+		webui.NodeConn
+		PeerID  string `json:"peerid"`
+		Streams int    `json:"streams"`
+	}
+	var old struct {
+		Snapshot struct {
+			Connections []legacyRow `json:"connections"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal(payload, &old); err != nil || len(old.Snapshot.Connections) != 1 ||
+		old.Snapshot.Connections[0].PeerID != snap.Connections[0].PeerID || old.Snapshot.Connections[0].Streams != 2 {
+		t.Fatalf("legacy decode: %+v %v", old, err)
+	}
+	got, err := decodeConnectionsReply(bytes.NewReader(payload), maxConnectionsBytes, maxConnectionsCount)
+	if err != nil || got.Snapshot.Connections[0].Limited == nil || *got.Snapshot.Connections[0].Limited ||
+		got.Snapshot.Connections[0].StreamClasses.Tunnel.Outbound != 1 {
+		t.Fatalf("extended decode: %+v %v", got, err)
+	}
+	snap.Connections[0].PairKey = strings.Repeat("x", 2048)
+	if _, tooLarge := encodeConnectionsReply(snap, 1024); !tooLarge {
+		t.Fatal("extended field exceeded wire budget")
+	}
+}
+
+func TestConnectionRowsRequireUniquePairKeys(t *testing.T) {
+	key := func(digit string) string { return strings.Repeat(digit, 64) }
+	a := []webui.PeerConnection{
+		{ConnRef: "ws-a", PairKey: key("1"), RemoteLayer: "wss", PeerID: "B"},
+		{ConnRef: "quic-a", PairKey: key("2"), PeerID: "B"},
+		{ConnRef: "relay-a", PairKey: key("3"), PeerID: "B"},
+		{ConnRef: "dup-a", PairKey: key("3"), PeerID: "B"},
+		{ConnRef: "closed-before-remote-sample", PairKey: key("4"), PeerID: "B"},
+		{ConnRef: "unpaired-a", PeerID: "B"},
+		{ConnRef: "other-endpoint", PairKey: key("2"), PeerID: "C"},
+	}
+	b := []webui.PeerConnection{
+		{ConnRef: "relay-b", PairKey: key("3"), PeerID: "A"},
+		{ConnRef: "quic-b", PairKey: key("2"), PeerID: "A"},
+		{ConnRef: "ws-b", PairKey: key("1"), RemoteLayer: "ws", PeerID: "A"},
+		{PeerID: "A"},
+		{ConnRef: "unrelated-to-observer", PairKey: key("5"), PeerID: "D"},
+	}
+	aRows, bRows := comparisonRowsTo(a, "B", "", true), comparisonRowsTo(b, "A", "", true)
+	rows := compareConnectionRows(aRows, bRows, indexComparisonRows(aRows, a), indexComparisonRows(bRows, b), true)
+	if len(rows) != 9 || rows[0].Status != "paired" || rows[0].Note != "ws_tls_boundary" ||
+		rows[0].Observer.ConnRef != "ws-a" || rows[0].Target.ConnRef != "ws-b" ||
+		rows[0].Observer.PairKey != "" || rows[0].Target.PairKey != "" ||
+		rows[1].Status != "duplicate" || rows[1].Target != nil ||
+		rows[2].Status != "duplicate" || rows[2].Target != nil ||
+		rows[3].Status != "duplicate" || rows[4].Status != "one_sided" ||
+		rows[5].Status != "unpaired" || rows[6].Status != "duplicate" || rows[7].Status != "duplicate" ||
+		rows[7].Target.ConnRef != "quic-b" || rows[8].Status != "old_peer" {
+		t.Fatalf("unexpected connection matching: %+v", rows)
+	}
+}
+
+type diagnosticFloodConn struct {
+	network.Conn
+}
+
+func (diagnosticFloodConn) GetStreams() []network.Stream {
+	panic("snapshot must not copy a known oversized stream list")
+}
+
+func TestConnectionSnapshotStreamAndEventBudgets(t *testing.T) {
+	budget := connectionStreamLimit
+	classes := streamClasses(diagnosticFloodConn{}, network.ConnStats{NumStreams: connectionStreamLimit + 1}, &budget)
+	if !classes.Incomplete || budget != connectionStreamLimit {
+		t.Fatalf("stream scan budget: %+v, remaining %d", classes, budget)
+	}
+	diagnostics := newConnectionDiagnostics()
+	remote := peer.ID("peer-one")
+	diagnostics.Trace(&holepunch.Event{
+		Timestamp: time.Now().UnixNano(),
+		Remote:    remote,
+		Type:      holepunch.StartHolePunchEvtT,
+		Evt:       &holepunch.StartHolePunchEvt{RemoteAddrs: []string{"secret address"}},
+	})
+	if !diagnostics.relayBusy(remote) {
+		t.Fatal("in-progress native punch was missed")
+	}
+	diagnostics.Trace(&holepunch.Event{
+		Timestamp: time.Now().UnixNano(),
+		Remote:    remote,
+		Type:      holepunch.EndHolePunchEvtT,
+		Evt:       &holepunch.EndHolePunchEvt{Success: false, Error: "secret path error"},
+	})
+	if diagnostics.relayBusy(remote) {
+		t.Fatal("finished native punch was marked active")
+	}
+	addr := ma.StringCast("/ip4/192.0.2.1/udp/1/quic-v1")
+	for range maxPathEventsPerPeer + 1 {
+		diagnostics.noteDialWithRound(7, remote, addr, "started", nil)
+	}
+	info := webui.PathInfo{}
+	diagnostics.collectEvents(remote, &info)
+	wire, err := encodePathInfo(&info)
+	if err != nil || !info.Truncated || len(info.Events) != maxPathEventsPerPeer ||
+		info.DialHistory != "observed" || info.DCUtRHistory != "observed" ||
+		info.Events[0].Round != 7 || info.Events[len(info.Events)-1].Kind != holepunch.EndHolePunchEvtT ||
+		bytes.Contains(wire, []byte("secret")) {
+		t.Fatalf("path info cap or redaction: %s %v", wire, err)
+	}
+	for i := range maxPathEvents + 5 {
+		diagnostics.noteDial(peer.ID(fmt.Sprintf("fixture-%d", i)), addr, "queued", nil)
+	}
+	if len(diagnostics.dialEvents) != maxPathEvents || len(diagnostics.events) != 2 {
+		t.Fatalf("node event cap: dial=%d native=%d", len(diagnostics.dialEvents), len(diagnostics.events))
+	}
+}
+
+func TestDiagnosticReadsShareOnlyInflight(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	short, leave := context.WithCancel(ctx)
+	defer leave()
+	var reads diagnosticReads[string, int]
+	type result struct {
+		value int
+		err   error
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	first, second := make(chan result, 1), make(chan result, 1)
+	fetch := func(ctx context.Context) (int, error) {
+		close(started)
+		select {
+		case <-release:
+			return 1, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	go func() {
+		value, err := reads.read(short, "fixture", 1, time.Second, fetch)
+		first <- result{value, err}
+	}()
+	<-started
+	go func() {
+		value, err := reads.read(ctx, "fixture", 1, time.Second, fetch)
+		second <- result{value, err}
+	}()
+	waitUntil(t, time.Second, "shared observer read", func() bool {
+		reads.mu.Lock()
+		defer reads.mu.Unlock()
+		return reads.entries["fixture"].waiters == 2
+	})
+	leave()
+	if got := <-first; !errors.Is(got.err, context.Canceled) {
+		t.Fatalf("first caller did not cancel: %+v", got)
+	}
+	close(release)
+	if got := <-second; got.value != 1 || got.err != nil {
+		t.Fatalf("remaining caller lost shared result: %+v", got)
+	}
+	if _, err := reads.read(ctx, "fixture", 1, time.Second, fetch); !errors.Is(err, errComparisonBusy) {
+		t.Fatalf("finished data reused within cooldown: %v", err)
 	}
 }
 

@@ -53,7 +53,7 @@ func startVpn(ctx context.Context, cfg config.VpnConfig, p2p config.P2PConfig, r
 			return runtime.registry.allAddrs()
 		},
 	}
-	svc, err := vpn.Start(ctx, runtime.host, cfg, p2p, hostAddrs, resolver, registry, func(id libp2ppeer.ID) (pki.Identity, bool) {
+	svc, err := vpn.Start(ctx, runtime.streamHost, cfg, p2p, hostAddrs, resolver, registry, func(id libp2ppeer.ID) (pki.Identity, bool) {
 		return runtime.verifiedPeers.VerifiedIdentity(id)
 	}, runtime.authorizeInboundVPN)
 	if err != nil {

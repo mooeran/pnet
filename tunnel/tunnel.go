@@ -21,6 +21,7 @@ import (
 
 	"pnet/config"
 	"pnet/internal/idlepressure"
+	"pnet/internal/p2pstream"
 	"pnet/pki"
 
 	libp2phost "github.com/libp2p/go-libp2p/core/host"
@@ -169,7 +170,7 @@ func (s *Service) handleStream(stream network.Stream) {
 	log.WithFields(fields).Debug("pnet tunnel stream accepted")
 
 	remotePeer := stream.Conn().RemotePeer()
-	identity, ok := s.peerIdentity(remotePeer)
+	identity, ok := p2pstream.Identity(s.host, stream, s.peerIdentity)
 	if !ok {
 		log.WithFields(fields).Warn("pnet tunnel peer identity not verified")
 		writeTunnelResponse(stream, tunnelResponse{OK: false, Error: "peer identity not verified"}, fields, "peer identity not verified")
@@ -244,6 +245,8 @@ func (s *Service) handleStream(stream network.Stream) {
 	if !writeTunnelResponse(stream, tunnelResponse{OK: true}, fields, "ok") {
 		return
 	}
+	done := p2pstream.Established(s.host, stream)
+	defer done()
 
 	log.WithFields(fields).Debug("pnet tunnel session started")
 	started := time.Now()
@@ -262,30 +265,24 @@ func (s *Service) handleStream(stream network.Stream) {
 func Dial(ctx context.Context, host libp2phost.Host, target libp2ppeer.AddrInfo, peerName, resourceName string) (net.Conn, error) {
 	// Allow relay/limited connections so the tunnel can work over circuit-relay.
 	ctx = network.WithAllowLimitedConn(ctx, "tunnel")
-	if err := host.Connect(ctx, target); err != nil {
-		return nil, fmt.Errorf("connect %s: %w", target.ID, err)
-	}
 	scope := tunnelIdleScope(network.DirOutbound, target.ID)
 	tunnelIdleManager.ReclaimIdleIfCritical(scope, tunnelReclaimIdleAfter)
-	conn, err := dialStream(ctx, host, target, peerName, resourceName, scope)
-	if err == nil || !isStreamResourceLimitError(err) {
-		return conn, err
+	stream, err := p2pstream.Open(ctx, host, target, peerName, ProtocolID)
+	if !errors.Is(err, p2pstream.ErrFallback) && isStreamResourceLimitError(err) &&
+		tunnelIdleManager.ReclaimIdle(scope, tunnelReclaimIdleAfter) {
+		log.WithFields(log.Fields{
+			"remote_peer": target.ID.String(),
+			"resource":    resourceName,
+		}).Warn("pnet tunnel reclaimed idle stream after resource limit; retrying open once")
+		stream, err = p2pstream.Open(ctx, host, target, peerName, ProtocolID)
 	}
-	if !tunnelIdleManager.ReclaimIdle(scope, tunnelReclaimIdleAfter) {
-		return nil, err
-	}
-	log.WithFields(log.Fields{
-		"remote_peer": target.ID.String(),
-		"resource":    resourceName,
-	}).Warn("pnet tunnel reclaimed idle stream after resource limit; retrying once")
-	return dialStream(ctx, host, target, peerName, resourceName, scope)
-}
-
-func dialStream(ctx context.Context, host libp2phost.Host, target libp2ppeer.AddrInfo, peerName, resourceName, scope string) (net.Conn, error) {
-	stream, err := host.NewStream(ctx, target.ID, ProtocolID)
 	if err != nil {
 		return nil, fmt.Errorf("open tunnel stream: %w", err)
 	}
+	return dialStream(ctx, host, stream, peerName, resourceName, scope)
+}
+
+func dialStream(ctx context.Context, host libp2phost.Host, stream network.Stream, peerName, resourceName, scope string) (net.Conn, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = stream.SetDeadline(deadline)
 	}
@@ -331,9 +328,11 @@ func dialStream(ctx context.Context, host libp2phost.Host, target libp2ppeer.Add
 	}
 	_ = stream.SetDeadline(time.Time{})
 	log.WithFields(fields).Debug("pnet tunnel response accepted")
-	conn := &streamConn{Stream: stream, reader: reader}
+	done := p2pstream.Established(host, stream)
+	conn := &streamConn{Stream: stream, reader: reader, done: done}
 	conn.tracker = tunnelIdleManager.NewScopedTracker(scope, func(error) {
 		_ = stream.Close()
+		conn.finish.Do(done)
 	}, stream)
 	tunnelIdleManager.ReclaimIdleIfCritical(scope, tunnelReclaimIdleAfter)
 	return conn, nil
@@ -588,6 +587,8 @@ type streamConn struct {
 	reader  io.Reader
 	tracker *idlepressure.Tracker
 	close   sync.Once
+	finish  sync.Once
+	done    func()
 }
 
 func (s *streamConn) Read(p []byte) (int, error) {
@@ -613,6 +614,9 @@ func (s *streamConn) Close() error {
 	s.close.Do(func() {
 		s.tracker.Close()
 		err = s.Stream.Close()
+		if s.done != nil {
+			s.finish.Do(s.done)
+		}
 	})
 	return err
 }

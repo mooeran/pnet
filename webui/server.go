@@ -49,6 +49,7 @@ const (
 	maxConcurrentBcrypt  = 4
 	maxBcryptPasswordLen = 72
 	maxJSONBodyBytes     = 64 << 10
+	maxPathActionBytes   = 1 << 10
 	maxYAMLBodyBytes     = 1 << 20
 	pingTimeout          = 5 * time.Second
 	groupTemplateDirName = "_groups"
@@ -234,6 +235,10 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/v1/nodes", s.handleNodes)
 	mux.HandleFunc("POST /api/v1/nodes/{peername}/connections", s.handleNodeConnections)
+	mux.HandleFunc("POST /api/v1/nodes/{peername}/connection-pair", s.handleNodeConnectionPair)
+	mux.HandleFunc("GET /api/v1/nodes/{peername}/path-status", s.handlePathStatus)
+	mux.HandleFunc("POST /api/v1/nodes/{peername}/path-actions", s.handlePathAction)
+	mux.HandleFunc("GET /api/v1/nodes/{peername}/path-history", s.handlePathHistory)
 	mux.HandleFunc("POST /api/v1/nodes/{peername}/ping", s.handlePingNode)
 	mux.HandleFunc("PUT /api/v1/nodes/{peername}/groups", s.handleUpdateNodeGroups)
 	mux.HandleFunc("PUT /api/v1/nodes/{peername}/peername", s.handleRenameNodePeer)
@@ -657,6 +662,186 @@ func (s *Server) handleNodeConnections(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeAPIError(w, http.StatusBadGateway, err.Error())
 	}
+}
+
+func (s *Server) handleNodeConnectionPair(w http.ResponseWriter, r *http.Request) {
+	observer, observerOK := validateDiagnosticPeerName(r.PathValue("peername"))
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	target, targetOK := validateDiagnosticPeerName(query.Get("target"))
+	if err != nil || !observerOK || !targetOK || observer == target || len(query) != 1 || len(query["target"]) != 1 {
+		writeAPIError(w, http.StatusBadRequest, "请选择两个不同的节点")
+		return
+	}
+	backend, ok := s.backend.(interface {
+		NodeConnectionPair(context.Context, string, string) (NodeConnectionPairResponse, error)
+	})
+	if !ok {
+		writeAPIError(w, http.StatusServiceUnavailable, "此版本无法查询双端连接")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 13*time.Second)
+	defer cancel()
+	pair, err := backend.NodeConnectionPair(ctx, observer, target)
+	switch {
+	case err == nil:
+		writeAPIJSON(w, http.StatusOK, pair)
+	case errors.Is(err, ErrForbidden):
+		writeAPIError(w, http.StatusForbidden, "没有查看双端连接的权限")
+	case errors.Is(err, ErrDisabled):
+		writeAPIError(w, http.StatusServiceUnavailable, "双端诊断服务不可用")
+	case errors.Is(err, context.DeadlineExceeded), ctx.Err() == context.DeadlineExceeded:
+		writeAPIError(w, http.StatusGatewayTimeout, "查询连接超时，请检查节点是否可达")
+	default:
+		writeAPIError(w, http.StatusBadGateway, "无法读取双端连接")
+	}
+}
+
+func (s *Server) pathBackendForNode(w http.ResponseWriter, r *http.Request) (pathActionBackend, string, bool) {
+	name, ok := validateDiagnosticPeerName(r.PathValue("peername"))
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "invalid peername")
+		return nil, "", false
+	}
+	backend, ok := s.backend.(pathActionBackend)
+	if !ok {
+		writePathAPIError(w, ErrDisabled)
+		return nil, "", false
+	}
+	return backend, name, true
+}
+
+func (s *Server) handlePathStatus(w http.ResponseWriter, r *http.Request) {
+	backend, name, ok := s.pathBackendForNode(w, r)
+	if !ok {
+		return
+	}
+	status, err := backend.PathStatus(r.Context(), name)
+	if err != nil {
+		writePathAPIError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handlePathAction(w http.ResponseWriter, r *http.Request) {
+	backend, name, ok := s.pathBackendForNode(w, r)
+	if !ok {
+		return
+	}
+	if r.URL.RawQuery != "" {
+		writeAPIError(w, http.StatusBadRequest, "unexpected query parameters")
+		return
+	}
+	action, ok := decodePathAction(w, r)
+	if !ok {
+		return
+	}
+	task, err := backend.PathAction(r.Context(), name, action)
+	if err != nil {
+		writePathAPIError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusAccepted, task)
+}
+
+func (s *Server) handlePathHistory(w http.ResponseWriter, r *http.Request) {
+	backend, name, ok := s.pathBackendForNode(w, r)
+	if !ok {
+		return
+	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	taskID := query.Get("task_id")
+	if err != nil || (len(query) != 0 && (len(query) != 1 || len(query["task_id"]) != 1 || !validPathToken(taskID, 64))) {
+		writeAPIError(w, http.StatusBadRequest, "invalid task_id")
+		return
+	}
+	tasks, err := backend.PathHistory(r.Context(), name, taskID)
+	if err != nil {
+		writePathAPIError(w, err)
+		return
+	}
+	if tasks == nil {
+		tasks = []PathTask{}
+	}
+	writeAPIJSON(w, http.StatusOK, tasks)
+}
+
+var pathTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func validPathToken(value string, max int) bool {
+	return len(value) <= max && pathTokenPattern.MatchString(value)
+}
+
+func decodePathAction(w http.ResponseWriter, r *http.Request) (PathActionRequest, bool) {
+	var action PathActionRequest
+	body := http.MaxBytesReader(w, r.Body, maxPathActionBytes)
+	payload, err := io.ReadAll(body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		} else {
+			writeAPIError(w, http.StatusBadRequest, "could not read request body")
+		}
+		return action, false
+	}
+	if !parsePathAction(payload, &action) {
+		writeAPIError(w, http.StatusBadRequest, "expected action, ref and request_id")
+		return action, false
+	}
+	return action, true
+}
+
+func parsePathAction(payload []byte, action *PathActionRequest) bool {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	fields := map[string]*string{"action": &action.Action, "ref": &action.Ref, "request_id": &action.RequestID}
+	for dec.More() {
+		tok, err := dec.Token()
+		key, _ := tok.(string)
+		dst, exists := fields[key]
+		if err != nil || !exists || dec.Decode(dst) != nil {
+			return false
+		}
+		delete(fields, key)
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || len(fields) != 0 {
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	switch action.Action {
+	case "probe", "optimize", "restore", "resume_auto":
+		return validPathToken(action.Ref, 256) && validPathToken(action.RequestID, 64)
+	default:
+		return false
+	}
+}
+
+func writePathAPIError(w http.ResponseWriter, err error) {
+	status, code, message := http.StatusInternalServerError, "failed", "无法完成本机路径操作"
+	switch {
+	case errors.Is(err, ErrPathBusy):
+		status, code, message = http.StatusConflict, "busy", "已有路径操作正在运行或排空"
+	case errors.Is(err, ErrPathRateLimited):
+		status, code, message = http.StatusTooManyRequests, "rate_limited", "已达到路径操作频率上限"
+	case errors.Is(err, ErrDisabled):
+		status, code, message = http.StatusServiceUnavailable, "disabled", "本机路径操作未开启或当前版本不支持"
+	case errors.Is(err, ErrForbidden):
+		status, code, message = http.StatusForbidden, "denied", "当前节点没有执行此操作的权限"
+	case errors.Is(err, ErrConflict):
+		status, code, message = http.StatusConflict, "conflict", "操作引用已失效，请刷新后重试"
+	case errors.Is(err, ErrNotFound):
+		status, code, message = http.StatusNotFound, "not_found", "找不到本机对该节点的路径记录"
+	case errors.Is(err, ErrInvalidName):
+		status, code, message = http.StatusBadRequest, "invalid", "无效的路径操作"
+	case errors.Is(err, context.DeadlineExceeded):
+		status, code, message = http.StatusGatewayTimeout, "timeout", "读取本机路径状态超时"
+	}
+	writeAPIJSON(w, status, map[string]string{"error": message, "code": code})
 }
 
 func (s *Server) handlePingNode(w http.ResponseWriter, r *http.Request) {

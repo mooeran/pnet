@@ -1653,7 +1653,6 @@ func (gm *memberSyncManager) processRegistryRecordAt(ctx context.Context, rec Si
 		}
 	}
 	gm.regCache[rec.Record.PeerName] = rec
-	gm.regMu.Unlock()
 
 	seenAt := registrySeenAtFromAnnouncement(rec.Record.Timestamp, now, isNew, newerThanCached)
 
@@ -1665,6 +1664,10 @@ func (gm *memberSyncManager) processRegistryRecordAt(ctx context.Context, rec Si
 		ExpiresAt: now.Add(registryRecordTTL),
 		SeenAt:    seenAt,
 	})
+	gm.regMu.Unlock()
+	if gm.runtime.paths != nil {
+		gm.runtime.paths.registryChanged(rec.Record.PeerName)
+	}
 	signedAt := registryAnnouncementPresenceTime(rec.Record.Timestamp, now)
 	if !seenAt.IsZero() && !signedAt.IsZero() {
 		gm.runtime.notifyRegistryPresence(rec.Record.PeerName, seenAt, signedAt)

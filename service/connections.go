@@ -17,6 +17,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
+	"github.com/libp2p/go-libp2p/core/protocol"
+	mss "github.com/multiformats/go-multistream"
 )
 
 const (
@@ -28,6 +30,8 @@ const (
 var (
 	errConnectionsBudgetExceeded = errors.New("connections snapshot exceeds byte budget")
 	errConnectionsInvalidRow     = errors.New("connections snapshot contains invalid row")
+	connectionsRemoteBusy        = &network.StreamError{ErrorCode: network.StreamResourceLimitExceeded, Remote: true}
+	connectionPairRemoteDenied   = &network.StreamError{ErrorCode: network.StreamGated, Remote: true}
 )
 
 // peerConnectionJSONMarshalCalls counts per-item JSON marshals (tests only).
@@ -55,7 +59,28 @@ func marshalPeerConnectionJSON(item webui.PeerConnection) ([]byte, error) {
 
 func peerConnectionRawBytes(item webui.PeerConnection) int {
 	return len(item.PeerName) + len(item.PeerID) + len(item.RemoteAddr) + len(item.LocalAddr) +
-		len(item.Direction) + len(item.Transport) + len(item.Security) + len(item.Muxer)
+		len(item.Direction) + len(item.Transport) + len(item.Security) + len(item.Muxer) +
+		len(item.ConnRef) + len(item.PairKey) + len(item.PairStatus) + len(item.LocalLayer) +
+		len(item.RemoteLayer) + len(item.DCUtRTrigger)
+}
+
+func validConnectionExtras(item webui.PeerConnection) bool {
+	if len(item.ConnRef) > 64 || len(item.PairKey) > 64 || len(item.PairStatus) > 32 ||
+		len(item.LocalLayer) > 32 || len(item.RemoteLayer) > 32 || len(item.DCUtRTrigger) > 32 {
+		return false
+	}
+	validCounts := func(counts webui.DirectionCounts) bool {
+		return counts.Inbound >= 0 && counts.Outbound >= 0 && counts.Unknown >= 0
+	}
+	if c := item.StreamClasses; c != nil &&
+		(!validCounts(c.Control) || !validCounts(c.Diagnostics) || !validCounts(c.Negotiating) ||
+			!validCounts(c.Other) || !validCounts(c.Tunnel) || !validCounts(c.VPN)) {
+		return false
+	}
+	if c := item.Business; c != nil && (!validCounts(c.Tunnel) || !validCounts(c.VPN)) {
+		return false
+	}
+	return true
 }
 
 func writeCapped(cw *cappedWriter, p []byte) error {
@@ -102,7 +127,7 @@ func writeConnectionsReplyJSON(cw *cappedWriter, snapshot webui.NodeConnectionsR
 		if remaining < 0 {
 			remaining = 0
 		}
-		if peerConnectionRawBytes(item) > remaining {
+		if peerConnectionRawBytes(item) > remaining || !validConnectionExtras(item) {
 			return errConnectionsBudgetExceeded
 		}
 		itemBytes, err := marshalPeerConnectionJSON(item)
@@ -151,7 +176,12 @@ func connectionItemsSliceCap(limit, connCount int) int {
 // collectConnectionSnapshot builds a snapshot while tracking a conservative
 // encoded-size budget for the wire reply.
 func (r *nodeRuntime) collectConnectionSnapshot(limit int) (webui.NodeConnectionsResponse, bool) {
-	conns := r.host.Network().Conns()
+	net := r.host.Network()
+	conns := net.Conns()
+	ordinaryCount := len(conns)
+	if paths, ok := net.(interface{ PathConns() []network.Conn }); ok {
+		conns = append(conns, paths.PathConns()...)
+	}
 	out := webui.NodeConnectionsResponse{
 		PeerName:    r.currentIdentity().PeerName,
 		PeerID:      r.host.ID().String(),
@@ -166,7 +196,8 @@ func (r *nodeRuntime) collectConnectionSnapshot(limit int) (webui.NodeConnection
 		return out, true
 	}
 	items := make([]webui.PeerConnection, 0, connectionItemsSliceCap(limit, len(conns)))
-	for _, conn := range conns {
+	streamBudget := connectionStreamLimit
+	for i, conn := range conns {
 		if conn == nil || conn.IsClosed() {
 			continue
 		}
@@ -174,15 +205,46 @@ func (r *nodeRuntime) collectConnectionSnapshot(limit int) (webui.NodeConnection
 			return out, true
 		}
 		stat := conn.Stat()
+		managed := i >= ordinaryCount
+		base := snapshotConn(conn, stat)
 		item := webui.PeerConnection{
-			NodeConn: webui.NodeConn(snapshotConn(conn, stat)),
-			PeerID:   conn.RemotePeer().String(),
-			OpenedAt: stat.Opened,
-			Streams:  stat.NumStreams,
+			NodeConn:      webui.NodeConn(base),
+			PeerID:        conn.RemotePeer().String(),
+			OpenedAt:      stat.Opened,
+			Streams:       stat.NumStreams,
+			Limited:       &stat.Limited,
+			LocalLayer:    connectionAddressLayer(conn.LocalMultiaddr(), base.Transport),
+			RemoteLayer:   connectionAddressLayer(conn.RemoteMultiaddr(), base.Transport),
+			DCUtRTrigger:  "ineligible",
+			Managed:       &managed,
+			StreamClasses: streamClasses(conn, stat, &streamBudget),
 		}
-		if r.verifiedPeers != nil {
+		if !managed && stat.Direction == network.DirInbound && item.RemoteLayer == "relay" {
+			item.DCUtRTrigger = "inbound_relay"
+		}
+		if managed {
+			// A path handshake uses the actual QUIC certificate and keeps it
+			// out of the ordinary peer identity cache.
+			if certs, err := peerCertificatesFromConn(conn); err == nil {
+				item.PeerName = certs[0].Subject.CommonName
+			}
+		} else if r.verifiedPeers != nil {
 			if id, ok := r.verifiedPeers.VerifiedIdentity(conn.RemotePeer()); ok {
 				item.PeerName = id.PeerName
+			}
+		}
+		if conn.IsClosed() {
+			continue
+		}
+		if r.diagnostics != nil {
+			evidence := r.diagnostics.connectionState(conn)
+			item.ConnRef = r.diagnostics.ref(conn)
+			item.PairKey = evidence.pair
+			item.PairStatus = evidence.pairStatus
+			item.Business = &evidence.business
+			item.DiagObserved = &evidence.diagObserved
+			if !managed && !r.cfg.P2P.ConnectionDiagnosticsEnabled() {
+				item.PairStatus = "disabled"
 			}
 		}
 		remaining := limit - budget
@@ -203,14 +265,17 @@ func (r *nodeRuntime) collectConnectionSnapshot(limit int) (webui.NodeConnection
 		budget += extra
 		items = append(items, item)
 	}
+	out.Connections = items
 	sort.Slice(items, func(i, j int) bool {
 		a, b := items[i], items[j]
 		if a.PeerName != b.PeerName {
 			return a.PeerName < b.PeerName
 		}
+		if a.RemoteAddr == b.RemoteAddr {
+			return a.ConnRef < b.ConnRef
+		}
 		return a.RemoteAddr < b.RemoteAddr
 	})
-	out.Connections = items
 	return out, false
 }
 
@@ -227,7 +292,7 @@ type connectionsReply struct {
 }
 
 func encodeConnectionsReply(snapshot webui.NodeConnectionsResponse, limit int) ([]byte, bool) {
-	if len(snapshot.PeerName)+len(snapshot.PeerID) > limit {
+	if len(snapshot.PeerName)+len(snapshot.PeerID) > limit || len(snapshot.Connections) > maxConnectionsCount {
 		return nil, true
 	}
 	var buf bytes.Buffer
@@ -280,6 +345,9 @@ func decodeConnectionsReply(r io.Reader, limit, maxEntries int) (connectionsRepl
 				return reply, mapErr(err)
 			}
 		case "snapshot":
+			if reply.Snapshot != nil {
+				return reply, errConnectionsInvalidRow
+			}
 			snap, err := decodeConnectionsSnapshot(dec, limit, maxEntries)
 			if err != nil {
 				return reply, mapErr(err)
@@ -315,6 +383,7 @@ func decodeConnectionsSnapshot(dec *json.Decoder, limit, maxEntries int) (*webui
 	}
 	snap := &webui.NodeConnectionsResponse{}
 	decodedBudget := 64
+	hasConnections := false
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -346,6 +415,10 @@ func decodeConnectionsSnapshot(dec *json.Decoder, limit, maxEntries int) (*webui
 				return nil, err
 			}
 		case "connections":
+			if hasConnections {
+				return nil, errConnectionsInvalidRow
+			}
+			hasConnections = true
 			arrTok, err := dec.Token()
 			if err != nil {
 				return nil, err
@@ -366,7 +439,7 @@ func decodeConnectionsSnapshot(dec *json.Decoder, limit, maxEntries int) (*webui
 				if err := dec.Decode(&item); err != nil {
 					return nil, err
 				}
-				if item.PeerID == "" || item.RemoteAddr == "" || item.Streams < 0 {
+				if item.PeerID == "" || item.RemoteAddr == "" || item.Streams < 0 || !validConnectionExtras(item) {
 					return nil, errConnectionsInvalidRow
 				}
 				decodedBudget += 128 + peerConnectionRawBytes(item)
@@ -400,12 +473,21 @@ func decodeConnectionsSnapshot(dec *json.Decoder, limit, maxEntries int) (*webui
 }
 
 func connectionsSnapshotTooLarge(name string) error {
-	return fmt.Errorf("节点 %s 的连接快照超过 4 MiB", name)
+	return fmt.Errorf("节点 %s 的连接快照超过 4 MiB (%w)", name, errConnectionsBudgetExceeded)
 }
 
 // Opening the stream requests only the responder's own snapshot. Never proxy
 // requests or apply the bootstrap exception used for config distribution.
 func (r *nodeRuntime) handleConnectionsStream(s network.Stream) {
+	if d := r.diagnostics; d != nil {
+		select {
+		case d.snapshotServe <- struct{}{}:
+			defer func() { <-d.snapshotServe }()
+		default:
+			_ = s.ResetWithError(network.StreamResourceLimitExceeded)
+			return
+		}
+	}
 	defer s.Close()
 	_ = s.SetDeadline(time.Now().Add(syncStreamTimeout))
 	verified, _, err := r.verifyConnectedPeerIdentity(s.Conn(), s.Conn().RemotePeer())
@@ -435,6 +517,9 @@ func (b *webuiBackend) NodeConnections(ctx context.Context, name string) (webui.
 	}
 	local := r.currentIdentity()
 	if name == local.PeerName {
+		if err := ctx.Err(); err != nil {
+			return empty, err
+		}
 		snapshot, tooLarge := r.collectConnectionSnapshot(maxConnectionsBytes)
 		if tooLarge {
 			return empty, connectionsSnapshotTooLarge(name)
@@ -454,7 +539,27 @@ func (b *webuiBackend) NodeConnections(ctx context.Context, name string) (webui.
 		return empty, err
 	}
 	ctx = network.WithAllowLimitedConn(ctx, "connection diagnostics")
-	s, err := r.host.NewStream(ctx, id, connectionsProtocolID)
+	start := time.Now()
+	hadConnection := false
+	for _, c := range r.host.Network().ConnsToPeer(id) {
+		if !c.IsClosed() {
+			hadConnection = true
+			break
+		}
+	}
+	if err := r.host.Connect(ctx, peer.AddrInfo{ID: id}); err != nil {
+		return empty, fmt.Errorf("无法查询 %s，请检查节点可达性 (%w)", name, err)
+	}
+	// Negotiate eagerly. A stale Identify advertisement must not defer the
+	// unsupported error to a lazy read of the v1 open-and-reply stream.
+	raw, err := r.host.Network().NewStream(network.WithNoDial(ctx, "connection diagnostics"), id)
+	if err != nil {
+		return empty, fmt.Errorf("无法读取 %s 的观察连接 (%w)", name, err)
+	}
+	if !hadConnection && !raw.Conn().Stat().Opened.Before(start) && raw.Conn().Stat().Direction == network.DirOutbound {
+		r.diagnostics.markDiagnostic(raw.Conn())
+	}
+	s, err := negotiateDiagnosticStream(ctx, raw, connectionsProtocolID)
 	if err != nil {
 		return empty, fmt.Errorf("无法查询 %s，请检查节点可达性及版本支持情况 (%w)", name, err)
 	}
@@ -466,10 +571,16 @@ func (b *webuiBackend) NodeConnections(ctx context.Context, name string) (webui.
 
 	verified, _, err := r.verifyConnectedPeerIdentity(s.Conn(), id)
 	if err != nil || verified.Identity.PeerName != name {
+		if s.Conn().IsClosed() {
+			return empty, errObservationClosed
+		}
 		return empty, fmt.Errorf("无法验证节点 %s 的身份", name)
 	}
 	reply, err := decodeConnectionsReply(s, maxConnectionsBytes, maxConnectionsCount)
 	if err != nil {
+		if s.Conn().IsClosed() && ctx.Err() == nil {
+			return empty, errObservationClosed
+		}
 		if errors.Is(err, errConnectionsBudgetExceeded) {
 			return empty, connectionsSnapshotTooLarge(name)
 		}
@@ -489,6 +600,31 @@ func (b *webuiBackend) NodeConnections(ctx context.Context, name string) (webui.
 		return empty, fmt.Errorf("节点 %s 返回的连接快照无效", name)
 	}
 	return *snap, nil
+}
+
+func diagnosticsErrorStatus(ctx context.Context, err error) string {
+	var timeout interface{ Timeout() bool }
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, webui.ErrForbidden), errors.Is(err, connectionPairRemoteDenied):
+		return "denied"
+	case errors.Is(err, errComparisonBusy), errors.Is(err, network.ErrResourceLimitExceeded), errors.Is(err, connectionsRemoteBusy):
+		return "busy"
+	case errors.Is(err, errObservationClosed):
+		return "closed"
+	case errors.Is(err, mss.ErrNotSupported[protocol.ID]{}):
+		return "unsupported"
+	case errors.Is(err, errConnectionsBudgetExceeded):
+		return "over_budget"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded),
+		errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
+		return "cancelled"
+	default:
+		return "unavailable"
+	}
 }
 
 func (r *nodeRuntime) connectionTarget(ctx context.Context, name string) (peer.ID, error) {

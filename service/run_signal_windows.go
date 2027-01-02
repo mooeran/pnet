@@ -10,3 +10,7 @@ import "os"
 func newDumpSignalCh() <-chan os.Signal {
 	return nil
 }
+
+func newPathReloadSignal() (<-chan os.Signal, func()) {
+	return nil, func() {}
+}

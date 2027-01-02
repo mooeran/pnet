@@ -89,6 +89,9 @@ func (s *Service) Close() {
 	}
 	if s.gateway != nil {
 		s.gateway.closed.Store(true)
+		if s.gateway.stop != nil {
+			s.gateway.stop()
+		}
 		if s.gateway.tun != nil {
 			s.gateway.tun.Close()
 		}

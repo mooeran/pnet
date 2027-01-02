@@ -65,14 +65,15 @@ type EnrollServerSettings struct {
 }
 
 type P2PSettings struct {
-	ListenAddrs      []string `json:"listen_addrs,omitempty"`
-	ExternalAddrs    []string `json:"external_addrs,omitempty"`
-	ObfsEnabled      bool     `json:"obfs_enabled"`
-	ObfsKeySet       bool     `json:"obfs_key_set"`
-	StreamsPerPeer   int64    `json:"streams_per_peer"`
-	RelayEnabled     bool     `json:"relay_enabled"`
-	RelayMaxCircuits int      `json:"relay_max_circuits,omitempty"`
-	ConfigDir        string   `json:"config_dir,omitempty"`
+	ListenAddrs      []string                  `json:"listen_addrs,omitempty"`
+	ExternalAddrs    []string                  `json:"external_addrs,omitempty"`
+	ObfsEnabled      bool                      `json:"obfs_enabled"`
+	ObfsKeySet       bool                      `json:"obfs_key_set"`
+	StreamsPerPeer   int64                     `json:"streams_per_peer"`
+	RelayEnabled     bool                      `json:"relay_enabled"`
+	RelayMaxCircuits int                       `json:"relay_max_circuits,omitempty"`
+	ConfigDir        string                    `json:"config_dir,omitempty"`
+	PathOptimization *PathOptimizationSettings `json:"path_optimization,omitempty"`
 }
 
 type WebUISettings struct {
@@ -108,10 +109,21 @@ type NodeConn struct {
 
 type PeerConnection struct {
 	NodeConn
-	PeerName string    `json:"peername,omitempty"`
-	PeerID   string    `json:"peerid"`
-	OpenedAt time.Time `json:"opened_at,omitzero"`
-	Streams  int       `json:"streams"`
+	PeerName      string                   `json:"peername,omitempty"`
+	PeerID        string                   `json:"peerid"`
+	OpenedAt      time.Time                `json:"opened_at,omitzero"`
+	Streams       int                      `json:"streams"`
+	ConnRef       string                   `json:"conn_ref,omitempty"`
+	PairKey       string                   `json:"pair_key,omitempty"`
+	PairStatus    string                   `json:"pair_status,omitempty"`
+	Limited       *bool                    `json:"limited,omitempty"`
+	LocalLayer    string                   `json:"local_layer,omitempty"`
+	RemoteLayer   string                   `json:"remote_layer,omitempty"`
+	DCUtRTrigger  string                   `json:"dcutr_trigger,omitempty"`
+	DiagObserved  *bool                    `json:"diag_observed,omitempty"`
+	Managed       *bool                    `json:"managed,omitempty"`
+	StreamClasses *ConnectionStreamClasses `json:"stream_classes,omitempty"`
+	Business      *ConnectionBusiness      `json:"business,omitempty"`
 }
 
 type NodeConnectionsResponse struct {

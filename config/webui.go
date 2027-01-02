@@ -116,6 +116,18 @@ func ValidateSupplement(data []byte) error {
 		return fmt.Errorf("parse yaml: %w", err)
 	}
 
+	var localOnly struct {
+		P2P map[string]yaml.Node `yaml:"p2p"`
+	}
+	if err := yaml.Unmarshal(data, &localOnly); err != nil {
+		return fmt.Errorf("parse yaml: %w", err)
+	}
+	_, hasDiagnostics := localOnly.P2P["connection_diagnostics"]
+	_, hasPaths := localOnly.P2P["path_optimization"]
+	if hasDiagnostics || hasPaths {
+		return errors.New("p2p.connection_diagnostics and p2p.path_optimization are local settings")
+	}
+
 	for idx, addr := range cfg.P2P.ExternalAddrs {
 		trimmed := strings.TrimSpace(addr)
 		if trimmed == "" {

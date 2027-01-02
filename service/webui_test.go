@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +21,81 @@ import (
 	"pnet/enroll"
 	"pnet/pki"
 	"pnet/webui"
+
+	"github.com/libp2p/go-libp2p"
 )
+
+func TestServiceWebUIPathsWithoutQUICCapability(t *testing.T) {
+	// A host without a QUIC transport exercises the fallback in both the pinned
+	// build and the local fork build.
+	host, err := libp2p.New(libp2p.NoListenAddrs, libp2p.NoTransports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+	cfg := &config.Config{
+		P2P: config.P2PConfig{
+			PathOptimization: config.PathOptimization{Enabled: true, Mode: config.PathAuto},
+		},
+		WebUI: config.WebUIConfig{Enabled: true, Token: "fixture-webui-token-67890"},
+	}
+	runtime := newNodeRuntime(cfg, host, pki.Identity{
+		PeerName: "fixture-local", PeerID: host.ID().String(), Roles: []string{"config-admin"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+	}, nil)
+	backend, err := newWebUIBackend(t.Context(), runtime, nil, filepath.Join(t.TempDir(), "fixture.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := webui.NewServer(cfg.WebUI, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, target, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+cfg.WebUI.Token)
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := request("GET", "/api/v1/overview", "")
+	var overview webui.OverviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &overview); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("overview status %d: %s (decode: %v)", rec.Code, rec.Body, err)
+	}
+	local := overview.Settings.P2P.PathOptimization
+	if local == nil || local.Mode != config.PathAuto || !local.Enabled || local.Supported {
+		t.Fatalf("path settings: %+v", local)
+	}
+	const node = "/api/v1/nodes/fixture-remote"
+	rec = request("GET", node+"/path-status", "")
+	var status webui.PathStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("path status HTTP %d: %s (decode: %v)", rec.Code, rec.Body, err)
+	}
+	if status.Mode != config.PathAuto || status.Supported || status.Reason != "unsupported" || len(status.Baselines) != 0 {
+		t.Fatalf("path status: %+v", status)
+	}
+	rec = request("POST", node+"/path-actions", `{"action":"probe","ref":"fixture","request_id":"fixture"}`)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"disabled"`) {
+		t.Fatalf("path action HTTP %d: %s", rec.Code, rec.Body)
+	}
+	rec = request("GET", node+"/path-history", "")
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("path history HTTP %d: %s", rec.Code, rec.Body)
+	}
+	const fixturePair = "/api/v1/nodes/fixture-local/connection-pair?target=fixture-remote"
+	rec = request("POST", fixturePair, "")
+	var pair webui.NodeConnectionPairResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &pair); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("connection pair HTTP %d: %s (decode: %v)", rec.Code, rec.Body, err)
+	}
+	if pair.Observer.Status != "ok" || pair.Observer.PeerID != host.ID().String() || pair.Target.Status == "ok" || pair.Target.PeerID != "" {
+		t.Fatalf("connection pair: %+v", pair)
+	}
+}
 
 func TestServiceWebUIVirtualListenerAndBackend(t *testing.T) {
 	dir := t.TempDir()

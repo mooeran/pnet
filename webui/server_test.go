@@ -490,6 +490,183 @@ func TestNodeConnections(t *testing.T) {
 	}
 }
 
+type pathBackendStub struct {
+	*mockBackend
+	calls         int
+	currentAction PathActionRequest
+	actionErr     error
+	historyID     string
+}
+
+func (b *pathBackendStub) NodeConnectionPair(_ context.Context, observer, target string) (NodeConnectionPairResponse, error) {
+	b.calls++
+	return NodeConnectionPairResponse{
+		Observer: ConnectionSide{PeerName: observer, Status: "ok"},
+		Target:   ConnectionSide{PeerName: target, Status: "denied"},
+		Rows: []ConnectionComparisonRow{{
+			Status: "one_sided",
+			Observer: &PeerConnection{
+				PeerID: "fixture-id",
+				NodeConn: NodeConn{
+					RemoteAddr: "/ip4/192.0.2.14/tcp/443/wss",
+				},
+			},
+		}},
+	}, nil
+}
+
+func (b *pathBackendStub) PathStatus(_ context.Context, _ string) (PathStatusResponse, error) {
+	return PathStatusResponse{Mode: "observe", Enabled: true, Supported: true}, nil
+}
+
+func (b *pathBackendStub) PathAction(_ context.Context, _ string, req PathActionRequest) (PathTask, error) {
+	b.calls++
+	b.currentAction = req
+	return PathTask{ID: "task-fixture", Action: req.Action, Status: "pending"}, b.actionErr
+}
+
+func (b *pathBackendStub) PathHistory(_ context.Context, _ string, taskID string) ([]PathTask, error) {
+	b.calls++
+	b.historyID = taskID
+	return nil, nil
+}
+
+func TestNodeConnectionPairAPI(t *testing.T) {
+	srv, backend, password, _ := newTestServer(t)
+	stub := &pathBackendStub{mockBackend: backend}
+	srv.backend = stub
+	cookies := loginCookie(t, srv, password)
+	headers := map[string]string{csrfHeaderName: csrfHeaderValue}
+	const path = "/api/v1/nodes/center/connection-pair"
+	const query = "?target=edge%20lab"
+	for _, tc := range []struct {
+		query   string
+		headers map[string]string
+		cookies []*http.Cookie
+		code    int
+	}{
+		{query, headers, nil, http.StatusUnauthorized},
+		{query, nil, cookies, http.StatusForbidden},
+		{query, map[string]string{csrfHeaderName: csrfHeaderValue, "Origin": "https://example.test"}, cookies, http.StatusForbidden},
+		{"", headers, cookies, http.StatusBadRequest},
+		{"?target=center", headers, cookies, http.StatusBadRequest},
+		{"?target=edge&target=other", headers, cookies, http.StatusBadRequest},
+		{"?target=bad%2Fnode", headers, cookies, http.StatusBadRequest},
+		{"?target=edge&method=probe", headers, cookies, http.StatusBadRequest},
+	} {
+		if rr := doReq(t, srv.Handler(), "POST", path+tc.query, nil, tc.headers, tc.cookies); rr.Code != tc.code || stub.calls != 0 {
+			t.Errorf("query %q: HTTP %d, calls=%d, %s", tc.query, rr.Code, stub.calls, rr.Body)
+		}
+	}
+	rr := doReq(t, srv.Handler(), "POST", path+query, nil, headers, cookies)
+	var pair NodeConnectionPairResponse
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &pair) != nil ||
+		stub.calls != 1 || pair.Observer.PeerName != "center" || pair.Target.PeerName != "edge lab" ||
+		pair.Target.Status != "denied" || pair.Target.PeerID != "" ||
+		len(pair.Rows) != 1 || pair.Rows[0].Observer == nil || pair.Rows[0].Target != nil {
+		t.Fatalf("one-sided pair: HTTP %d, calls=%d, %s", rr.Code, stub.calls, rr.Body)
+	}
+}
+
+func TestPathActionsAPI(t *testing.T) {
+	srv, backend, password, token := newTestServer(t)
+	stub := &pathBackendStub{mockBackend: backend}
+	srv.backend = stub
+	cookies := loginCookie(t, srv, password)
+	csrf := map[string]string{csrfHeaderName: csrfHeaderValue}
+	bearer := map[string]string{"Authorization": "Bearer " + token}
+	const base = "/api/v1/nodes/web-01"
+	const path = base + "/path-actions"
+	const payload = `{"action":"probe","ref":"baseline-fixture","request_id":"request-fixture"}`
+	for _, tc := range []struct {
+		name    string
+		target  string
+		body    string
+		headers map[string]string
+		cookies []*http.Cookie
+		code    int
+	}{
+		{"anonymous", path, payload, csrf, nil, http.StatusUnauthorized},
+		{"missing CSRF", path, payload, nil, cookies, http.StatusForbidden},
+		{"cross origin with session", path, payload, map[string]string{csrfHeaderName: csrfHeaderValue, "Origin": "https://example.test"}, cookies, http.StatusForbidden},
+		{"cross origin with Bearer", path, payload, map[string]string{"Authorization": "Bearer " + token, "Origin": "https://example.test"}, nil, http.StatusForbidden},
+		{"address field", path, `{"action":"probe","ref":"baseline-fixture","request_id":"request-fixture","addr":"/ip4/192.0.2.14/udp/1234/quic-v1"}`, csrf, cookies, http.StatusBadRequest},
+		{"node query", path + "?target=other", payload, csrf, cookies, http.StatusBadRequest},
+		{"duplicate key", path, `{"action":"probe","action":"restore","ref":"baseline-fixture","request_id":"request-fixture"}`, csrf, cookies, http.StatusBadRequest},
+		{"trailing JSON", path, payload + " {}", csrf, cookies, http.StatusBadRequest},
+		{"action enum", path, strings.Replace(payload, "probe", "dial", 1), csrf, cookies, http.StatusBadRequest},
+		{"invalid ref", path, strings.Replace(payload, "baseline-fixture", "host:1234", 1), csrf, cookies, http.StatusBadRequest},
+		{"missing request id", path, `{"action":"optimize","ref":"baseline-fixture"}`, csrf, cookies, http.StatusBadRequest},
+		{"null", path, "null", csrf, cookies, http.StatusBadRequest},
+		{"oversized body", path, payload + strings.Repeat(" ", maxPathActionBytes), csrf, cookies, http.StatusRequestEntityTooLarge},
+		{"invalid node", "/api/v1/nodes/node%2Fpeer/path-actions", payload, csrf, cookies, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := doReq(t, srv.Handler(), "POST", tc.target, tc.body, tc.headers, tc.cookies)
+			if rr.Code != tc.code || stub.calls != 0 {
+				t.Fatalf("HTTP %d, calls=%d, %s", rr.Code, stub.calls, rr.Body)
+			}
+		})
+	}
+	for _, auth := range []struct {
+		headers map[string]string
+		cookies []*http.Cookie
+	}{
+		{csrf, cookies},
+		{bearer, nil},
+	} {
+		rr := doReq(t, srv.Handler(), "POST", path, payload, auth.headers, auth.cookies)
+		var task PathTask
+		if rr.Code != http.StatusAccepted || json.Unmarshal(rr.Body.Bytes(), &task) != nil || task.ID != "task-fixture" ||
+			stub.currentAction != (PathActionRequest{Action: "probe", Ref: "baseline-fixture", RequestID: "request-fixture"}) {
+			t.Fatalf("probe: HTTP %d, %s, received %+v", rr.Code, rr.Body, stub.currentAction)
+		}
+	}
+	rr := doReq(t, srv.Handler(), "POST", path, payload+strings.Repeat(" ", maxPathActionBytes-len(payload)), bearer, nil)
+	if rr.Code != http.StatusAccepted {
+		t.Errorf("request at body limit: HTTP %d, %s", rr.Code, rr.Body)
+	}
+
+	for _, tc := range []struct {
+		err        error
+		statusCode int
+		code       string
+	}{
+		{ErrDisabled, http.StatusServiceUnavailable, "disabled"},
+		{ErrForbidden, http.StatusForbidden, "denied"},
+		{ErrConflict, http.StatusConflict, "conflict"},
+		{ErrPathBusy, http.StatusConflict, "busy"},
+		{ErrPathRateLimited, http.StatusTooManyRequests, "rate_limited"},
+		{ErrNotFound, http.StatusNotFound, "not_found"},
+		{errors.New("tls: synthetic sensitive detail"), http.StatusInternalServerError, "failed"},
+	} {
+		stub.actionErr = tc.err
+		rr := doReq(t, srv.Handler(), "POST", path, payload, csrf, cookies)
+		var body map[string]string
+		if rr.Code != tc.statusCode || json.Unmarshal(rr.Body.Bytes(), &body) != nil ||
+			body["code"] != tc.code || strings.Contains(body["error"], "sensitive detail") {
+			t.Errorf("error %v: HTTP %d, %s", tc.err, rr.Code, rr.Body)
+		}
+	}
+	if rr := doReq(t, srv.Handler(), "GET", base+"/path-status", nil, nil, nil); rr.Code != http.StatusUnauthorized {
+		t.Errorf("anonymous status: HTTP %d, %s", rr.Code, rr.Body)
+	}
+	if rr := doReq(t, srv.Handler(), "GET", base+"/path-status", nil, nil, cookies); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "observe") {
+		t.Errorf("local status: HTTP %d, %s", rr.Code, rr.Body)
+	}
+	const history = base + "/path-history"
+	if rr := doReq(t, srv.Handler(), "GET", history+"?task_id=task-fixture", nil, nil, cookies); rr.Code != http.StatusOK ||
+		stub.historyID != "task-fixture" || strings.TrimSpace(rr.Body.String()) != "[]" || rr.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("task history query: HTTP %d, %s", rr.Code, rr.Body)
+	}
+	calls := stub.calls
+	for _, query := range []string{"?task_id=", "?task_id=key&task_id=other", "?task_id=bad%2Fid", "?address=other"} {
+		if rr := doReq(t, srv.Handler(), "GET", history+query, nil, nil, cookies); rr.Code != http.StatusBadRequest || stub.calls != calls {
+			t.Errorf("invalid task lookup %q: HTTP %d, %s", query, rr.Code, rr.Body)
+		}
+	}
+}
+
 func TestStaticAssetsAndSecurityHeaders(t *testing.T) {
 	srv, _, _, _ := newTestServer(t)
 

@@ -128,10 +128,26 @@ func TestRelayCircuit(t *testing.T) {
 		if c.PeerID == node1.libp2pHost.ID().String() && c.Direction == "Outbound" &&
 			strings.Contains(c.RemoteAddr, "/p2p/"+centerPeerID.String()+"/p2p-circuit") {
 			foundRelay = true
+			if c.Limited == nil || !*c.Limited || c.RemoteLayer != "relay" || c.DCUtRTrigger != "ineligible" {
+				t.Fatalf("outbound relay diagnostics: %+v", c)
+			}
 		}
 	}
 	if !foundRelay {
 		t.Fatalf("missing outbound path through relay: %+v", snapshot)
+	}
+	foundInbound := false
+	for _, c := range node1.runtime.connectionSnapshot().Connections {
+		if c.PeerID == node2.libp2pHost.ID().String() && c.Direction == "Inbound" && c.RemoteLayer == "relay" {
+			foundInbound = true
+			if c.DCUtRTrigger != "inbound_relay" {
+				t.Fatalf("inbound relay eligibility: %+v", c)
+			}
+		}
+	}
+	info := node1.runtime.localPathInfo(node2.libp2pHost.ID())
+	if !foundInbound || info.DCUtRHistory != "unknown" {
+		t.Fatalf("loopback-only relay diagnostics: found=%t history=%s", foundInbound, info.DCUtRHistory)
 	}
 
 	// Use the tunnel protocol over the relay connection to verify data flow.

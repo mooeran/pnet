@@ -14,7 +14,10 @@ import (
 	"github.com/libp2p/go-libp2p/core/sec"
 )
 
-const alpn = "libp2p"
+const (
+	alpn     = "libp2p"
+	pathALPN = "pnet-path/1"
+)
 
 type Identity struct {
 	localPeer  libp2ppeer.ID
@@ -42,20 +45,32 @@ func New(localPeer libp2ppeer.ID, localCert *certholder.Holder, caFiles, crlFile
 }
 
 func (i *Identity) ConfigForPeer(expected libp2ppeer.ID) (*tls.Config, <-chan libp2pcrypto.PubKey) {
+	return i.configForPeer(expected, alpn, true)
+}
+
+func (i *Identity) ConfigForPathPeer(expected libp2ppeer.ID) (*tls.Config, <-chan libp2pcrypto.PubKey) {
+	return i.configForPeer(expected, pathALPN, false)
+}
+
+func (i *Identity) configForPeer(expected libp2ppeer.ID, protocol string, cache bool) (*tls.Config, <-chan libp2pcrypto.PubKey) {
 	keyCh := make(chan libp2pcrypto.PubKey, 1)
 	conf := &tls.Config{
-		GetCertificate:       i.localCert.GetCertificate,
-		GetClientCertificate: i.localCert.GetClientCertificate,
-		ClientAuth:           tls.RequireAnyClientCert,
-		InsecureSkipVerify:   true,
-		MinVersion:           tls.VersionTLS13,
-		NextProtos:           []string{alpn},
+		GetCertificate:         i.localCert.GetCertificate,
+		GetClientCertificate:   i.localCert.GetClientCertificate,
+		ClientAuth:             tls.RequireAnyClientCert,
+		InsecureSkipVerify:     true,
+		MinVersion:             tls.VersionTLS13,
+		NextProtos:             []string{protocol},
+		SessionTicketsDisabled: !cache,
 	}
 	conf.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		defer close(keyCh)
-		pubKey, _, _, err := i.VerifyRawCerts(rawCerts, expected)
+		pubKey, remote, identity, err := i.verifyRawCerts(rawCerts, expected)
 		if err != nil {
 			return err
+		}
+		if cache {
+			i.verified.Store(remote, identity)
 		}
 		keyCh <- pubKey
 		return nil
@@ -64,6 +79,14 @@ func (i *Identity) ConfigForPeer(expected libp2ppeer.ID) (*tls.Config, <-chan li
 }
 
 func (i *Identity) VerifyRawCerts(rawCerts [][]byte, expected libp2ppeer.ID) (libp2pcrypto.PubKey, libp2ppeer.ID, pki.Identity, error) {
+	key, remote, identity, err := i.verifyRawCerts(rawCerts, expected)
+	if err == nil {
+		i.verified.Store(remote, identity)
+	}
+	return key, remote, identity, err
+}
+
+func (i *Identity) verifyRawCerts(rawCerts [][]byte, expected libp2ppeer.ID) (libp2pcrypto.PubKey, libp2ppeer.ID, pki.Identity, error) {
 	certs := make([]*x509.Certificate, 0, len(rawCerts))
 	for _, raw := range rawCerts {
 		cert, err := x509.ParseCertificate(raw)
@@ -72,10 +95,18 @@ func (i *Identity) VerifyRawCerts(rawCerts [][]byte, expected libp2ppeer.ID) (li
 		}
 		certs = append(certs, cert)
 	}
-	return i.VerifyCertChain(certs, expected)
+	return i.verifyCertChain(certs, expected)
 }
 
 func (i *Identity) VerifyCertChain(certs []*x509.Certificate, expected libp2ppeer.ID) (libp2pcrypto.PubKey, libp2ppeer.ID, pki.Identity, error) {
+	key, remote, identity, err := i.verifyCertChain(certs, expected)
+	if err == nil {
+		i.verified.Store(remote, identity)
+	}
+	return key, remote, identity, err
+}
+
+func (i *Identity) verifyCertChain(certs []*x509.Certificate, expected libp2ppeer.ID) (libp2pcrypto.PubKey, libp2ppeer.ID, pki.Identity, error) {
 	verifyResult, err := pki.VerifyCertificateChain(certs, i.verifyOpts)
 	if err != nil {
 		return nil, "", pki.Identity{}, err
@@ -95,8 +126,12 @@ func (i *Identity) VerifyCertChain(certs []*x509.Certificate, expected libp2ppee
 		return nil, "", pki.Identity{}, sec.ErrPeerIDMismatch{Expected: expected, Actual: remotePeer}
 	}
 	verifyResult.Identity.PeerID = remotePeer.String()
-	i.verified.Store(remotePeer, verifyResult.Identity)
 	return pubKey, remotePeer, verifyResult.Identity, nil
+}
+
+func (i *Identity) RemotePathPublicKeyFromCertChain(chain []*x509.Certificate) (libp2pcrypto.PubKey, error) {
+	pubKey, _, _, err := i.verifyCertChain(chain, "")
+	return pubKey, err
 }
 
 func (i *Identity) RemotePublicKeyFromCertChain(chain []*x509.Certificate) (libp2pcrypto.PubKey, error) {

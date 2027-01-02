@@ -208,6 +208,12 @@ func (c *conn) RemotePublicKey() libp2pcrypto.PubKey {
 	return c.remotePubKey
 }
 
+// PeerCertificates exposes the actual inner mTLS chain for connection-scoped
+// policy checks even when WebSocket terminates outer TLS elsewhere.
+func (c *conn) PeerCertificates() []*x509.Certificate {
+	return c.ConnectionState().PeerCertificates
+}
+
 func (c *conn) ConnState() network.ConnectionState {
 	return c.connectionState
 }

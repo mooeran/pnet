@@ -94,7 +94,7 @@ gen_snapshot() {
     loc="$(echo "$line" | sed 's|'"$ROOT"'/||' | cut -d: -f1-2)"
     proto=$(echo "$line" | grep -oE '"/pnet/[^"]+"' | tr -d '"')
     [[ -n "$proto" ]] && printf '| `%s` | `%s` |\n' "$proto" "$loc"
-  done < <(grep -rn 'ProtocolID\s*=' "$ROOT"/tunnel "$ROOT"/vpn 2>/dev/null | grep -v '_test.go' | sort -u) \
+  done < <(grep -rnE 'Protocol(ID)?[[:space:]]*=[[:space:]]*"/pnet/' "$ROOT"/tunnel "$ROOT"/vpn "$ROOT"/service 2>/dev/null | grep -v '_test.go' | sort -u) \
     || echo "| — | 运行 make ai-guide 后填充 |"
 }
 

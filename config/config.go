@@ -229,9 +229,11 @@ type P2PConfig struct {
 	ExternalAddrs  []string `yaml:"external_addrs,omitempty"`
 	RelayPeerNames []string `yaml:"relay_peernames,omitempty"`
 
-	Policy       PolicyConfig       `yaml:"policy,omitempty"`
-	ACL          *ACLConfig         `yaml:"acl,omitempty"`
-	RelayService RelayServiceConfig `yaml:"relay_service,omitempty"`
+	Policy                PolicyConfig       `yaml:"policy,omitempty"`
+	ACL                   *ACLConfig         `yaml:"acl,omitempty"`
+	RelayService          RelayServiceConfig `yaml:"relay_service,omitempty"`
+	ConnectionDiagnostics *bool              `yaml:"connection_diagnostics,omitempty"`
+	PathOptimization      PathOptimization   `yaml:"path_optimization,omitempty"`
 	// ConfigDir is the directory where per-peername config files are stored.
 	// When a peer requests config, this node looks for <ConfigDir>/<peername>.yml
 	// and distributes the resources/proxy settings merged with the global policy.
@@ -646,6 +648,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("virtual_network.buffer_size must be between 0 and %d", MaxVirtualNetworkBufferSize)
 	}
 	if err := c.P2P.ACL.Validate(); err != nil {
+		return err
+	}
+	if err := c.P2P.PathOptimization.Validate(); err != nil {
 		return err
 	}
 	if _, err := c.P2P.TunnelIdlePolicy(); err != nil {

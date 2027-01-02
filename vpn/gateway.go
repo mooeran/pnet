@@ -9,8 +9,10 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"pnet/config"
+	"pnet/internal/p2pstream"
 	"pnet/pki"
 
 	libp2phost "github.com/libp2p/go-libp2p/core/host"
@@ -32,6 +34,7 @@ type gatewayHub struct {
 	tun        *tunDevice
 	authorizer func(pki.Identity) error
 	closed     atomic.Bool
+	stop       func()
 }
 
 func newGatewayHub(tun *tunDevice, authorizer func(pki.Identity) error) *gatewayHub {
@@ -135,10 +138,13 @@ func packetDestIPv4(pkt []byte) string {
 	return net.IP(pkt[16:20]).To4().String()
 }
 
-func runGatewayStream(ctx context.Context, hub *gatewayHub, stream network.Stream, cfg config.VpnConfig, peerIdentity func(libp2ppeer.ID) (pki.Identity, bool), authorizer func(pki.Identity) error) {
+func runGatewayStream(ctx context.Context, host libp2phost.Host, hub *gatewayHub, stream network.Stream, cfg config.VpnConfig, peerIdentity func(libp2ppeer.ID) (pki.Identity, bool), authorizer func(pki.Identity) error) {
 	defer stream.Close()
+	stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
+	defer stop()
+	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
 	remote := stream.Conn().RemotePeer()
-	identity, ok := peerIdentity(remote)
+	identity, ok := p2pstream.Identity(host, stream, peerIdentity)
 	if !ok {
 		writeConnectResponse(stream, ConnectResponse{OK: false, Error: "peer identity not verified"})
 		return
@@ -182,6 +188,9 @@ func runGatewayStream(ctx context.Context, hub *gatewayHub, stream network.Strea
 	if err := writeJSONLine(stream, resp); err != nil {
 		return
 	}
+	_ = stream.SetDeadline(time.Time{})
+	done := p2pstream.Established(host, stream)
+	defer done()
 	log.WithFields(log.Fields{
 		"peername": identity.PeerName,
 		"client":   clientKey,
@@ -285,10 +294,14 @@ func startGateway(ctx context.Context, host libp2phost.Host, cfg config.VpnConfi
 	hub := newGatewayHub(dev, authorizer)
 	go hub.runTUNReader(ctx)
 
-	handler := func(stream network.Stream) {
-		go runGatewayStream(ctx, hub, stream, cfg, peerIdentity, authorizer)
+	hubCtx, cancel := context.WithCancel(ctx)
+	hub.stop = func() {
+		host.RemoveStreamHandler(ProtocolID)
+		cancel()
 	}
-	host.SetStreamHandler(ProtocolID, handler)
+	host.SetStreamHandler(ProtocolID, func(stream network.Stream) {
+		runGatewayStream(hubCtx, host, hub, stream, cfg, peerIdentity, authorizer)
+	})
 	log.WithField("interface", name).Info("vpn gateway started")
 	log.WithFields(log.Fields{"interface": name, "address": addr}).Debug("vpn gateway topology configured")
 	return hub, nil

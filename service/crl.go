@@ -123,6 +123,7 @@ func (r *nodeRuntime) persistCRL(crlDER []byte, chain []*x509.Certificate) {
 // disconnectRevokedPeers drops live connections whose certificate became
 // revoked; reconnects are refused by the transport verifiers.
 func (r *nodeRuntime) disconnectRevokedPeers() {
+	r.paths.enforcePolicy(false)
 	if r.host == nil || r.verifiedPeers == nil {
 		return
 	}

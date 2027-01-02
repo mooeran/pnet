@@ -251,7 +251,10 @@ acls: []
   }
 
   function openBackdrop(id) { $(id).classList.add("open"); }
-  function closeBackdrop(id) { $(id).classList.remove("open"); }
+  function closeBackdrop(id) {
+    $(id).classList.remove("open");
+    if (id === "node-drawer-backdrop") stopConnectionView();
+  }
 
   function copyText(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -273,7 +276,7 @@ acls: []
   }
 
   // ─── API Client ───────────────────────────────────────────────────────────
-  async function api(method, path, body) {
+  async function api(method, path, body, signal) {
     const headers = {};
     if (method !== "GET" && method !== "HEAD") {
       headers["X-Requested-With"] = "pnet-webui";
@@ -287,6 +290,7 @@ acls: []
       method,
       headers,
       body: payload,
+      signal,
       credentials: "same-origin"
     });
     let data = null;
@@ -302,6 +306,7 @@ acls: []
       const msg = (data && data.error) ? data.error : `HTTP ${res.status}`;
       const err = new Error(msg);
       err.status = res.status;
+      err.code = data?.code;
       throw err;
     }
     return data;
@@ -309,6 +314,7 @@ acls: []
 
   // ─── Auth Flow ────────────────────────────────────────────────────────────
   function clearSensitiveStateAndDOM() {
+    stopConnectionView();
     state.overview = null;
     state.nodes = [];
     state.enroll = { enabled: false, pending: [], authkeys: [], revoked: [], crl_number: 0, default_groups: [] };
@@ -722,10 +728,11 @@ acls: []
 
   function describePath(conn, names) {
     const addr = conn.remote_addr || "";
-    const relay = addr.split("/").includes("p2p-circuit") || conn.transport === "p2p-circuit";
+    const layers = addr.split("/");
+    const relay = layers.includes("p2p-circuit") || conn.transport === "p2p-circuit";
     const relayID = addr.match(/\/p2p\/([^/]+)\/p2p-circuit(?:\/|$)/)?.[1];
     const via = relayID ? names.get(relayID) || shortPeerId(relayID) : "中继节点";
-    const transport = conn.transport || (addr.includes("/quic") ? "quic" : addr.includes("/tcp/") ? "tcp" : "");
+    const transport = conn.transport || (layers.includes("quic-v1") ? "quic-v1" : layers.includes("tcp") ? "tcp" : "");
     const inbound = conn.direction === "Inbound";
     const outbound = conn.direction === "Outbound";
     const arrow = inbound ? "←" : outbound ? "→" : "—";
@@ -734,13 +741,54 @@ acls: []
     return { conn, peer, relay, via, arrow, direction, transport };
   }
 
+  function connectionFields(fields) {
+    return `<dl>${fields.map(([key, value]) =>
+      `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value === "" || value == null ? "—" : value)}</dd>`
+    ).join("")}</dl>`;
+  }
+
+  function directionalStreams(counts) {
+    if (!counts) return "0 / 0 / 0";
+    return [counts.inbound || 0, counts.outbound || 0, counts.unknown || 0].join(" / ");
+  }
+
+  function connectionFacts(path) {
+    const { conn, relay, direction, transport } = path;
+    const fields = [
+      ["观察端连接引用", conn.conn_ref], ["对端 PeerID", conn.peerid], ["连接方向", direction],
+      ["本端实连地址", conn.local_addr], ["远端实连地址", conn.remote_addr],
+      ["本端传输外层", conn.local_layer], ["远端传输外层", conn.remote_layer],
+      ["传输协议", transport], ["连接形态", relay ? "libp2p 中继" : "直连"],
+      ["内层安全协议", conn.security || "未报告"], ["多路复用", conn.muxer],
+      ["Limited", conn.limited == null ? "未报告" : conn.limited ? "是" : "否"],
+      ["建立时间", connectionTime(conn.opened_at)], ["当前流总数", conn.streams]
+    ];
+    if (conn.managed) fields.push(["受管连接", "隔离 QUIC"]);
+    if (conn.diag_observed) fields.push(["诊断标记", "查询期间首次观测，可能由本次查询建立"]);
+    if (conn.pair_status) fields.push(["配对状态", labelFor(diagnosticLabels, conn.pair_status)]);
+    if (conn.dcutr_trigger) {
+      fields.push(["原生 DCUtR 入口", conn.dcutr_trigger === "inbound_relay"
+        ? "符合入站中继入口，协议是否就绪见历史"
+        : conn.dcutr_trigger === "ineligible" ? "此连接不触发原生打洞" : conn.dcutr_trigger]);
+    }
+    const classes = conn.stream_classes;
+    if (classes && !classes.incomplete) {
+      const labels = { tunnel: "隧道", vpn: "VPN", control: "控制", diagnostics: "诊断", other: "其他", negotiating: "协商中" };
+      fields.push(...Object.entries(labels).map(([key, label]) => [label, directionalStreams(classes[key])]));
+    }
+    if (classes?.incomplete) fields.push(["流分类", "已达到本次扫描上限，仅显示流总数"]);
+    const business = conn.business;
+    if (business) {
+      fields.push(["已接通隧道", directionalStreams(business.tunnel)], ["已接通 VPN", directionalStreams(business.vpn)]);
+      if (business.last_success) fields.push(["最近成功开流", connectionTime(business.last_success)]);
+      if (business.last_outbound) fields.push(["最近成功出站业务", connectionTime(business.last_outbound)]);
+    }
+    return `${connectionFields(fields)}${classes || business
+      ? '<p class="path-detail-note">分类及业务计数依次为入站 / 出站 / 方向未知。</p>' : ""}`;
+  }
+
   function connectionRow(source, path) {
     const { conn, peer, relay, via, arrow, direction, transport } = path;
-    const fields = [
-      ["对端 PeerID", conn.peerid], ["本端地址", conn.local_addr], ["远端地址", conn.remote_addr],
-      ["传输协议", transport], ["安全协议", conn.security], ["多路复用", conn.muxer],
-      ["建立时间", connectionTime(conn.opened_at)], ["当前流数", conn.streams]
-    ];
     return `<details class="connection-row">
       <summary>
         <span class="path-route">
@@ -754,11 +802,16 @@ acls: []
           ${direction} · ${escapeHtml(transport.toUpperCase() || "协议未知")} · ${escapeHtml(conn.streams)} 条流
         </span>
       </summary>
-      <dl>${fields.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v === "" || v == null ? "—" : v)}</dd>`).join("")}</dl>
+      ${connectionFacts(path)}
     </details>`;
   }
 
-  function renderConnections(snapshot, query, target) {
+  function matchesPath(path, query) {
+    return !query || [path.peer, path.conn.peerid, path.conn.remote_addr, path.conn.local_addr, path.conn.conn_ref, path.relay ? path.via : ""]
+      .some(value => value && value.toLowerCase().includes(query));
+  }
+
+  function renderConnections(snapshot, query, target, limit = 50) {
     const names = new Map(state.nodes.filter(n => n.peerid).map(n => [n.peerid, n.peername]));
     for (const c of snapshot.connections) {
       if (c.peername) names.set(c.peerid, c.peername);
@@ -768,79 +821,507 @@ acls: []
       if (target && query === target.peername) {
         return target.peerid ? p.conn.peerid === target.peerid : p.peer === target.peername;
       }
-      return !q || [p.peer, p.conn.peerid, p.conn.remote_addr, p.conn.local_addr, p.relay ? p.via : ""]
-        .some(value => value && value.toLowerCase().includes(q));
+      return matchesPath(p, q);
     });
     const relays = paths.filter(p => p.relay).length;
     $("path-count").textContent = `${q ? "匹配 " : ""}${paths.length} 条连接 · 直连 ${paths.length - relays} · 中继 ${relays}`;
-    $("path-list").innerHTML = paths.map(p => connectionRow(snapshot.peername, p)).join("");
+    $("path-list").innerHTML = paths.slice(0, limit).map(p => connectionRow(snapshot.peername, p)).join("");
     if (!paths.length) {
       $("path-list").textContent = q ? "未找到匹配的活跃连接。请核对对端名称或清空搜索。" : "该节点当前没有活跃连接。";
     }
+    return paths.length;
   }
 
-  function openConnections(peername, fromLocal = false) {
-    const n = state.nodes.find(x => x.peername === peername);
-    if (!n) return;
+  const diagnosticLabels = {
+    ok: "快照已读取", denied: "缺少权限", unsupported: "当前版本不支持或未开启",
+    timeout: "查询超时", over_budget: "快照超出预算", busy: "读取频率已达上限",
+    unavailable: "快照不可用", closed: "连接已经关闭",
+    paired: "两端已配对", one_sided: "单侧可见", unpaired: "没有匹配的连接配对键",
+    duplicate: "配对键重复", old_peer: "该端未报告配对字段", unknown: "未知",
+    observed: "有已记录事件", expired: "快照已过期", pending: "配对待完成",
+    identity_failed: "身份核验失败", disabled: "配对已关闭", queue_full: "配对队列已满"
+  };
+
+  const sourceLabels = {
+    boot: "本地 boot_addrs", announced: "签名公告", registry: "注册表缓存",
+    listening: "本地监听", peerstore: "peerstore（可含 Identify 地址）"
+  };
+
+  const connectionNotes = {
+    remote_unsampled: "另一端快照未收到对应的连接记录。",
+    tcp_same_endpoint: "同一 IP 和端口的 TCP 候选可能使普通拨号器过滤此 WS/WSS 地址。"
+  };
+
+  const eventLabels = {
+    dial: "普通拨号", DirectDial: "原生 DCUtR · 先行直拨", ProtocolError: "原生 DCUtR · 协议错误",
+    StartHolePunch: "原生 DCUtR · 协调开始", HolePunchAttempt: "原生 DCUtR · 同时拨号",
+    EndHolePunch: "原生 DCUtR · 协调结束"
+  };
+
+  const resultLabels = {
+    boot_input: "本轮 boot 配置输入", boot_attempt: "交给拨号器", already_connected: "已有普通连接，补充地址",
+    eligible: "通过拨号过滤", filtered: "拨号过滤", queued: "进入拨号队列", started: "开始",
+    cancelled: "已取消", connected: "普通连接已建立", timeout: "超时", backoff: "退避中",
+    identity_failed: "身份核验失败", failed: "失败", won: "拨号选中该连接",
+    attempt: "尝试", success: "成功", protocol_error: "协议错误", protocol_unsupported: "未协商到协议"
+  };
+
+  function labelFor(labels, key, fallback = "未知") {
+    return Object.hasOwn(labels, key) ? labels[key] : key || fallback;
+  }
+
+  function renderConnectionSide(side) {
+    const status = labelFor(diagnosticLabels, side.status);
+    return `<section class="path-side-status">
+      <strong>${escapeHtml(side.peername)}</strong>
+      <span>${escapeHtml(status)}${side.collected_at ? ` · ${connectionTime(side.collected_at)}` : ""}</span>
+    </section>`;
+  }
+
+  function renderPathInfo(side) {
+    const info = side.path_info;
+    if (!info) {
+      const code = side.path_info_status && side.path_info_status !== "ok" ? side.path_info_status
+        : side.status === "ok" ? "unknown" : side.status;
+      return `<p class="path-detail-note">${escapeHtml(side.peername)} · 候选与事件${escapeHtml(labelFor(diagnosticLabels, code))}</p>`;
+    }
+    const candidates = (info.candidates || []).map(c => `<li>
+      <strong>${escapeHtml(labelFor(sourceLabels, c.source))}</strong>
+      ${escapeHtml(c.transport || "协议未知")} <code>${escapeHtml(c.addr)}</code>
+      ${c.note ? `<span>${escapeHtml(labelFor(connectionNotes, c.note))}</span>` : ""}
+    </li>`).join("");
+    const events = (info.events || []).map(e => `<li>
+      <time>${connectionTime(e.at)}</time> <strong>${escapeHtml(labelFor(eventLabels, e.kind))}</strong>
+      ${escapeHtml(labelFor(resultLabels, e.result, ""))} ${escapeHtml(e.transport || "")}
+      ${e.elapsed_ms == null ? "" : escapeHtml(e.elapsed_ms) + " ms"}
+      ${e.round > 0 ? `· 第 ${escapeHtml(e.round)} 轮拨号` : ""}
+      ${e.attempt > 0 ? `· 第 ${escapeHtml(e.attempt)} 次` : ""}
+      ${e.addr ? `<code>${escapeHtml(e.addr)}</code>` : ""}
+      ${e.conn_ref ? `<code>${escapeHtml(e.conn_ref)}</code>` : ""}
+    </li>`).join("");
+    return `<details class="connection-row path-evidence-row">
+      <summary>${escapeHtml(side.peername)} 的地址来源与事件</summary>
+      <div class="path-evidence">
+        <h4>地址来源</h4>
+        ${candidates ? `<ul>${candidates}</ul>` : "<p>没有可显示的候选地址。</p>"}
+        <h4>拨号与原生 DCUtR 记录</h4>
+        <p>普通拨号 · ${escapeHtml(labelFor(diagnosticLabels, info.dial_history))}
+          <br>原生 DCUtR · ${escapeHtml(labelFor(diagnosticLabels, info.dcutr_history))}</p>
+        ${events ? `<ul>${events}</ul>` : "<p>历史未知。</p>"}
+        ${info.truncated ? "<p>达到诊断预算，已截断。</p>" : ""}
+      </div>
+    </details>`;
+  }
+
+  function websocketLayerMismatch(a, b) {
+    const layers = path => [path?.conn.local_layer, path?.conn.remote_layer];
+    const [aa, bb] = [layers(a), layers(b)];
+    return (aa.includes("wss") && bb.includes("ws")) || (aa.includes("ws") && bb.includes("wss"));
+  }
+
+  function pairedConnectionRow(pair, row, a, b) {
+    const side = (data, view) => view ? `<section class="path-pair-column">
+      <h4>${escapeHtml(data.peername)} · ${escapeHtml(view.direction)}</h4>
+      ${connectionFacts(view)}
+    </section>` : `<section class="path-pair-column">
+      <h4>${escapeHtml(data.peername)}</h4>
+      <p class="path-detail-note">${escapeHtml(data.status === "ok" ? "快照没有可配对的记录。" : labelFor(diagnosticLabels, data.status))}</p>
+    </section>`;
+    const mismatch = row.status === "paired" && (row.note === "ws_tls_boundary" || websocketLayerMismatch(a, b));
+    const view = a || b;
+    return `<details class="connection-row">
+      <summary>
+        <span class="path-route">${escapeHtml(pair.observer.peername)} ↔ ${escapeHtml(pair.target.peername)}</span>
+        <span class="path-meta">
+          <span class="tag ${row.status === "paired" ? "accent" : "amber"}">${escapeHtml(labelFor(diagnosticLabels, row.status))}</span>
+          ${view?.relay ? "中继" : "直连"} · ${escapeHtml([a, b].filter(Boolean).map(p => p.transport.toUpperCase() || "协议未知").join(" / "))}
+          ${mismatch ? " · WebSocket 外层不同" : ""}
+        </span>
+      </summary>
+      <div class="path-pair-grid">${side(pair.observer, a)}${side(pair.target, b)}</div>
+      ${mismatch ? '<p class="path-detail-note">这一差异与代理终止外层 TLS 后转交 WS 相符。代理身份和原始来源未知。</p>' : ""}
+      ${row.note && row.note !== "ws_tls_boundary" ? `<p class="path-detail-note">${escapeHtml(labelFor(connectionNotes, row.note))}</p>` : ""}
+    </details>`;
+  }
+
+  function renderConnectionPair(pair, query, limit = 50) {
+    const names = new Map(state.nodes.filter(n => n.peerid).map(n => [n.peerid, n.peername]));
+    const q = query.trim().toLowerCase();
+    const rows = (pair.rows || []).map(row => ({
+      row,
+      a: row.observer ? describePath(row.observer, names) : null,
+      b: row.target ? describePath(row.target, names) : null
+    })).filter(({ a, b }) => [a, b].some(path => path && matchesPath(path, q)));
+    const matched = rows.filter(({ row }) => row.status === "paired").length;
+    const delta = pair.sample_delta_ms;
+    $("path-count").textContent = `${q ? "筛选后 · " : ""}已配对 ${matched} 条 · 单侧可见 ${rows.length - matched} 条`;
+    $("path-time").textContent = Number.isFinite(delta) ? `采样相差 ${Math.abs(delta) < 1000
+      ? `${Math.abs(delta)} ms` : `${(Math.abs(delta) / 1000).toFixed(1)} 秒`}` : "";
+    $("path-sides").innerHTML = [pair.observer, pair.target].map(renderConnectionSide).join("");
+    $("path-sides").hidden = false;
+    $("path-evidence").innerHTML = [pair.observer, pair.target].map(renderPathInfo).join("");
+    const list = $("path-list");
+    list.innerHTML = rows.slice(0, limit).map(({ row, a, b }) => pairedConnectionRow(pair, row, a, b)).join("");
+    if (!rows.length) list.textContent = q ? "没有符合筛选条件的连接。" : "这两个节点之间没有可显示的连接记录。";
+    return rows.length;
+  }
+
+  let connectionViewController;
+
+  function stopConnectionView() {
+    connectionViewController?.abort();
+    connectionViewController = null;
+    $("node-drawer-backdrop")?.classList.remove("path-compare");
+  }
+
+  const nodeAPIPath = peername => `/api/v1/nodes/${encodeURIComponent(peername)}`;
+
+  function connectionNodeOptions(nodes, selected) {
+    return nodes.map(n => `<option value="${escapeHtml(n.peername)}"${n.peername === selected ? " selected" : ""}>${escapeHtml(n.peername)}${n.is_local ? "（本机）" : ""}</option>`).join("");
+  }
+
+  function openConnections(peername, observer = state.overview?.peername, compare = observer !== peername) {
+    if (!state.nodes.some(n => n.peername === peername)) return;
+    stopConnectionView();
+    const controller = new AbortController();
+    connectionViewController = controller;
     const seq = ++state.drawerReqSeq;
     const body = $("drawer-node-body");
-    const localOnly = !n.is_local && !state.overview.capabilities.has_config_admin;
-    const target = localOnly || fromLocal ? n : null;
-    const source = target ? state.overview.peername : peername;
-    $("drawer-node-title").textContent = `连接 · ${source}`;
+    const local = state.overview.peername;
+    const canQueryRemote = state.overview.capabilities.has_config_admin;
+    const source = compare ? observer : peername;
+    const pathPeer = compare && source === local ? peername : compare && peername === local ? source : "";
+    const peers = state.nodes.filter(n => n.status !== "revoked");
+    const targets = peers.filter(n => n.peername !== source);
+    $("drawer-node-title").textContent = compare ? `连接 · ${source} ↔ ${peername}` : `连接 · ${source}`;
     body.innerHTML = `
+      <div class="path-scope">
+        ${compare && canQueryRemote ? `<label>观察节点<select class="input" id="path-observer">${connectionNodeOptions(peers.filter(n => n.peername !== peername), source)}</select></label>` : ""}
+        ${targets.length ? `<label>比较对端<select class="input" id="path-target">
+          ${!compare ? '<option value="" selected disabled>选择节点</option>' : ""}
+          ${connectionNodeOptions(targets, compare ? peername : "")}
+        </select></label>` : ""}
+      </div>
       <div class="path-toolbar">
         <input class="input" type="search" id="path-search" aria-label="筛选连接" placeholder="搜索对端、PeerID、中继或地址">
         <button class="btn" type="button" id="path-refresh">刷新</button>
       </div>
-      <p class="path-note">${localOnly ? "当前仅能查看本机连接。查询远程节点需要 config-admin 角色。" :
-        n.is_local || fromLocal ? "箭头从发起连接的一端指向接收端。展开查看两端地址。" :
-        "箭头表示建连方向。查询可能会建立本机到该节点的连接，流数包含本次查询。"}</p>
+      <p class="path-note">${compare ? canQueryRemote
+        ? "双端分别采集。查询可能建立到远程观察节点的诊断连接。"
+        : "查看远程快照需要本机 config-admin 角色和远程节点的 control 权限。"
+        : "箭头表示建连方向。展开连接查看本端观测到的实连地址和业务流。"}</p>
       <div class="path-status" role="status"><strong id="path-count"></strong><span id="path-time"></span></div>
+      <div class="path-pair-grid" id="path-sides" hidden></div>
       <div id="path-list"></div>
-      ${!n.is_local && !localOnly ? `<button type="button" class="path-link" id="path-local">${fromLocal ? "查看该节点的全部连接" : "从本机查看与该节点的连接"} ›</button>` : ""}
+      <button type="button" class="btn btn-sm" id="path-more" hidden>显示更多连接</button>
+      <div id="path-evidence"></div>
+      ${pathPeer ? '<details class="connection-row path-evidence-row" id="path-operations"><summary>本机路径操作</summary><div class="path-evidence" id="path-operation-body"></div></details>' : ""}
+      ${compare && (source === local || canQueryRemote) ? `<button type="button" class="path-link" id="path-local">查看 ${escapeHtml(source)} 的全部连接 ›</button>` : ""}
+      ${compare && canQueryRemote && peername !== local ? `<button type="button" class="path-link" id="path-remote">查看 ${escapeHtml(peername)} 的全部连接 ›</button>` : ""}
     `;
     body.scrollTop = 0;
     $("drawer-node-foot").innerHTML = `
       <button type="button" class="btn" data-drawer-action="details" data-peer="${escapeHtml(peername)}">节点详情</button>
       <button type="button" class="btn" data-close="node-drawer-backdrop">关闭</button>`;
+    $("node-drawer-backdrop").classList.toggle("path-compare", compare);
     openBackdrop("node-drawer-backdrop");
     const input = $("path-search");
+    const list = $("path-list");
     const refresh = $("path-refresh");
-    if (target) input.value = target.peername;
-    input.focus();
+    const more = $("path-more");
+    const active = () => !controller.signal.aborted && state.drawerReqSeq === seq;
+    const operations = pathPeer ? mountPathOperations(pathPeer, controller.signal) : null;
     let snapshot;
+    let limit = 50;
+    function render() {
+      if (!snapshot) return;
+      const count = compare ? renderConnectionPair(snapshot, input.value, limit) : renderConnections(snapshot, input.value, null, limit);
+      more.hidden = limit >= count;
+    }
     input.addEventListener("input", () => {
-      if (snapshot) renderConnections(snapshot, input.value, target);
+      limit = 50;
+      render();
+    });
+    more.addEventListener("click", () => {
+      limit += 50;
+      render();
     });
     async function load() {
       snapshot = null;
       refresh.disabled = true;
       $("path-count").textContent = "正在读取连接…";
       $("path-time").textContent = "";
-      $("path-list").textContent = "";
+      list.textContent = "";
+      $("path-sides").hidden = true;
+      $("path-sides").textContent = "";
+      $("path-evidence").textContent = "";
+      more.hidden = true;
+      const path = compare ? `connection-pair?target=${encodeURIComponent(peername)}` : "connections";
       try {
-        const result = await api("POST", `/api/v1/nodes/${encodeURIComponent(source)}/connections`);
-        if (state.drawerReqSeq !== seq) return;
-        snapshot = result;
-        $("path-time").textContent = connectionTime(snapshot.collected_at);
-        renderConnections(snapshot, input.value, target);
+        snapshot = await api("POST", `${nodeAPIPath(source)}/${path}`, undefined, controller.signal);
+        if (!active()) return;
+        if (!compare) $("path-time").textContent = connectionTime(snapshot.collected_at);
+        render();
       } catch (err) {
-        if (state.drawerReqSeq !== seq) return;
+        if (!active()) return;
         $("path-count").textContent = "查询失败";
-        $("path-list").textContent = err.message;
+        list.textContent = err.message;
       } finally {
         refresh.disabled = false;
       }
     }
-    refresh.addEventListener("click", load);
-    $("path-local")?.addEventListener("click", () => openConnections(peername, !fromLocal));
+    input.focus();
+    refresh.addEventListener("click", () => { load(); operations?.refresh(); });
+    $("path-local")?.addEventListener("click", () => openConnections(source, source, false));
+    $("path-remote")?.addEventListener("click", () => openConnections(peername, peername, false));
+    $("path-observer")?.addEventListener("change", event => openConnections(peername, event.target.value, true));
+    $("path-target")?.addEventListener("change", event => openConnections(event.target.value, source, true));
     load();
+  }
+
+  const pathActionLabels = {
+    probe: "只探测 QUIC", optimize: "优化新流", restore: "恢复默认", resume_auto: "恢复自动选优"
+  };
+  const pathReasonLabels = {
+    off: "关闭自动选优", observe: "观察模式，后台不主动拨号", auto: "自动选优",
+    disabled: "未启用主动路径操作", denied: "身份或策略未授权", unsupported: "本机或对端未启用隔离 QUIC",
+    no_candidate: "没有符合条件的候选地址", no_baseline: "没有已验证的普通基线连接",
+    no_recent_business: "该连接最近没有已接通的出站业务", baseline_inactive: "基线当前没有可比较的出站业务",
+    backoff: "拨号退避中", cooldown: "测量冷却中", rate_limited: "达到频率上限", busy: "已有任务运行",
+    draining: "受管连接正在排空", debounce: "等待触发条件稳定", waiting: "等待触发条件稳定",
+    relay_wait: "等待原生 DCUtR", paused: "此节点的自动选优已暂停", healthy_quic: "已有健康 QUIC 业务路径",
+    ready: "可以操作", idle: "暂无操作", pending: "已排队", queued: "已排队", probing: "探测中", running: "执行中",
+    verifying: "验证中", measuring: "测量中",
+    eligible: "符合自动触发条件", would_probe: "符合自动触发条件", skipped: "已跳过",
+    timeout: "超时", cancelled: "已取消", stale: "连接或候选已更新", failed: "失败",
+    identity_failed: "身份核验失败", baseline_failed: "基线测量失败", sample_failed: "未取得足够的有效测量样本",
+    insufficient_samples: "有效样本不足", resource_limit: "已达到资源上限", closed: "连接已关闭", dial_failed: "拨号失败",
+    unsafe_route: "无法确认目标绕过 VPN TUN", black_hole: "QUIC 地址受黑洞检测抑制",
+    path_error: "首选连接无法开流", receiver_disabled: "对端已关闭路径接收能力", inactive: "首选连接已空闲释放",
+    quality_regression: "首选连接质量持续下降", health_failed: "首选连接健康检查连续失败",
+    verified: "候选可达，探测完成", kept: "候选可达，保持原路径",
+    preferred: "已设为新流首选", used: "新业务流已命中", reverted: "已回退到原生选路",
+    quality: "两个窗口的收益未达到切换标准", restored: "已恢复默认", resumed: "已恢复自动选优"
+  };
+
+  function pathReason(reason) {
+    return labelFor(pathReasonLabels, reason, "—");
+  }
+
+  function pathMeasurements(label, windows) {
+    if (!Array.isArray(windows) || !windows.some(window => Array.isArray(window) && window.length)) return "";
+    return `<div><strong>${label}</strong><ol class="path-samples">${windows.map(window =>
+      `<li>${(window || []).map(ms => Number.isFinite(ms) ? ms.toFixed(2) + " ms" : "—").join(" / ") || "无有效样本"}</li>`
+    ).join("")}</ol></div>`;
+  }
+
+  function renderPathTask(task) {
+    const summary = [
+      labelFor(pathActionLabels, task.action, "路径评估"),
+      task.source === "auto" ? "自动" : task.source === "manual" ? "手动" : "",
+      pathReason(task.status)
+    ].filter(Boolean);
+    const fields = [["任务号", task.id]];
+    if (task.started_at) fields.push(["开始", connectionTime(task.started_at)]);
+    if (task.finished_at) fields.push(["结束", connectionTime(task.finished_at)]);
+    if (task.reason && task.reason !== task.status) fields.push(["原因", pathReason(task.reason)]);
+    if (task.baseline_ref) fields.push(["基线连接", task.baseline_ref]);
+    if (task.candidate_ref) fields.push(["候选连接", task.candidate_ref]);
+    if (task.candidate_source) fields.push(["候选来源", pathCandidateSource(task.candidate_source)]);
+    if (task.handshake_ms > 0) fields.push(["握手耗时", Number(task.handshake_ms).toFixed(2) + " ms"]);
+    if (task.used_at) fields.push(["首条已接通新业务", connectionTime(task.used_at)]);
+    if (task.draining) fields.push(["排空连接", task.draining]);
+    return `<details class="connection-row path-task">
+      <summary>${summary.map(escapeHtml).join(" · ")}</summary>
+      ${connectionFields(fields)}
+      ${task.baseline_ms?.some(window => window?.length) || task.candidate_ms?.some(window => window?.length)
+        ? `<div class="path-test-windows">${pathMeasurements("基线 RTT", task.baseline_ms)}
+          ${pathMeasurements("候选 RTT", task.candidate_ms)}</div>` : ""}
+    </details>`;
+  }
+
+  function pathCandidateSource(source) {
+    return source === "registry" ? "签名公告" : labelFor(sourceLabels, source);
+  }
+
+  function renderPathStatus(status, busy, selected) {
+    const fields = [
+      ["本机自动模式", pathReason(status.mode || "off")],
+      ["主动操作", status.enabled ? "已开启" : "已关闭"], ["接收能力", status.accept ? "已开启" : "已关闭"],
+      ["隔离 QUIC", status.supported ? "支持" : "当前构建不支持"],
+      ["排空连接", status.draining ?? 0]
+    ];
+    if (status.paused) fields.push(["节点自动选优", "已暂停"]);
+    if (status.reason) fields.push(["当前状态", pathReason(status.reason)]);
+    if (status.preferred_ref) {
+      fields.push(["新流首选", status.preferred_ref], ["实际命中", status.used ? "已有新业务流实际接通" : "等待首条新业务流"]);
+    } else {
+      fields.push(["新流首选", "原生选路"]);
+    }
+    if (status.last_reason) fields.push(["上次决策", status.mode === "observe" && status.last_reason === "ready"
+      ? "符合自动触发条件" : pathReason(status.last_reason)]);
+    if (status.next_allowed) fields.push(["下次允许时间", connectionTime(status.next_allowed)]);
+    if (status.last_fallback) fields.push(["最后回退原因", pathReason(status.last_fallback)]);
+    const baselines = status.baselines || [];
+    const baseline = baselines.find(b => b.conn_ref === selected) || baselines[0];
+    const baselineReason = baseline?.reason || (baseline?.can_probe && !baseline.can_optimize ? "no_recent_business" : "");
+    const btn = (action, ref, enabled) => `<button type="button" class="btn btn-sm" data-path-action="${action}" data-path-ref="${escapeHtml(ref || "")}"${enabled && ref && !busy ? "" : " disabled"}>${pathActionLabels[action]}</button>`;
+    const hasActions = baseline || status.restore_ref;
+    return `${connectionFields(fields)}
+      ${baseline ? `
+        <label class="path-baseline">基线连接
+          <select class="input" id="path-baseline">
+            ${baselines.map(b => `<option value="${escapeHtml(b.conn_ref)}"${b === baseline ? " selected" : ""}>${escapeHtml([b.transport, b.direction === "Inbound" ? "入站" : b.direction === "Outbound" ? "出站" : b.direction, b.conn_ref].filter(Boolean).join(" · "))}</option>`).join("")}
+          </select>
+        </label>
+        <p class="path-detail-note">当前 ${escapeHtml(baseline.streams || 0)} 条流 · 候选 ${escapeHtml(baseline.candidates || 0)} 条${(baseline.sources || []).length
+          ? " · " + baseline.sources.map(source => escapeHtml(pathCandidateSource(source))).join("、") : ""}
+          ${baselineReason ? " · " + escapeHtml(pathReason(baselineReason)) : ""}</p>` : ""}
+      ${hasActions ? `<div class="path-operation-buttons">
+        ${baseline ? btn("probe", baseline.ref, baseline.can_probe) + btn("optimize", baseline.ref, baseline.can_optimize) : ""}
+        ${status.restore_ref && (status.preferred_ref || (!status.paused && status.mode === "auto"))
+          ? btn("restore", status.restore_ref, true) : ""}
+        ${status.restore_ref && status.paused ? btn("resume_auto", status.restore_ref, true) : ""}
+      </div>` : ""}`;
+  }
+
+  function mountPathOperations(peername, signal) {
+    const section = $("path-operations");
+    const body = $("path-operation-body");
+    body.innerHTML = `<p id="path-operation-message" class="path-detail-note" role="status"></p>
+      <div id="path-operation-status"></div>
+      <div class="path-history-heading"><h4>本机任务历史</h4><button type="button" class="btn btn-sm" id="path-history-refresh">刷新状态与历史</button></div>
+      <div id="path-history"></div>`;
+    const message = $("path-operation-message");
+    const statusPanel = $("path-operation-status");
+    const history = $("path-history");
+    const base = nodeAPIPath(peername);
+    let status;
+    let selected;
+    let running = false;
+    let loading = false;
+    let requestedAgain = false;
+    let pollTimer;
+    let retry;
+    let renderedStatus;
+    let renderedTasks;
+    let watches = 0;
+
+    function active() { return section.open && !signal.aborted; }
+    function schedule() {
+      clearTimeout(pollTimer);
+      if (active() && watches < 20) {
+        watches++;
+        pollTimer = setTimeout(refresh, 1500);
+      }
+    }
+    function reload() {
+      watches = 0;
+      return refresh();
+    }
+    function renderStatus() {
+      const content = status ? renderPathStatus(status, running, selected) : "";
+      if (content === renderedStatus) return;
+      renderedStatus = content;
+      const hadFocus = document.activeElement?.id === "path-baseline";
+      statusPanel.innerHTML = content;
+      if (hadFocus) $("path-baseline")?.focus();
+      $("path-baseline")?.addEventListener("change", event => {
+        selected = event.target.value;
+        renderStatus();
+      });
+    }
+    async function refresh() {
+      if (!active()) return;
+      if (loading) {
+        requestedAgain = true;
+        return;
+      }
+      loading = true;
+      clearTimeout(pollTimer);
+      try {
+        const [stateResult, historyResult] = await Promise.allSettled([
+          api("GET", base + "/path-status", undefined, signal),
+          api("GET", base + "/path-history", undefined, signal)
+        ]);
+        if (!active()) return;
+        if (stateResult.status === "fulfilled") {
+          status = stateResult.value;
+          if (!status?.baselines?.some(b => b.conn_ref === selected)) selected = status?.baselines?.[0]?.conn_ref;
+          renderStatus();
+        } else {
+          status = null;
+          renderStatus();
+          statusPanel.textContent = stateResult.reason.message;
+          renderedStatus = undefined;
+        }
+        if (historyResult.status === "fulfilled") {
+          const tasks = historyResult.value || [];
+          const content = tasks.length ? tasks.map(renderPathTask).join("") : "<p>暂无任务记录。</p>";
+          if (content !== renderedTasks) {
+            renderedTasks = content;
+            const expanded = new Set([...history.querySelectorAll(".path-task[open]")].map(el => el.dataset.task));
+            history.innerHTML = content;
+            history.querySelectorAll(".path-task").forEach((el, i) => {
+              el.dataset.task = tasks[i].id;
+              el.open = expanded.has(tasks[i].id);
+            });
+          }
+          const pending = tasks.some(task => !task.finished_at && ["queued", "running", "probing", "verifying", "measuring", "pending"].includes(task.status));
+          if (pending || (status?.preferred_ref && !status.used)) schedule();
+        } else {
+          history.textContent = historyResult.reason.message;
+          renderedTasks = undefined;
+        }
+      } finally {
+        loading = false;
+        if (requestedAgain) {
+          requestedAgain = false;
+          refresh();
+        }
+      }
+    }
+
+    body.addEventListener("click", async event => {
+      const btn = event.target.closest("[data-path-action]");
+      if (!btn || btn.disabled || running || !active()) return;
+      const { pathAction: action, pathRef: ref } = btn.dataset;
+      if (!ref || !Object.hasOwn(pathActionLabels, action)) return;
+      if (!retry || retry.action !== action || retry.ref !== ref) {
+        const nonce = crypto.getRandomValues(new Uint8Array(16));
+        retry = { action, ref, request_id: [...nonce].map(n => n.toString(16).padStart(2, "0")).join("") };
+      }
+      running = true;
+      renderStatus();
+      message.textContent = "正在提交路径操作…";
+      try {
+        const task = await api("POST", base + "/path-actions", retry, signal);
+        retry = null;
+        if (active()) message.textContent = `${pathReason(task.status)} · 任务 ${task.id}`;
+      } catch (err) {
+        if (err.status) retry = null;
+        if (active()) message.textContent = err.message;
+      } finally {
+        running = false;
+        if (active()) {
+          renderStatus();
+          reload();
+        }
+      }
+    });
+    $("path-history-refresh").addEventListener("click", reload);
+    section.addEventListener("toggle", () => {
+      if (active()) reload();
+      else clearTimeout(pollTimer);
+    });
+    signal.addEventListener("abort", () => clearTimeout(pollTimer), { once: true });
+    return { refresh: reload };
   }
 
   async function openNodeDrawer(peername) {
     const n = state.nodes.find(x => x.peername === peername);
     if (!n) return;
+    stopConnectionView();
 
     const dotCls = n.status === "online" ? "online" : n.status === "revoked" ? "revoked" : "offline";
     const titleLabel = n.display_name || n.peername;
@@ -2119,6 +2600,7 @@ acls: []
     const s = ov.settings || {};
     const es = s.enroll_server || {};
     const p2p = s.p2p || {};
+    const paths = p2p.path_optimization;
     const ui = s.web_ui || {};
 
     $("btn-view-center-yaml").classList.toggle("hidden", !state.configs.has_control);
@@ -2157,6 +2639,12 @@ acls: []
           <div class="kv-row"><span class="kv-key">Obfs (TCP/WS 混淆)</span><span class="kv-val">${p2p.obfs_enabled ? (p2p.obfs_key_set ? "开启 (obfs_key 已设置)" : "开启 (CA 派生)") : "关闭"}</span></div>
           <div class="kv-row"><span class="kv-key">StreamsPerPeer</span><span class="kv-val">${escapeHtml(p2p.streams_per_peer || 1024)}</span></div>
           <div class="kv-row"><span class="kv-key">RelayService</span><span class="kv-val">${p2p.relay_enabled ? `开启 (max_circuits=${escapeHtml(p2p.relay_max_circuits || 512)})` : "关闭"}</span></div>
+          ${paths ? `
+            <div class="kv-row"><span class="kv-key">隔离 QUIC</span><span class="kv-val">${paths.supported ? "支持" : "当前构建不支持"}</span></div>
+            <div class="kv-row"><span class="kv-key">主动路径操作</span><span class="kv-val">${paths.enabled ? "已开启" : "已关闭"}</span></div>
+            <div class="kv-row"><span class="kv-key">接收路径连接</span><span class="kv-val">${paths.accept ? "已开启" : "已关闭"}</span></div>
+            <div class="kv-row"><span class="kv-key">自动选优模式</span><span class="kv-val">${escapeHtml(pathReason(paths.mode || "off"))}</span></div>
+          ` : ""}
         </div>
       </div>
 
@@ -2221,7 +2709,7 @@ acls: []
         return;
       }
       if (e.target.classList && e.target.classList.contains("backdrop")) {
-        e.target.classList.remove("open");
+        closeBackdrop(e.target.id);
         return;
       }
       const gotoCard = e.target.closest("[data-goto-tab]");
@@ -2233,7 +2721,7 @@ acls: []
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        document.querySelectorAll(".backdrop.open").forEach(b => b.classList.remove("open"));
+        document.querySelectorAll(".backdrop.open").forEach(b => closeBackdrop(b.id));
       }
     });
 
